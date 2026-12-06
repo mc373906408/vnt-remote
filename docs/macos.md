@@ -1,6 +1,6 @@
 # macOS 免安装版
 
-支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端均须使用协议 v3 的版本。
+支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端须一起升级到兼容的当前版本。
 
 ## 下载与运行
 
@@ -42,7 +42,7 @@ ScreenCaptureKit 通过四槽 GPU 复制池发布原生帧，慢消费者不持�
 
 显示使用原生 Metal，与 Windows 共用 Rust 生命周期接口。四槽展示纹理独立于解码参考帧，取得 drawable 后选择最新帧；双 drawable 池配合单个未完成提交，提交完成和屏幕实际显示分别统计。设备错误走原有恢复及同格式软解路径，已移除 wgpu。当前改造尚未在真实 Mac 编译和运行验收。
 
-Mac 主控可合成 Windows 被控端发送的独立光标；Mac 被控端当前继续在采集画面中包含光标，不声明独立形状采集能力。Mac 相对鼠标通过 Pointer Lock 使用相同累计位移协议，Windows 使用 Raw Input。输入租约和音频独立调度共用协议 v3。
+Mac 主控可合成 Windows 被控端发送的独立光标；Mac 被控端当前继续在采集画面中包含光标，不声明独立形状采集能力。Mac 相对鼠标通过 Pointer Lock 使用相同累计位移协议，Windows 使用 Raw Input。输入租约和音频独立调度共用当前协议。
 
 涉及 Mac 的连接不支持文件或文件夹剪贴板，界面明确提示；协议能力协商会阻止 Windows 向 Mac 发送文件清单和文件请求。Mac 不修改物理显示模式，支持会话内视频缩放；收到物理分辨率修改请求时回退软件缩放并返回原因。
 

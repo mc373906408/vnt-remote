@@ -4,7 +4,7 @@ Status: proposed
 
 ## Problem
 
-Windows 已采用 D3D11，macOS 仍通过 wgpu 导入 VideoToolbox 参考帧，采集和编码间还复制 CPU BGRA。用户要求 macOS 同步低延迟机制，并明确授权删除两端旧实现。保留两套渲染抽象会增加生命周期和恢复分支。
+macOS 采集与编码间的 CPU BGRA 复制和多层纹理导入增加同步成本，两套渲染抽象也增加生命周期和恢复分支。用户要求 macOS 同步 Windows 的低延迟机制，并明确授权删除两端旧实现。
 
 ## Proposal
 
@@ -12,7 +12,7 @@ Windows 已采用 D3D11，macOS 仍通过 wgpu 导入 VideoToolbox 参考帧，�
 
 Metal 使用四槽独立纹理池隔离解码参考帧，单个未完成展示提交，获得 drawable 后选择最新帧。CAMetalLayer 的双 drawable 资源配置不等于允许应用积压两帧。GPU 完成时间不能报告为屏幕实际显示时间。
 
-ScreenCaptureKit 保存有界原生 CVPixelBuffer 引用，VideoToolbox 接收 GPU 裁剪、缩放和颜色转换结果。重配结果区分热应用和重建，能力探测必须编码样本。共享协议 v3、输入租约、网络预算与音频独立调度继续使用现有实现。
+ScreenCaptureKit 保存有界原生 CVPixelBuffer 引用，VideoToolbox 接收 GPU 裁剪、缩放和颜色转换结果。重配结果区分热应用和重建，能力探测必须编码样本。共享协议、输入租约、网络预算与音频独立调度继续使用现有实现。
 
 ## 实现状态与验证
 
@@ -22,18 +22,15 @@ macOS `media.mm` 接管采集复制和编码。ScreenCaptureKit 系统帧先复�
 
 Windows 全工作区 check/Clippy 通过，前端 254 项测试、lint、构建和格式检查通过。采集 34 项、编码 46 项、主机 154 项批量通过；主机吞吐项批量运行基线不足，独立运行不修改阈值后通过（基线 12.5fps、重复关键帧请求 14fps）。原生渲染 7 项通过；桌面颜色采样项暴露边缘附近小范围平坦判定问题，改为以输出像素为单位检查 17×17 邻域后通过，24 级颜色容差保持不变。失败和复核日志均保留在 `.cache/uu-low-latency/native-cleanup-*.log`。采样修复只改变测试选择，不据此声称编码色差全部解决。基准报告增加运行标识，避免重复运行覆盖先前原始结果。
 
-新的 Windows 便携包和安装包均已构建；便携包内运行库启动及原配置不变检查通过。安装包 EXE 仅有 Tauri 将 UNK 改为 NSS 的 3 个标记字节不同，其余逐字节一致；服务、DLL 和许可证哈希通过。没有运行安装器。旧 v3 包和原报告保留，[本次交付身份](../../../../docs/native-cleanup-20261205.json)独立记录。没有可用 Mac/Xcode 或已配置 Mac 连接，Metal/VideoToolbox 源码尚未经过目标平台编译及设备验证；本笔记保留 proposed，待该项完成再转 implemented。新增 `scripts/test-macos-native.sh` 与原生测试覆盖采集租约、GPU 编码、码率重配、颜色和解码池恢复；常规 CI 只运行无需权限的编译与测试，硬件测试必须显式执行。
+Windows 便携包和安装包均已构建；便携包内运行库启动及原配置不变检查通过。安装包 EXE 仅有 Tauri 将 UNK 改为 NSS 的 3 个标记字节不同，其余逐字节一致；服务、DLL 和许可证哈希通过。没有运行安装器，详见[交付身份](../../../../docs/native-cleanup-20261205.json)。没有可用 Mac/Xcode 或已配置 Mac 连接，Metal/VideoToolbox 源码尚未经过目标平台编译及设备验证；本笔记保留 proposed，待该项完成再转 implemented。新增 `scripts/test-macos-native.sh` 与原生测试覆盖采集租约、GPU 编码、码率重配、颜色和解码池恢复；常规 CI 只运行无需权限的编译与测试，硬件测试必须显式执行。
 
 Mac 被控仍输出画面内光标，Mac 主控支持协议光标合成；不调用私有全局光标形状 API。Mac 相对输入复用 Pointer Lock 的累计位移，Windows 保留 Raw Input。原有音频队列、控制租约及其他业务能力未新增第二套实现。
 
 实现参考 Apple 的 [drawable 池数量约束](https://developer.apple.com/documentation/quartzcore/cametallayer/maximumdrawablecount)、[drawable 获取与超时](https://developer.apple.com/documentation/quartzcore/cametallayer/nextdrawable%28%29) 和 [编码速度提示属性](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_prioritizeencodingspeedoverquality)。drawable 池为 2；应用等待完成及呈现回调，遮挡时最多 250ms 后重试。呈现回调不被伪报为物理扫描显示时间。
 
-## 历史审计
+## 关联约束
 
-- [原生视频迁移](../../implemented/architecture/2026-12-04-native-video-rendering.md)：部分重叠。替代 wgpu 后端选择，保留原生进程持有 GPU 资源、透明 WebView 和多屏归属理由。
-- [CrossDesk 调度](../../implemented/bug-fix/2026-12-04-crossdesk-frame-pacing.md)：部分重叠。最新帧、有界队列和参考链恢复仍成立。
-- [Windows 媒体链路](../../implemented/architecture/2026-12-05-uu-media-pipeline.md)：部分重叠。替代 macOS 保留 wgpu 的决定，Windows D3D11、厂商编码及测量边界继续成立。
-- [网络控制](../../implemented/architecture/2026-12-05-uu-network-control.md)及[输入光标](../../implemented/feature/2026-12-05-uu-input-cursor.md)：共享契约继续成立，不复制网络控制器或输入租约。
+[媒体笔记](../../implemented/architecture/2026-12-05-uu-media-pipeline.md)统一持有模块归属、GPU 资源、透明 WebView、最新帧、有界队列和参考链恢复约束；[网络控制](../../implemented/architecture/2026-12-05-uu-network-control.md)与[输入光标](../../implemented/feature/2026-12-05-uu-input-cursor.md)持有共享契约。旧渲染及调度笔记的有效约束已合入这三篇，淘汰方案与过时报告按用户要求删除。
 
 ## Alternatives considered
 

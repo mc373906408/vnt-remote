@@ -70,7 +70,7 @@ message VideoFragmentRange {
   uint32 last = 2;
 }
 
-// v3 connection-level delivery feedback, independent of video stream epochs.
+// Connection-level delivery feedback, independent of video stream epochs.
 message PacketArrival { uint64 packet_id = 1; uint64 received_us = 2; }
 message TransportFeedback {
   uint32 session_id = 1;

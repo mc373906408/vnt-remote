@@ -1,4 +1,4 @@
-//! v3 media envelope. Feedback uses monotonic microseconds at each endpoint;
+//! Media envelope. Feedback uses monotonic microseconds at each endpoint;
 //! arrival-spacing trends do not require synchronized machine clocks.
 #[cfg(not(windows))]
 use std::{sync::OnceLock, time::Instant};

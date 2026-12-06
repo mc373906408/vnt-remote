@@ -1024,7 +1024,7 @@ mod tests {
             )
             .await
             .unwrap();
-        // Includes the v3 envelope and IP overhead, with only four ms credit.
+        // Includes the envelope and IP overhead, with only four ms credit.
         assert!(tokio::time::Instant::now() - started >= Duration::from_millis(25));
         tokio::time::advance(Duration::from_secs(1)).await;
         let resumed = tokio::time::Instant::now();

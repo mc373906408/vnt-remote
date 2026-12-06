@@ -135,7 +135,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     let mut sender = UdpFrameSender::default();
     sender.set_repair(Some(repair));
     sender.set_fec(vnt_net::fec::Sender::negotiated(u32::from(fec), true));
-    // The first keyframe funds the v3 RTX <=10% cap for a lost inter frame.
+    // The first keyframe funds the RTX <=10% cap for a lost inter frame.
     for id in 1..=3u64 {
         let f = frame(id, if id == 1 { vec![] } else { vec![id - 1] });
         let sequence = (id as u16).wrapping_sub(2); // MAX -> 0 -> 1

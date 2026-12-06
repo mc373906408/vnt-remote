@@ -13,20 +13,20 @@
     "native D3D11 / Metal",
     "same-codec software decoding through native presentation",
     "Windows MF and software encoder fallback",
-    "shared v3 transport/input/audio"
+    "shared transport/input/audio"
   ],
   "sourceIdentity": ".cache/uu-low-latency/native-cleanup-source-identity.json",
   "artifacts": [
     {
       "kind": "portable",
-      "path": "target/release/bundle/portable/vnt-remote-0.1.0-windows-x64-native-v3-portable.zip",
+      "path": "target/release/bundle/portable/vnt-remote-0.1.0-windows-x64-native-portable.zip",
       "sha256": "f5a3c793d7ae40b51fe23c0d63e82c116132b597361370edae0db1695500e247",
       "bytes": 17185396,
       "bundleMarkerPatch": null
     },
     {
       "kind": "installed",
-      "path": "target/release/bundle/nsis/vnt-remote_0.1.0_x64-native-v3-setup.exe",
+      "path": "target/release/bundle/nsis/vnt-remote_0.1.0_x64-native-setup.exe",
       "sha256": "c081a7ab0a072ffe4192d0a49d63812876049d7665f9e9291586e23d6ea82099",
       "bytes": 16457536,
       "bundleMarkerPatch": {
@@ -48,7 +48,7 @@
     "rust": "capture 34, codec 46, host 154 passed in batch; throughput baseline insufficient in batch, unchanged threshold passed alone",
     "native": "7 native GPU checks passed; lossy desktop color check failed near edge; output-scaled flat-neighborhood selection with unchanged tolerance passed follow-up",
     "macos": "vnt-macos Rust wrapper metadata checked on Windows; no Apple framework compilation/linking or device run",
-    "notes": "6 note tree/format passed; 0 archived; new native Metal note remains proposed pending target verification"
+    "notes": "4 current notes passed tree/format checks; 0 archived; native Metal note remains proposed pending target verification"
   },
   "logs": [
     "native-cleanup-check.log",
@@ -68,7 +68,6 @@
     "NVENC/AMF/dual-GPU acceptance",
     "two-machine impairment and physical input-to-display acceptance",
     "installation/deployment",
-    "long duration GPU memory checks",
-    "commit/push"
+    "long duration GPU memory checks"
   ]
 }
