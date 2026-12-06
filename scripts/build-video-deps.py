@@ -34,6 +34,25 @@ def run(args, **kwargs):
     subprocess.run(list(map(str, args)), check=True, **kwargs)
 
 
+def find_ninja(tools):
+    """Resolve an explicit/PATH Ninja or discover the executable installed by pip."""
+    configured = os.environ.get("NINJA")
+    if configured:
+        executable = shutil.which(configured)
+        if not executable:
+            raise RuntimeError(f"NINJA is not executable: {configured}")
+        return executable
+    executable = shutil.which("ninja")
+    if executable:
+        return executable
+    name = "ninja.exe" if WINDOWS else "ninja"
+    candidates = sorted({path.resolve() for path in tools.rglob(name)
+                         if path.is_file() and os.access(path, os.X_OK)})
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected one Ninja executable in {tools}, found {len(candidates)}; set NINJA explicitly")
+    return str(candidates[0])
+
+
 def source(name):
     url, digest = SOURCES[name]
     archive = CACHE / Path(url).name
@@ -98,7 +117,10 @@ def main():
         run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--target", tools,
              "meson==1.9.1", "ninja==1.13.0"])
     os.environ["PYTHONPATH"] = str(tools) + os.pathsep + os.environ.get("PYTHONPATH", "")
-    os.environ["PATH"] = str(tools / "ninja/data/bin") + os.pathsep + os.environ["PATH"]
+    # Wheel layouts differ between platforms and releases; let Meson use the
+    # discovered executable without assuming any package installation directory.
+    os.environ["NINJA"] = find_ninja(tools)
+    run([os.environ["NINJA"], "--version"])
     meson = [sys.executable, "-m", "mesonbuild.mesonmain"]
     dav1d = source("dav1d-1.5.5")
     davbuild = CACHE / (PLATFORM + "-dav1d-build")

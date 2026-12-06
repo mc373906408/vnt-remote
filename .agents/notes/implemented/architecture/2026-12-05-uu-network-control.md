@@ -25,6 +25,8 @@ Status: implemented
 
 本机网络单元测试 76 项、协议 85 项通过；确定性反馈覆盖 1%/3%/5% 丢失、20/80/150ms RTT、报告乱序、反馈失效、突发下降及有界恢复，不代替双机网络损伤测试。真实本机 UDP repair 2 项通过，整帧 RTX 在 50ms 恢复窗口通过，保持 recovered=1、lost=0、无需 IDR 的断言。最短 20ms 期限由协议测试覆盖。
 
+无视频反馈集成测试允许首个 Ping/Pong 之前的 RTT 为空，同时要求后续至少一份报告包含实际测量值。反馈与心跳来自独立任务，不能假设每份早期报告都已取得回声；保留原有 2300ms 期限及零视频计数、SAS 权限断言。macOS 默认并行应用库 26 项通过，修复前的两个 RTT 断言失败保存在 `target/macos-lock-fix-20261206/app-parallel.log`。
+
 集成验证包括清晰模式的降码率/降帧与逐级恢复，127 秒内保持单一会话；FEC、音频、端到端 25 项、本机加密 overlay 和多屏工作会话预算检查通过。外部 VNT relay/订阅服务器测试因缺少独立环境保持待验收。日志见 `.cache/uu-low-latency/{workspace-v31,repair-v31,managed-v37,integration-v38}.log`，全工作区那次失败的 RTX 用例单独修正夹具并复核，不将原失败日志改写为全绿。
 
 ## Consequences

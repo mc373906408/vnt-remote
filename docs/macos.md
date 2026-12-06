@@ -40,7 +40,7 @@ ad-hoc 签名的应用身份绑定到具体构建。修改代码并重新打包�
 
 ScreenCaptureKit 通过四槽 GPU 复制池发布原生帧，慢消费者不持有系统采集缓冲。Metal 完成裁剪、缩放和 BT.709 limited NV12 转换，再提交 VideoToolbox；软件编码按需回读。码率更新仅在 VideoToolbox 接受设置时报告热应用；尺寸、GOP 或画质变更先建立替代实例，失败保留当前实例。编码样本成功才上报能力。
 
-显示使用原生 Metal，与 Windows 共用 Rust 生命周期接口。四槽展示纹理独立于解码参考帧，取得 drawable 后选择最新帧；双 drawable 池配合单个未完成提交，提交完成和屏幕实际显示分别统计。设备错误走原有恢复及同格式软解路径，已移除 wgpu。当前改造尚未在真实 Mac 编译和运行验收。
+显示使用原生 Metal，与 Windows 共用 Rust 生命周期接口。四槽展示纹理独立于解码参考帧，取得 drawable 后选择最新帧；三 drawable 池配合单个 GPU 未完成的提交，保留垂直同步，以 drawable 可用性控制后续提交，不等待呈现通知回调。关闭远程窗口时后台停止展示和解码，主线程保持响应，随后移除原生视图并销毁窗口。提交完成和屏幕实际显示保持不同统计语义。设备错误走原有恢复及同格式软解路径，已移除 wgpu。Apple M1 Pro 上的目标编译、Metal 离屏渲染、VideoToolbox 编解码和真实采集回归已通过，具体结果及待验收范围见[本机验证记录](macos-validation-20261206.md)。
 
 Mac 主控可合成 Windows 被控端发送的独立光标；Mac 被控端当前继续在采集画面中包含光标，不声明独立形状采集能力。Mac 相对鼠标通过 Pointer Lock 使用相同累计位移协议，Windows 使用 Raw Input。输入租约和音频独立调度共用当前协议。
 
@@ -87,7 +87,18 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo test -p vnt-remote --lib --locked
 # 交互桌面：会真实抓屏，在内存中编码，不保存画面
 VNT_TEST_NATIVE_GPU=1 bash scripts/test-macos-native.sh
 cargo test -p vnt-capture --test desktop_idle -- --ignored --test-threads=1
+
+# 交互桌面：打开合成视频窗口，验证提交率及隐藏恢复，全程无音频
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_display_probe --features custom-protocol --locked
+
+# 交互桌面：生产连接/原生绑定/关闭路径的静音本机 TCP 与混合会话回归
+VNT_VIDEO_TRACE_DIR=target/macos-session-trace MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release -p vnt-remote --example macos_session_probe --features custom-protocol --locked
+
+# 交互桌面：快速验证后台输入检查与主线程视口更新的锁顺序，不测持续帧率
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_session_probe --features custom-protocol --locked -- --input-only
 ```
+
+`macos_display_probe` 使用正常 AppKit 事件循环，在独立线程投递合成 H.264 帧；Retina 窗口可见、隐藏恢复、全屏和返回窗口阶段分别要求解码至少 150 帧、提交比例至少 98%。它不采集屏幕、不连接网络，也不读取应用配置。`macos_session_probe` 复用生产连接、原生视图绑定和关闭函数，以静音合成本机服务测试固定 60 秒的 TCP/混合连接，再测试全屏往返、重复关闭及绑定与关闭竞争；关闭期间检测主线程响应。并发输入回归同时调用后台输入归属和主线程 `video_viewport`，每轮至少 100 次输入、20 次有效视口更新，1 秒响应期限不变；`--input-only` 仅运行这两轮并发回归。它使用临时配置和空剪贴板实现。持续帧率回归使用 release 构建，避免未优化的合成图生成限制供帧。人工验证完整客户端的 `android_fixture` 默认关闭音频生成，优先使用硬件编码，并输出现有的视频发送诊断；帧率由连接协商，合成源与真实采集复用相同的绝对截止时间调度器。
 
 会话状态的原生回归测试使用模拟系统字典，不请求权限或抓屏：
 

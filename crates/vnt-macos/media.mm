@@ -155,7 +155,7 @@ struct Encoder {
         CFDictionaryRef supported=nullptr;
         if(!VTSessionCopySupportedPropertyDictionary(session,&supported)) {
             auto properties=(__bridge NSDictionary *)supported;
-            auto entry=properties[(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate];
+            NSDictionary *entry=properties[(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate];
             bitrate_mutable=[entry[(__bridge NSString *)kVTPropertyReadWriteStatusKey] isEqual:(__bridge NSString *)kVTPropertyReadWriteStatus_ReadWrite];
             CFRelease(supported);
         }

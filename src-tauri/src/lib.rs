@@ -35,7 +35,7 @@ mod region_picker;
 mod remote_windows;
 pub mod server;
 mod tray;
-mod video;
+pub mod video;
 mod visibility;
 
 use std::sync::Arc;
@@ -298,8 +298,20 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 )
             {
-                video::close(window.app_handle(), window.label());
-                remote_windows::close_window(window.app_handle(), window.label());
+                #[cfg(target_os = "macos")]
+                {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        video::request_close(window);
+                    } else {
+                        video::destroyed(window.app_handle(), window.label());
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    video::close(window.app_handle(), window.label());
+                    remote_windows::close_window(window.app_handle(), window.label());
+                }
                 return;
             }
             if let tauri::WindowEvent::Destroyed = event {

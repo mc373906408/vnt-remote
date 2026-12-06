@@ -4,7 +4,11 @@ import process from 'node:process';
 
 export function stageVideoRuntime(
   destination,
-  { mac = process.platform === 'darwin', sdkPath = process.env.VNT_VIDEO_SDK } = {},
+  {
+    mac = process.platform === 'darwin',
+    sdkPath = process.env.VNT_VIDEO_SDK,
+    licensesDestination = join(destination, 'licenses'),
+  } = {},
 ) {
   const sdk = resolve(sdkPath || `.cache/native-video/${mac ? 'macos-arm64' : 'windows-x64'}`);
   const source = join(sdk, mac ? 'lib' : 'bin');
@@ -27,7 +31,7 @@ export function stageVideoRuntime(
     for (const library of readdirSync(crt).filter((name) => name.endsWith('.dll')))
       copyFileSync(join(crt, library), join(destination, library));
   }
-  cpSync(join(sdk, 'licenses'), join(destination, 'licenses'), { recursive: true });
+  cpSync(join(sdk, 'licenses'), licensesDestination, { recursive: true });
   return libraries.map((name) => join(destination, basename(name)));
 }
 

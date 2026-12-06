@@ -417,6 +417,10 @@ pub async fn claim(
     if !owns(state, window.label(), owner, session_id, target.stream_id) {
         return Ok(None);
     }
+    // Tauri may synchronously dispatch this query to AppKit. The main thread
+    // also handles viewport commands that acquire `client`; never hold it while
+    // waiting for the native query to complete.
+    let pointer_here = pointer_in_window(window);
     let (screens, tx, needs_select) = {
         let mut clients = state.client.lock().unwrap();
         let connection = clients.get_mut(owner).ok_or("会话已结束")?;
@@ -449,7 +453,7 @@ pub async fn claim(
         let needs_select = screens.active_stream_id != target.stream_id;
         drop(screens);
         if (needs_select || connection.keyboard_owner.as_deref() != Some(window.label()))
-            && !pointer_in_window(window)
+            && !pointer_here
         {
             return Ok(None);
         }

@@ -28,6 +28,7 @@ jobs:
           echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
       - name: Build MSVC native decoder SDK
         run: python scripts/build-video-deps.py
+      - run: python -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
@@ -58,6 +59,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 scripts/build-video-deps.py
+      - run: python3 -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
       - name: Native macOS session-state regression
         run: bash scripts/test-macos-native.sh
       - run: npm ci

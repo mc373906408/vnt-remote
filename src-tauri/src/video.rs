@@ -209,6 +209,15 @@ fn resolve(
     state: &crate::AppState,
     session_id: u32,
 ) -> Result<Arc<VideoSession>, String> {
+    if window
+        .state::<Views>()
+        .2
+        .lock()
+        .unwrap()
+        .contains(window.label())
+    {
+        return Err("窗口正在关闭".into());
+    }
     let owner = crate::remote_windows::owner(state, window.label(), session_id)?;
     let clients = state.client.lock().unwrap();
     let connection = clients.get(&owner).ok_or("会话已关闭")?;
@@ -233,6 +242,7 @@ pub async fn video_capabilities() -> Result<Vec<serde_json::Value>, String> {
 pub struct Views(
     Mutex<HashMap<String, NativeView>>,
     Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    Mutex<HashSet<String>>,
 );
 struct NativeView {
     renderer: Arc<vnt_render::Session>,
@@ -265,14 +275,20 @@ pub async fn video_attach(
     let renderer = video.renderer.clone();
     let name = label.clone();
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    views.0.lock().unwrap().insert(
-        label.clone(),
-        NativeView {
-            renderer: video.renderer.clone(),
-            handle: None,
-            cancelled: cancelled.clone(),
-        },
-    );
+    {
+        let closing = views.2.lock().unwrap();
+        if closing.contains(&label) {
+            return Err("窗口正在关闭".into());
+        }
+        views.0.lock().unwrap().insert(
+            label.clone(),
+            NativeView {
+                renderer: video.renderer.clone(),
+                handle: None,
+                cancelled: cancelled.clone(),
+            },
+        );
+    }
     // Reserve the token before awaiting the UI thread. Closing or replacing this
     // attachment invalidates it even if the native view has not been created yet.
     let surface_handle = match create_view(&window, cancelled.clone()).await {
@@ -390,6 +406,18 @@ fn close_token(
     label: &str,
     token: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) {
+    if let Some(old) = take_view(app, label, token) {
+        old.renderer.detach(label);
+        if let Some(handle) = old.handle {
+            destroy_view(app, handle);
+        }
+    }
+}
+fn take_view(
+    app: &tauri::AppHandle,
+    label: &str,
+    token: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<NativeView> {
     let views = app.state::<Views>();
     let old = {
         let mut entries = views.0.lock().unwrap();
@@ -398,18 +426,65 @@ fn close_token(
                 .get(label)
                 .is_none_or(|view| !Arc::ptr_eq(token, &view.cancelled))
         }) {
-            return;
+            return None;
         }
         entries.remove(label)
     };
-    if let Some(old) = old {
+    if let Some(old) = &old {
         old.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
-        old.renderer.detach(label);
-        if let Some(handle) = old.handle {
-            destroy_view(app, handle);
-        }
     }
+    old
+}
+
+/// Keep AppKit servicing drawable/WindowServer events while presentation stops.
+/// The retained native view and its window outlive the present thread's join.
+#[cfg(target_os = "macos")]
+pub fn request_close(window: &tauri::Window) {
+    let app = window.app_handle();
+    let label = window.label().to_owned();
+    if !app.state::<Views>().2.lock().unwrap().insert(label.clone()) {
+        return;
+    }
+    let old = take_view(app, &label, None);
+    let app = app.clone();
+    let window = window.clone();
+    let _ = window.hide();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(view) = &old {
+            view.renderer.detach(&label);
+        }
+        crate::remote_windows::close_window(&app, &label);
+        // Release the session (including decoder joins) on this worker too.
+        let handle = old.and_then(|view| view.handle);
+        let _ = app.run_on_main_thread(move || {
+            if let Some(handle) = handle {
+                unsafe { vnt_video_view_destroy(handle as *mut _) };
+            }
+            // Destroy queues a separate event instead of recursively requesting
+            // close while the current WebKit/AppKit callback is still running.
+            if let Err(error) = window.destroy() {
+                tracing::warn!(%error, "无法销毁已停止的远程窗口");
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn destroyed(app: &tauri::AppHandle, label: &str) {
+    app.state::<Views>().2.lock().unwrap().remove(label);
+    let old = take_view(app, label, None);
+    let app = app.clone();
+    let label = label.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(view) = old {
+            view.renderer.detach(&label);
+            if let Some(handle) = view.handle {
+                destroy_view(&app, handle);
+            }
+        }
+        crate::remote_windows::close_window(&app, &label);
+    });
 }
 async fn create_view(
     window: &tauri::WebviewWindow,

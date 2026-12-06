@@ -35,10 +35,13 @@ export function useNativeDisplay(
   const streamInfo = computed(() => selected.value ?? null);
   const desktopReady = ref(true);
   const desktopReason = ref('');
-  const desktop = computed(() => ({
-    ready: desktopReady.value && (selected.value?.available ?? false),
-    reason: desktopReason.value || selected.value?.reason || '等待画面',
-  }));
+  const desktop = computed(() => {
+    const ready = desktopReady.value && (selected.value?.available ?? false);
+    return {
+      ready,
+      reason: desktopReason.value || selected.value?.reason || (ready ? '' : '等待画面'),
+    };
+  });
   const busy = ref(false);
   const commandError = ref('');
   const lastError = ref('');

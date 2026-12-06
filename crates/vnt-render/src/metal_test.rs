@@ -46,7 +46,7 @@ fn native_videotoolbox_transform_reconfigure_and_decode() {
                         },
                     )
                     .unwrap();
-                for pixel in actual.chunks_exact(4) {
+                for pixel in actual.as_chunks::<4>().0 {
                     assert!(
                         pixel[0] < 15 && pixel[1] > 240 && pixel[2] < 15,
                         "{codec:?} hardware={hardware}: {pixel:?}"

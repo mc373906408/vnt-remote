@@ -10,7 +10,7 @@ Windows 采集优先 DXGI，WGC/GDI 按能力兜底。BGRA 纹理通过四槽池
 
 Windows 使用 FFmpeg D3D11VA 与原生 D3D11 显示，共享设备和受保护上下文。独立四槽展示池隔离解码参考纹理，复制租约保持到 GPU 完成。flip-model 交换链最大帧延迟为 1，等待可显示后选最新帧；撕裂经过能力探测，不支持时同步呈现。保留同格式软解、设备重建及参考链恢复。
 
-macOS 使用 ScreenCaptureKit、VideoToolbox 和原生 Metal，与 Windows 共用 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧，GPU 处理后交给编码器。CAMetalLayer 使用双 drawable 池，应用只保留单个未完成展示提交，取得 drawable 后选择最新帧。遮挡时呈现回调缺失允许 250ms 后重试。实现和测试已加入，**尚未在 Mac 上编译或运行验收**，见 [macOS 文档](macos.md)。Android 保持原生媒体路径。
+macOS 使用 ScreenCaptureKit、VideoToolbox 和原生 Metal，与 Windows 共用 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧，GPU 处理后交给编码器。CAMetalLayer 使用三张 drawable，应用只保留单个 GPU 未完成的展示提交，取得 drawable 后选择最新帧。`nextDrawable` 提供资源背压，调度不等待可能延迟或缺失的呈现回调；隐藏由会话挂起处理。关闭时后台停止展示并释放会话，再由主线程移除视图、销毁窗口；原生焦点查询不持有连接锁。Apple M1 Pro 的目标编译、离屏 GPU 渲染、编解码及真实屏幕采集回归已通过，完整便携包的提交率与窗口结果详见[本机验证记录](macos-validation-20261206.md)。Android 保持原生媒体路径。
 
 ## 网络、画质与输入
 
@@ -61,6 +61,6 @@ VNT_CAPTURE_BENCH_FRAMES=1200 cargo test -p vnt-render --release capture_vendor_
 
 原始日志和工作区基线保存在 `.cache/uu-low-latency/`。UU 并发状态、停用后测试及设备隔离测试分别记录；不能凭停用前后单次波动推断 UU 是瓶颈原因。
 
-Mac 目标编译和设备测试、NVENC/AMF、双显卡、Android 设备、双机网络压力、实际输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性仍待验收。主验收目标是 1080p60、12Mbps、有线 RTT≤5ms 下呈现至少 58fps，采集到提交 P95≤50ms/P99≤80ms，并通过显示时间戳或高速摄影比较输入到显示。虚拟 HID、虚拟显示器、HDR、4:4:4 与麦克风不在本轮范围。
+Mac 双机交互及系统生命周期、NVENC/AMF、双显卡、Android 设备、双机网络压力、实际输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性仍待验收。主验收目标是 1080p60、12Mbps、有线 RTT≤5ms 下呈现至少 58fps，采集到提交 P95≤50ms/P99≤80ms，并通过显示时间戳或高速摄影比较输入到显示。虚拟 HID、虚拟显示器、HDR、4:4:4 与麦克风不在本轮范围。
 
-当前决定分别由[媒体](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)、[网络](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)、[输入](../.agents/notes/implemented/feature/2026-12-05-uu-input-cursor.md)和[Metal](../.agents/notes/proposed/architecture/2026-12-05-native-metal-cleanup.md)笔记记录。Metal 笔记保留 proposed，待目标平台验证完成再迁移状态。
+当前决定分别由[媒体](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)、[网络](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)、[输入](../.agents/notes/implemented/feature/2026-12-05-uu-input-cursor.md)和[Metal](../.agents/notes/proposed/architecture/2026-12-05-native-metal-cleanup.md)笔记记录。Metal 笔记保留 proposed，待双机交互、系统生命周期及长期资源验证补齐后再迁移状态。

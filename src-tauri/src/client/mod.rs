@@ -475,6 +475,7 @@ mod tests {
             let deadline = tokio::time::sleep(Duration::from_millis(2300));
             tokio::pin!(deadline);
             let mut reports = 0;
+            let mut reports_with_rtt = 0;
             let mut sas_received = false;
             loop {
                 tokio::select! {
@@ -486,7 +487,10 @@ mod tests {
                             assert_eq!(report.received_frames, 0);
                             assert_eq!(report.lost_frames, 0);
                             assert_eq!(report.frame_gap_ms, None);
-                            assert!(report.rtt_ms.is_some());
+                            // Feedback and the initial Ping/Pong run on separate
+                            // workers. A report may arrive before the first echo;
+                            // unknown RTT is valid and must not be fabricated.
+                            reports_with_rtt += usize::from(report.rtt_ms.is_some());
                             reports += 1;
                         }
                         ControlMessage::SendSas => sas_received = true,
@@ -495,6 +499,7 @@ mod tests {
                 }
             }
             assert!(reports > 0);
+            assert!(reports_with_rtt > 0, "no feedback included a measured RTT");
             assert_eq!(sas_received, sas_allowed);
             channel
                 .send(&ControlMessage::SessionEnd(pb::SessionEnd {

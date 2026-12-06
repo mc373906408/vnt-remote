@@ -26,7 +26,9 @@ if (process.platform === 'darwin') {
     { encoding: 'utf8' },
   ).trim();
   if (architecture !== 'arm64') throw new Error(`Expected arm64 application, got ${architecture}`);
-  const libraries = stageVideoRuntime(resolve(app, 'Contents/Frameworks'));
+  const libraries = stageVideoRuntime(resolve(app, 'Contents/Frameworks'), {
+    licensesDestination: resolve(app, 'Contents/Resources/licenses'),
+  });
   for (const library of libraries)
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', library], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', app], { stdio: 'inherit' });

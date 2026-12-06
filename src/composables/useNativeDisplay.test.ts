@@ -138,6 +138,19 @@ describe('native display state', () => {
     expect(fatal).not.toHaveBeenCalled();
     expect(remoteDisplay.detach).toHaveBeenCalledTimes(1);
   });
+  it('clears the waiting notice when the desktop resumes and preserves explicit reasons', () => {
+    expect(display.desktop.value).toEqual({ ready: true, reason: '' });
+    receive({ type: 'desktopState', ready: false, reason: 'locked' });
+    expect(display.desktop.value).toEqual({ ready: false, reason: 'locked' });
+    receive({ type: 'desktopState', ready: true, reason: 'scaled' });
+    expect(display.desktop.value).toEqual({ ready: true, reason: 'scaled' });
+    receive({ type: 'desktopState', ready: true });
+    expect(display.desktop.value).toEqual({ ready: true, reason: '' });
+    receive({ type: 'desktopState', streamId: 1, generation: 1, ready: false });
+    expect(display.desktop.value).toEqual({ ready: false, reason: '等待画面' });
+    receive({ type: 'desktopState', streamId: 1, generation: 1, ready: true });
+    expect(display.desktop.value).toEqual({ ready: true, reason: '' });
+  });
   it('ends a pending screen command with a visible timeout', async () => {
     await display.select(2);
     await vi.advanceTimersByTimeAsync(5000);

@@ -759,6 +759,7 @@ fn spawn_capture_synthetic(
     let join = spawn_capture_thread("capture-synthetic".into(), move || {
         let start = Instant::now();
         let mut tick: u32 = 0;
+        let mut pacer = FramePacer::default();
         loop {
             if tx.is_cancelled() {
                 return;
@@ -795,12 +796,7 @@ fn spawn_capture_synthetic(
             if !tx.send(frame) {
                 return;
             }
-            let frame_interval = Duration::from_nanos(
-                1_000_000_000 / thread_fps.load(Ordering::Relaxed).max(1) as u64,
-            );
-            if let Some(remain) = frame_interval.checked_sub(t_frame_start.elapsed()) {
-                tx.source().wait(remain);
-            }
+            pacer.wait(&tx, thread_fps.load(Ordering::Relaxed), t_frame_start);
         }
     })?;
     Ok(CaptureHandle {

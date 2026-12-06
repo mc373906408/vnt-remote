@@ -53,6 +53,21 @@ describe('native video distribution', () => {
       'Incomplete video runtime',
     );
   });
+  it('keeps macOS license scripts in Resources outside the signed code directory', () => {
+    const { sdkPath, output } = fixture(true);
+    const frameworks = join(output, 'Contents', 'Frameworks');
+    const licensesDestination = join(output, 'Contents', 'Resources', 'licenses');
+    writeFileSync(
+      join(sdkPath, 'licenses', 'native-video-build-recipe.py'),
+      '#!/usr/bin/env python3',
+    );
+    stageVideoRuntime(frameworks, { sdkPath, mac: true, licensesDestination });
+    expect(readdirSync(frameworks).sort()).toEqual(['libavcodec.63.dylib', 'libavutil.61.dylib']);
+    expect(readFileSync(join(licensesDestination, 'native-video-build-recipe.py'), 'utf8')).toBe(
+      '#!/usr/bin/env python3',
+    );
+    expect(readFileSync(join(licensesDestination, 'FFmpeg-LGPL-2.1.txt'), 'utf8')).toBe('license');
+  });
   it('rejects a cached decoder-only SDK instead of shipping a broken QSV runtime', () => {
     const { sdkPath, output } = fixture(false);
     rmSync(join(sdkPath, 'bin', 'libvpl.dll'));

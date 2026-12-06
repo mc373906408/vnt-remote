@@ -142,7 +142,7 @@ struct MetalPainter {
         [encoder endEncoding];
     }
 };
-struct MetalCompletion {std::mutex mutex;uint64_t sequence=0,presented=0;double milliseconds=-1;};
+struct MetalCompletion {std::mutex mutex;uint64_t sequence=0;double milliseconds=-1;};
 struct MetalDisplay {
     MetalHandle gpu;
     MetalPainter painter;
@@ -154,7 +154,10 @@ struct MetalDisplay {
     MetalDisplay(MetalHandle device,void *raw):gpu(std::move(device)),painter(gpu,MTLPixelFormatBGRA8Unorm),layer((__bridge CAMetalLayer *)raw) {
         metal_check([layer isKindOfClass:[CAMetalLayer class]],"Missing CAMetalLayer");
         layer.device=gpu->device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly=YES;layer.maximumDrawableCount=2;layer.allowsNextDrawableTimeout=YES;layer.displaySyncEnabled=YES;
+        // The compositor can still own the previous drawable after GPU completion.
+        // A third surface avoids stalling acquisition across that hand-off; the
+        // completion guard below still permits only one unfinished GPU submission.
+        layer.framebufferOnly=YES;layer.maximumDrawableCount=3;layer.allowsNextDrawableTimeout=YES;layer.displaySyncEnabled=YES;
     }
     bool prepare(const VntViewport &v) {
         metal_check(!gpu->lost,"Metal device lost");
@@ -163,13 +166,13 @@ struct MetalDisplay {
          if(completion->sequence<sequence) {
              if(std::chrono::steady_clock::now()-submitted>std::chrono::seconds(5)){gpu->lost=true;throw std::runtime_error("Metal presentation completion timed out");}
              return false;
-         }
-         // Occlusion can suppress presentation callbacks. Do not strand recovery
-         // forever; only retry a drawable after a bounded quiet interval.
-         if(completion->presented<sequence && std::chrono::steady_clock::now()-submitted<std::chrono::milliseconds(250))return false;}
+         }}
         auto size=CGSizeMake(v.window_width,v.window_height);
         if(!CGSizeEqualToSize(layer.drawableSize,size)) {drawable=nil;layer.drawableSize=size;}
-        // Acquire before Rust chooses the newest frame, never while holding the queue lock.
+        // GPU completion protects reusable textures; the bounded drawable pool
+        // provides presentation backpressure. Presented notifications can lag or
+        // be skipped, so they must not gate acquisition of the next drawable.
+        // Acquire before Rust chooses the newest frame, outside both queue locks.
         if(!drawable) drawable=[layer nextDrawable];
         return drawable!=nil;
     }
@@ -179,7 +182,6 @@ struct MetalDisplay {
         std::lock_guard<std::mutex> lock(gpu->mutex);
         auto command=[gpu->queue commandBuffer];metal_check(command!=nil,"Cannot create Metal command buffer");
         painter.draw(command,drawable.texture,frame,v);
-        [drawable addPresentedHandler:^(id<MTLDrawable>){std::lock_guard<std::mutex> guard(state->mutex);state->presented=std::max(state->presented,seq);}];
         [command presentDrawable:drawable];
         [command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             if(buffer.status==MTLCommandBufferStatusError) device->lost=true;

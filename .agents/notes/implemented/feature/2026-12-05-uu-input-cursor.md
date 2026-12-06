@@ -18,6 +18,8 @@ Status: implemented
 
 独立任务通过 UDP/QUIC/VNT 发送最新移动，可靠写阻塞不阻止鼠标通道；纯 TCP 使用可靠输入。数据报类型 101、最多 512 字节，校验会话、来源和 16 字节绑定 token。可靠发送队列和服务端输入队列各最多 128，溢出结束会话并释放按住状态。前端只有一个输入 IPC 在途，不依赖 rAF。与[连接级预算](../architecture/2026-12-05-uu-network-control.md)共享协议及控制通道，视频拥塞不得阻止输入释放。
 
+macOS 原生焦点查询必须处于连接锁之外；原因与全屏并发回归见[输入锁顺序修复](../bug-fix/2026-12-06-macos-input-lock.md)。
+
 ## Alternatives considered
 
 - 虚拟 HID：更适合部分游戏输入，但驱动安装签名与维护超出已批准的主链路范围。
