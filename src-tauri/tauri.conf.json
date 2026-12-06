@@ -4,12 +4,13 @@
   "version": "0.1.0",
   "identifier": "com.vnt.remote",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "python scripts/build-video-deps.py && npm run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "python scripts/build-video-deps.py && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "VNT Remote",

@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-05",
+  "protocolVersion": 3,
+  "status": "Windows cleanup verified; macOS native source implemented, target compilation and device acceptance pending",
+  "removed": [
+    "wgpu renderer and dependencies",
+    "WGSL shader",
+    "D3D12-specific FFmpeg patch machinery",
+    "separate Windows Rust GPU wrapper",
+    "CPU-copy-only macOS capture and encoder implementation"
+  ],
+  "retained": [
+    "native D3D11 / Metal",
+    "same-codec software decoding through native presentation",
+    "Windows MF and software encoder fallback",
+    "shared v3 transport/input/audio"
+  ],
+  "sourceIdentity": ".cache/uu-low-latency/native-cleanup-source-identity.json",
+  "artifacts": [
+    {
+      "kind": "portable",
+      "path": "target/release/bundle/portable/vnt-remote-0.1.0-windows-x64-native-v3-portable.zip",
+      "sha256": "f5a3c793d7ae40b51fe23c0d63e82c116132b597361370edae0db1695500e247",
+      "bytes": 17185396,
+      "bundleMarkerPatch": null
+    },
+    {
+      "kind": "installed",
+      "path": "target/release/bundle/nsis/vnt-remote_0.1.0_x64-native-v3-setup.exe",
+      "sha256": "c081a7ab0a072ffe4192d0a49d63812876049d7665f9e9291586e23d6ea82099",
+      "bytes": 16457536,
+      "bundleMarkerPatch": {
+        "marker": "__TAURI_BUNDLE_TYPE_VAR_UNK -> __TAURI_BUNDLE_TYPE_VAR_NSS",
+        "bytesChanged": 3,
+        "otherwiseByteIdentical": true,
+        "buildSha256": "b67b0e5e48433d9e98fc4f8899f815b09ac259cd0b638d4b289791c9068a2221",
+        "packagedSha256": "f6e098fd050bafca2835df0c08957d83c2c7a0c3bb92b5bdb1b83b7c380c8ddc"
+      }
+    }
+  ],
+  "validation": {
+    "windowsWorkspace": [
+      "cargo check --workspace --all-targets: passed",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings: passed",
+      "cargo fmt / git diff --check: passed"
+    ],
+    "frontend": "254 tests, lint, production build, format: passed",
+    "rust": "capture 34, codec 46, host 154 passed in batch; throughput baseline insufficient in batch, unchanged threshold passed alone",
+    "native": "7 native GPU checks passed; lossy desktop color check failed near edge; output-scaled flat-neighborhood selection with unchanged tolerance passed follow-up",
+    "macos": "vnt-macos Rust wrapper metadata checked on Windows; no Apple framework compilation/linking or device run",
+    "notes": "6 note tree/format passed; 0 archived; new native Metal note remains proposed pending target verification"
+  },
+  "logs": [
+    "native-cleanup-check.log",
+    "native-cleanup-final-clippy.log",
+    "native-cleanup-tests.log",
+    "native-cleanup-throughput.log",
+    "native-cleanup-render.log",
+    "native-cleanup-gpu.log",
+    "native-cleanup-capture-v2.log",
+    "native-cleanup-portable-build.log",
+    "native-cleanup-portable-startup.json",
+    "native-cleanup-installed-build.log",
+    "native-cleanup-installed-package.json"
+  ],
+  "notPerformed": [
+    "macOS target compile/runtime",
+    "NVENC/AMF/dual-GPU acceptance",
+    "two-machine impairment and physical input-to-display acceptance",
+    "installation/deployment",
+    "long duration GPU memory checks",
+    "commit/push"
+  ]
+}

@@ -394,8 +394,11 @@ mod tests {
         let publication = Publication::new();
         let cancel = publication.subscribe(100, 60).unwrap();
         publication.publish(Arc::new(CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: 0,
+            cursor_embedded: false,
             captured_at: Instant::now(),
             width: 2,
             height: 2,

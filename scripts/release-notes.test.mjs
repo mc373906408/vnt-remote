@@ -8,7 +8,7 @@ const desktop = {
   body: '版本说明',
   assets: [
     { name: 'VNT_0.1.0_x64-setup.exe', url: 'https://example.com/setup.exe' },
-    { name: 'VNT-windows-x64-portable.exe', url: 'https://example.com/portable.exe' },
+    { name: 'VNT-windows-x64-portable.zip', url: 'https://example.com/portable.zip' },
     { name: 'VNT-macos-arm64-portable.app.zip', url: 'https://example.com/macos.zip' },
   ],
 };

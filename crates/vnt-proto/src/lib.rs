@@ -9,16 +9,20 @@ pub mod auth;
 pub mod clipboard;
 pub mod color_depth;
 pub mod control;
+pub mod cursor;
+pub mod input;
 pub mod negotiate;
 pub mod recovery;
 pub mod screen;
 pub mod session;
 pub mod system;
+pub mod timing;
+pub mod transport;
 pub mod udp;
 pub mod validation;
 
-/// First desktop release protocol.
-pub const PROTO_VER: u32 = 1;
+/// Input sequencing and datagram movement; both peers must use this version.
+pub const PROTO_VER: u32 = 3;
 
 /// 默认端口（TCP 与 UDP 各监听一份）。
 pub const DEFAULT_PORT: u16 = 29875;
@@ -106,8 +110,10 @@ pub const CAP_TEXT: u32 = 1;
 pub const CAP_IMAGE: u32 = 2;
 pub const CAP_FILES: u32 = 4;
 pub const CAP_RESOLUTION: u32 = 8;
+pub const CAP_CURSOR: u32 = 16;
 pub fn platform_capabilities() -> u32 {
     CAP_TEXT
+        | CAP_CURSOR
         | CAP_IMAGE
         | if cfg!(windows) {
             CAP_FILES | CAP_RESOLUTION

@@ -75,9 +75,19 @@ pub async fn connect_prepared(
     clipboard: Arc<crate::clipboard::ClipboardService>,
     prepared: Option<vnt_net::overlay::Prepared>,
 ) -> Result<(ClientHandle, ClientSessionInfo), String> {
+    connect_with_media(sink, params, clipboard, prepared, None).await
+}
+
+pub async fn connect_with_media(
+    sink: Arc<dyn EventSink>,
+    params: ConnectParams,
+    clipboard: Arc<crate::clipboard::ClipboardService>,
+    prepared: Option<vnt_net::overlay::Prepared>,
+    media: Option<Arc<dyn vnt_client::bridge::MediaSink>>,
+) -> Result<(ClientHandle, ClientSessionInfo), String> {
     let outputs = vnt_client::platform::Outputs {
-        client_name: "vnt-remote webview".into(),
-        media: None,
+        client_name: "vnt-remote native".into(),
+        media,
         audio: Arc::new(DesktopAudio),
     };
     let (handle, info) = vnt_client::connect_with(
@@ -496,6 +506,8 @@ mod tests {
         let (client, info) = connect_split(
             Arc::new(crate::NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -771,6 +783,8 @@ mod tests {
         let (client, info) = connect_split(
             sink.clone(),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,

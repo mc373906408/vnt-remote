@@ -55,6 +55,11 @@ pub const HEADER_LEN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
+    InputExecution(pb::InputExecution),
+    CursorUpdate(pb::CursorUpdate),
+    ClockSync(pb::ClockSync),
+    TransportFeedback(pb::TransportFeedback),
+    TransportEstimate(pb::TransportEstimate),
     ClipboardPaste(pb::ClipboardPaste),
     ClipboardPasteResult(pb::ClipboardPasteResult),
     ScreenThrottle(pb::ScreenThrottle),
@@ -100,6 +105,11 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MessageType {
+    InputExecution = 48,
+    CursorUpdate = 47,
+    ClockSync = 46,
+    TransportFeedback = 44,
+    TransportEstimate = 45,
     ClipboardPaste = 42,
     ClipboardPasteResult = 43,
     ScreenThrottle = 41,
@@ -145,6 +155,11 @@ pub enum MessageType {
 impl ControlMessage {
     pub fn msg_type(&self) -> MessageType {
         match self {
+            ControlMessage::InputExecution(_) => MessageType::InputExecution,
+            ControlMessage::CursorUpdate(_) => MessageType::CursorUpdate,
+            ControlMessage::ClockSync(_) => MessageType::ClockSync,
+            ControlMessage::TransportFeedback(_) => MessageType::TransportFeedback,
+            ControlMessage::TransportEstimate(_) => MessageType::TransportEstimate,
             ControlMessage::ScreenThrottle(_) => MessageType::ScreenThrottle,
             ControlMessage::VideoNack(_) => MessageType::VideoNack,
             ControlMessage::CursorPosition(_) => MessageType::CursorPosition,
@@ -191,6 +206,15 @@ impl ControlMessage {
     /// 序列化为完整 TCP 帧（含 5 字节头）。
     pub fn encode_frame(&self) -> Vec<u8> {
         let (ty, body) = match self {
+            ControlMessage::InputExecution(m) => (MessageType::InputExecution, m.encode_to_vec()),
+            ControlMessage::CursorUpdate(m) => (MessageType::CursorUpdate, m.encode_to_vec()),
+            ControlMessage::ClockSync(m) => (MessageType::ClockSync, m.encode_to_vec()),
+            ControlMessage::TransportFeedback(m) => {
+                (MessageType::TransportFeedback, m.encode_to_vec())
+            }
+            ControlMessage::TransportEstimate(m) => {
+                (MessageType::TransportEstimate, m.encode_to_vec())
+            }
             ControlMessage::ScreenThrottle(m) => (MessageType::ScreenThrottle, m.encode_to_vec()),
             ControlMessage::VideoNack(m) => (MessageType::VideoNack, m.encode_to_vec()),
             ControlMessage::CursorPosition(m) => (MessageType::CursorPosition, m.encode_to_vec()),
@@ -266,6 +290,11 @@ pub enum DecodeError {
 pub fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageType, usize), DecodeError> {
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     let ty = match header[0] {
+        48 => MessageType::InputExecution,
+        47 => MessageType::CursorUpdate,
+        46 => MessageType::ClockSync,
+        44 => MessageType::TransportFeedback,
+        45 => MessageType::TransportEstimate,
         41 => MessageType::ScreenThrottle,
         39 => MessageType::CursorPosition,
         38 => MessageType::StopVideo,
@@ -309,6 +338,7 @@ pub fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageType, usize), D
         other => return Err(DecodeError::UnknownType(other)),
     };
     let limit = match ty {
+        MessageType::CursorUpdate => crate::cursor::MAX_SHAPE,
         MessageType::VideoFrame => crate::udp::MAX_FRAME_BYTES + crate::recovery::MAX_METADATA + 32,
         MessageType::ScreenPacket => crate::udp::MAX_FRAME_BYTES + 1024,
         MessageType::Agent => crate::udp::MAX_FRAME_BYTES + 1024,
@@ -329,6 +359,50 @@ pub fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageType, usize), D
 /// 从 (类型, payload 字节) 解出消息。
 pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, DecodeError> {
     let msg = match ty {
+        MessageType::InputExecution => {
+            let m = pb::InputExecution::decode(body)?;
+            if m.sequence == 0
+                || m.client_sent_us == 0
+                || m.host_received_us > m.execute_start_us
+                || m.execute_start_us > m.execute_end_us
+                || m.execute_end_us - m.host_received_us > 5_000_000
+            {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::InputExecution(m)
+        }
+        MessageType::CursorUpdate => {
+            let m = pb::CursorUpdate::decode(body)?;
+            if !crate::cursor::valid(&m) {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::CursorUpdate(m)
+        }
+        MessageType::ClockSync => {
+            let m = pb::ClockSync::decode(body)?;
+            if m.session_id == 0
+                || m.client_sent_us == 0
+                || (m.host_received_us == 0) != (m.host_sent_us == 0)
+                || m.host_sent_us < m.host_received_us
+            {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::ClockSync(m)
+        }
+        MessageType::TransportFeedback => {
+            let report = pb::TransportFeedback::decode(body)?;
+            if !crate::transport::valid_feedback(&report) {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::TransportFeedback(report)
+        }
+        MessageType::TransportEstimate => {
+            let estimate = pb::TransportEstimate::decode(body)?;
+            if !(100..=200_000).contains(&estimate.video_kbps) {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::TransportEstimate(estimate)
+        }
         MessageType::CursorPosition => {
             ControlMessage::CursorPosition(pb::CursorPosition::decode(body)?)
         }
@@ -679,7 +753,7 @@ mod tests {
 
     #[test]
     fn feedback_and_extended_stats_roundtrip() {
-        assert_eq!(crate::PROTO_VER, 1);
+        assert_eq!(crate::PROTO_VER, 3);
         let report = pb::LinkFeedback {
             fec: Vec::new(),
             sequence: 7,
@@ -725,6 +799,8 @@ mod tests {
             ControlMessage::AuthResponse(pb::AuthResponse { proof: vec![1; 32] }),
             ControlMessage::AuthChallenge(pb::AuthChallenge { nonce: vec![1; 32] }),
             ControlMessage::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: crate::system::local() as i32,
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
@@ -773,6 +849,7 @@ mod tests {
                 view_only: true,
             }),
             ControlMessage::InputEvent(pb::InputEvent {
+                order: None,
                 ev: Some(pb::input_event::Ev::MouseMove(pb::MouseMove {
                     x: 0.5,
                     y: 0.25,

@@ -40,6 +40,7 @@ impl EpochMapper {
 
 pub fn valid_dependencies(d: &pb::VideoDependencies) -> bool {
     d.epoch != 0
+        && d.timing.as_ref().is_none_or(crate::timing::valid)
         && d.frame_id != 0
         && d.references.len() <= MAX_REFERENCES
         && !(d.independent && (d.unknown || !d.references.is_empty()))
@@ -48,6 +49,7 @@ pub fn valid_dependencies(d: &pb::VideoDependencies) -> bool {
 }
 pub fn valid_nack(n: &pb::VideoNack) -> bool {
     n.stream_id <= 128
+        && (1..=50).contains(&n.remaining_ms)
         && ((n.stream_id == 0) == (n.generation == 0))
         && n.epoch != 0
         && n.frame_id != 0
@@ -96,6 +98,9 @@ pub struct Stats {
     pub observed_missing_fragments: u64,
     pub observed_missing_whole_frames: u64,
     pub recovered_frames: u64,
+    /// A NACK was emitted, but only original (possibly reordered) fragments
+    /// contributed to the completed frame. Do not attribute these to RTX.
+    pub late_original_frames: u64,
     pub timed_out_frames: u64,
     pub lost_frames: u64,
     pub skipped_frames: u64,
@@ -106,6 +111,9 @@ pub struct Stats {
 }
 
 struct Pending {
+    first_received_us: u64,
+    packet_sent_us: u64,
+    packet_received_us: u64,
     meta: Option<pb::VideoDependencies>,
     header: Option<FragHeader>,
     fragments: Vec<Option<Vec<u8>>>,
@@ -118,10 +126,14 @@ struct Pending {
     deadline: Option<Instant>,
     next_nack: Instant,
     requests: u8,
+    repaired: bool,
 }
 impl Pending {
     fn missing(now: Instant, wait: Duration) -> Self {
         Self {
+            first_received_us: 0,
+            packet_sent_us: 0,
+            packet_received_us: 0,
             meta: None,
             header: None,
             fragments: vec![],
@@ -132,6 +144,7 @@ impl Pending {
             deadline: Some(now + wait),
             next_nack: now + Duration::from_millis(5),
             requests: 0,
+            repaired: false,
         }
     }
     fn complete(&self) -> bool {
@@ -232,6 +245,18 @@ impl Receiver {
         data: &[u8],
         now: Instant,
     ) {
+        self.push_timed(route, h, meta, data, now, None);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_timed(
+        &mut self,
+        route: Route,
+        h: FragHeader,
+        meta: pb::VideoDependencies,
+        data: &[u8],
+        now: Instant,
+        packet: Option<(u64, u64)>,
+    ) {
         if !valid_dependencies(&meta)
             || data.is_empty()
             || data.len() > crate::udp::DEFAULT_MTU
@@ -305,6 +330,9 @@ impl Receiver {
             s.maximum = id;
         }
         let p = s.pending.entry(id).or_insert_with(|| Pending {
+            first_received_us: 0,
+            packet_sent_us: 0,
+            packet_received_us: 0,
             meta: None,
             header: None,
             fragments: vec![],
@@ -315,6 +343,7 @@ impl Receiver {
             deadline: None,
             next_nack: now,
             requests: 0,
+            repaired: false,
         });
         if let Some(previous) = &p.meta {
             if previous != &meta
@@ -328,6 +357,7 @@ impl Receiver {
                 return;
             }
         } else {
+            p.first_received_us = crate::transport::now_us();
             p.meta = Some(meta);
             p.header = Some(h);
             p.fragments.resize(h.frag_count as usize, None);
@@ -356,6 +386,15 @@ impl Receiver {
             p.suspect(now, wait);
         }
         p.bytes += data.len();
+        if p.packet_sent_us == 0 {
+            if let Some((sent, received)) =
+                packet.filter(|(sent, received)| *sent > 0 && *received > 0)
+            {
+                p.packet_sent_us = sent;
+                p.packet_received_us = received;
+            }
+        }
+        p.repaired |= h.flags & FLAG_REPAIR != 0;
         p.fragments[idx] = Some(data.to_vec());
         p.last_progress = now;
         self.enforce_limits();
@@ -481,13 +520,25 @@ impl Receiver {
                     s.broken = None;
                     s.last_idr = None;
                 }
-                if p.requests > 0 {
+                if p.repaired {
                     s.stats.recovered_frames += 1;
+                } else if p.requests > 0 {
+                    s.stats.late_original_frames += 1;
                 }
                 s.retired = id;
                 self.ready.push_back((
                     *route,
                     ReassembledFrame {
+                        trace: crate::timing::FrameTrace {
+                            cursor_embedded: d.cursor_embedded,
+                            host: d.timing,
+                            first_received_us: p.first_received_us,
+                            packet_sent_us: p.packet_sent_us,
+                            packet_received_us: p.packet_received_us,
+                            assembled_us: crate::transport::now_us(),
+                            clock: None,
+                        },
+                        dependencies: Some(d),
                         keyframe: h.is_keyframe(),
                         pts_ms: h.pts_ms,
                         frame_seq: h.frame_seq,
@@ -538,6 +589,10 @@ impl Receiver {
                     }
                 }
                 out.push(pb::VideoNack {
+                    remaining_ms: p
+                        .deadline
+                        .map(|end| end.saturating_duration_since(now).as_millis().min(50) as u32)
+                        .unwrap_or(0),
                     stream_id: route.stream,
                     generation: route.generation,
                     epoch: s.epoch,
@@ -579,6 +634,8 @@ mod tests {
     use super::*;
     fn meta(id: u64, refs: &[u64]) -> pb::VideoDependencies {
         pb::VideoDependencies {
+            cursor_embedded: false,
+            timing: None,
             epoch: 1,
             frame_id: id,
             references: refs.to_vec(),
@@ -636,6 +693,7 @@ mod tests {
         assert_eq!(decode_dependencies(&packet), Some((next, &[7; 16][..])));
         assert!(decode_dependencies(&[255, 255]).is_none());
         let n = pb::VideoNack {
+            remaining_ms: 30,
             stream_id: 2,
             generation: 3,
             epoch: 4,
@@ -664,12 +722,37 @@ mod tests {
         let nacks = r.nacks(t + Duration::from_millis(5));
         assert_eq!(nacks.len(), 1);
         assert_eq!((nacks[0].ranges[0].first, nacks[0].ranges[0].last), (1, 1));
-        fragment(&mut r, 2, &[1], 1, 3, t + Duration::from_millis(12));
+        r.push(
+            Route::default(),
+            FragHeader {
+                session_id: 7,
+                frame_seq: 2,
+                frag_idx: 1,
+                frag_count: 3,
+                flags: FLAG_REPAIR,
+                pts_ms: 2,
+            },
+            meta(2, &[1]),
+            &[1; 16],
+            t + Duration::from_millis(12),
+        );
         assert_eq!(r.pop().unwrap().1.frame_seq, 2);
         assert!(r.idrs(t + Duration::from_secs(1)).is_empty());
         assert_eq!(r.stats(0).lost_frames, 0);
         assert_eq!(r.stats(0).recovered_frames, 1);
         assert_eq!(r.stats(0).observed_missing_fragments, 1);
+    }
+    #[test]
+    fn late_original_after_nack_is_not_attributed_to_retransmission() {
+        let t = Instant::now();
+        let mut r = started(t);
+        fragment(&mut r, 2, &[1], 0, 3, t);
+        fragment(&mut r, 2, &[1], 2, 3, t);
+        assert_eq!(r.nacks(t + Duration::from_millis(5)).len(), 1);
+        fragment(&mut r, 2, &[1], 1, 3, t + Duration::from_millis(12));
+        assert_eq!(r.pop().unwrap().1.frame_seq, 2);
+        assert_eq!(r.stats(0).recovered_frames, 0);
+        assert_eq!(r.stats(0).late_original_frames, 1);
     }
     #[test]
     fn joining_at_an_independent_frame_does_not_count_unsent_history_as_loss() {
@@ -942,6 +1025,7 @@ mod tests {
         assert_eq!(r.streams.len(), 1);
         assert!(!valid_dependencies(&meta(2, &[2])));
         let n = pb::VideoNack {
+            remaining_ms: 30,
             stream_id: 1,
             generation: 0,
             epoch: 1,

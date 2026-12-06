@@ -2,8 +2,8 @@
   "$schema": "https://schema.tauri.app/config/2",
   "build": {
     "features": [],
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeDevCommand": "python scripts/build-video-deps.py && npm run dev",
+    "beforeBuildCommand": "python scripts/build-video-deps.py && npm run build"
   },
   "bundle": {
     "active": false,

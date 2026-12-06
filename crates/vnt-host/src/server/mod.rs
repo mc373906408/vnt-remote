@@ -35,6 +35,7 @@ use vnt_codec::VideoEncoder;
 use vnt_net::datagram::Datagram as UdpSocket;
 use vnt_net::tcp::ControlChannel;
 use vnt_proto::control::{decode_udp_bind_frame, ControlMessage};
+mod input;
 use vnt_proto::negotiate::negotiate_with_decoder_hardware;
 use vnt_proto::pb;
 
@@ -250,6 +251,7 @@ impl Drop for SessionResources {
 
 #[derive(Clone)]
 struct ActiveSession {
+    input_moves: Option<tokio::sync::watch::Sender<Option<pb::ScreenPacket>>>,
     info: Option<SessionInfo>,
     /// UDP 绑定凭证（随机，仅随 Welcome 下发）：防止未认证接收端
     /// 凭猜测的 session_id 劫走视频流。
@@ -460,6 +462,20 @@ async fn start_with_source(
                         break;
                     }
                 };
+                if let Some((sid, token, packet)) = vnt_proto::input::decode_datagram(&buf[..len]) {
+                    let active = slot.lock().unwrap().get(&sid).cloned();
+                    if let Some(active) = active {
+                        if token == active.bind_token
+                            && from.ip() == active.peer_ip
+                            && *active.udp_peer.read().await == Some(from)
+                        {
+                            if let Some(moves) = active.input_moves {
+                                vnt_net::input::publish(&moves, packet);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some((sid, token)) = decode_udp_bind_frame(&buf[..len]) else {
                     continue;
                 };
@@ -697,6 +713,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
             matches!(hello.transport, 3 | 4).then_some(peer),
         ));
         let (tx, rx) = mpsc::channel(64);
+        let (input_moves, moves) = tokio::sync::watch::channel(None);
         let id = {
             let mut sessions = context.session_slot.lock().unwrap();
             loop {
@@ -705,6 +722,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
                 let id = u32::from_be_bytes(bytes).max(1);
                 if let std::collections::hash_map::Entry::Vacant(e) = sessions.entry(id) {
                     e.insert(ActiveSession {
+                        input_moves: Some(input_moves.clone()),
                         info: None,
                         bind_token: token.clone(),
                         peer_ip: peer.ip(),
@@ -724,7 +742,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         };
         tx.send(ControlMessage::Welcome(pb::Welcome {
             system: vnt_proto::system::local() as i32,
-            bind_token: token,
+            bind_token: token.clone(),
             ..Default::default()
         }))
         .await
@@ -741,6 +759,20 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         let guard = AbortTask(watcher);
         let udp = if hello.transport != 2 {
             context.udp.clone()
+        } else {
+            None
+        };
+        let _pointer_task = if matches!(hello.transport, 3 | 4) {
+            udp.as_ref().map(|udp| {
+                AbortTask(vnt_net::input::receive(
+                    udp.clone(),
+                    id,
+                    token,
+                    peer,
+                    cancel.clone(),
+                    input_moves,
+                ))
+            })
         } else {
             None
         };
@@ -800,6 +832,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
             targets,
             open,
             crate::screens::Transport {
+                moves: Some(moves),
                 session_id: id,
                 udp,
                 peer: peer_target,
@@ -814,7 +847,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
     })
 }
 
-struct AbortTask(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortTask(pub(crate) tokio::task::JoinHandle<()>);
 impl Drop for AbortTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -1135,6 +1168,7 @@ async fn handle_channel<
             let id = u32::from_be_bytes(bytes).max(1);
             if let std::collections::hash_map::Entry::Vacant(entry) = sessions.entry(id) {
                 entry.insert(ActiveSession {
+                    input_moves: None,
                     info: None,
                     bind_token: bind_token.clone(),
                     peer_ip: peer.ip(),
@@ -1152,6 +1186,9 @@ async fn handle_channel<
         sink: sink.clone(),
         reason: "connection ended".into(),
     };
+    let _wire_budget = udp
+        .as_ref()
+        .and_then(|socket| vnt_net::transport::SessionBudget::new(socket, session_id).ok());
 
     // ---- 协商 ----
     let client_codecs: Vec<vnt_proto::Codec> = hello
@@ -1259,6 +1296,7 @@ async fn handle_channel<
         String::new()
     };
     let color_depth = vnt_proto::color_depth::from_wire(hello.color_depth).unwrap();
+    let quality_mode = pb::QualityMode::try_from(hello.quality_mode).unwrap_or_default();
     let scale_target = (resolution_mode == 1).then_some((hello.target_width, hello.target_height));
     let (source_width, source_height) = cfg
         .region
@@ -1585,6 +1623,7 @@ async fn handle_channel<
     // UDP sender（分片发送视频帧）
     if transport != vnt_proto::Transport::Tcp {
         let net_rx = net_rx.take().unwrap();
+        let bitrate = cfg.bitrate_kbps;
         let udp = udp.clone().unwrap();
         let udp_peer = udp_peer.clone();
         let sent_stats = sent_stats.clone();
@@ -1632,7 +1671,7 @@ async fn handle_channel<
                         v.pts_ms,
                         &v.data,
                         v.dependencies.as_ref(),
-                        v.bitrate_kbps.saturating_mul(2),
+                        bitrate,
                     )
                     .await
                 {
@@ -1709,6 +1748,19 @@ async fn handle_channel<
         } else {
             injector
         };
+    let cursor_negotiated = hello.capabilities & vnt_proto::CAP_CURSOR != 0;
+    let _cursor_images = if cursor_negotiated {
+        let tx = control_tx.clone();
+        vnt_capture::CursorImageObserver::start(
+            monitor.name.clone(),
+            cfg.region.clone(),
+            move |cursor| tx.try_send(ControlMessage::CursorUpdate(cursor)).is_ok(),
+        )
+    } else {
+        None
+    };
+    let _cursor_policy =
+        vnt_capture::CursorLease::new(cursor_negotiated && _cursor_images.is_some());
     let _cursor = if snapshot.is_some() || service_desktop.is_some() {
         let tx = control_tx.clone();
         vnt_capture::CursorObserver::start(monitor.name.clone(), move |sample| {
@@ -1832,12 +1884,14 @@ async fn handle_channel<
                     return;
                 }
                 pipeline_loop(PipelineContext {
+                    cursor_composition: cursor_negotiated,
                     expected_monitor,
                     region,
                     service_desktop,
                     portable,
                     scale_target,
                     color_depth,
+                    quality_mode,
                     control_connected,
                     udp_reconfigure,
                     adapt_local_wait: transport == vnt_proto::Transport::Tcp && files_managed,
@@ -1889,10 +1943,24 @@ async fn handle_channel<
 
     // 会话内按住状态：连接异常中断时（控制端崩溃/断网）释放全部，
     // 避免远端卡键/卡鼠标
-    let mut held = HeldInput::default();
-    let mut held_generation = 0;
-    let mut input_available = None;
-    let mut last_input_error = Instant::now();
+    let input_allowed = {
+        let portable = portable.clone();
+        let stopped = video_stopped.clone();
+        let connected = control_connected.clone();
+        Arc::new(move || {
+            !view_only
+                && connected.load(Ordering::Acquire)
+                && portable.as_ref().is_none_or(|p| session_ready(p, &stopped))
+        })
+    };
+    let input_dispatch = input::Dispatcher::new(
+        injector.clone(),
+        input_ticket.clone(),
+        service_desktop.clone(),
+        input_allowed,
+        control_tx.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut desktop_rx = portable.as_ref().map(|p| p.ready.subscribe());
 
     // ---- TCP reader 主循环 ----
@@ -1921,11 +1989,10 @@ async fn handle_channel<
                     clipboard.control_changed(clipboard_key,
                         session_ready(portable,&video_stopped) && control_connected.load(Ordering::Acquire));
                     if !session_ready(portable,&video_stopped) {
-                        held.release_all(&*injector);
+                        input_dispatch.reset();
                         let _ = control_tx.send(portable.state(false, 0, if portable.region.is_some() { "屏幕区域暂不可用，已暂停画面与输入，恢复原桌面和显示模式后自动继续" } else { "普通桌面暂不可访问，免安装版已暂停，返回桌面后自动恢复" })).await;
                     } else {
-                        held.release_all(&*injector);
-                        held = HeldInput::default();
+                        input_dispatch.reset();
                         keyframe_gate.request_urgent();
                     }
                 }
@@ -1987,13 +2054,6 @@ async fn handle_channel<
             Ok(Some(ControlMessage::InputEvent(_))) if service_desktop.is_some() => continue,
             other => other,
         };
-        if service_desktop
-            .as_ref()
-            .is_some_and(|d| !d.accepts(held_generation))
-        {
-            held = HeldInput::default();
-            held_generation = service_desktop.as_ref().unwrap().snapshot().generation;
-        }
         match msg {
             Ok(Some(ControlMessage::StopVideo(stop))) if !stop.acknowledged => {
                 video_stopped.store(true, Ordering::Release);
@@ -2017,14 +2077,14 @@ async fn handle_channel<
             }
             Ok(Some(ControlMessage::ResetInput(_))) => {
                 clipboard.cancel_remote_paste(clipboard_key);
-                held.release_all(&*injector);
+                input_dispatch.reset();
             }
             Ok(Some(ControlMessage::TransportState(state))) => {
                 if state.kind == 0 {
                     control_connected.store(state.available, Ordering::Release);
                     clipboard.control_changed(clipboard_key, state.available);
                     if !state.available {
-                        held.release_all(&*injector);
+                        input_dispatch.reset();
                     } else {
                         udp_reconfigure.store(false, Ordering::Release);
                         keyframe_gate.request_urgent();
@@ -2040,40 +2100,9 @@ async fn handle_channel<
                     && portable
                         .as_ref()
                         .is_none_or(|p| session_ready(p, &video_stopped))
+                    && !input_dispatch.push(ev, input_epoch)
                 {
-                    if service_desktop.is_some() && held_generation != input_epoch {
-                        held = HeldInput::default();
-                        held_generation = input_epoch;
-                    }
-                    input_ticket.store(input_epoch, Ordering::Release);
-                    let result = apply_input(&*injector, &ev, &mut held);
-                    let (available, reason) = match result {
-                        InputOutcome::Applied => (true, String::new()),
-                        InputOutcome::Rejected => continue,
-                        InputOutcome::Failed(error) => (false, format!("键鼠输入失败：{error}")),
-                    };
-                    if input_available != Some(available)
-                        || (!available && last_input_error.elapsed() >= Duration::from_secs(5))
-                    {
-                        if !available {
-                            last_input_error = Instant::now();
-                        }
-                        let state = pb::DesktopState {
-                            ready: true,
-                            reason,
-                            ..Default::default()
-                        };
-                        let message = if service_desktop.is_some() {
-                            agent_message(
-                                input_epoch,
-                                pb::agent_message::Payload::InputFeedback(state),
-                            )
-                        } else {
-                            ControlMessage::DesktopState(state)
-                        };
-                        let _ = control_tx.send(message).await;
-                    }
-                    input_available = Some(available);
+                    break "输入队列拥塞".into();
                 }
             }
             Ok(Some(ControlMessage::ScreenThrottle(state))) => {
@@ -2087,6 +2116,24 @@ async fn handle_channel<
                 }
                 feedback.publish(report, Instant::now());
             }
+            Ok(Some(ControlMessage::TransportFeedback(report))) => {
+                if report.session_id == session_id {
+                    if let (Some(socket), Some(target)) = (&udp, *udp_peer.read().await) {
+                        if let Some(budget) = vnt_net::transport::feedback(socket, target, &report)
+                        {
+                            feedback.set_budget(budget);
+                        }
+                    }
+                }
+            }
+            Ok(Some(ControlMessage::TransportEstimate(estimate))) => {
+                // Both in-process screen workers and service-agent IPC can
+                // have independent file lanes. Only the trusted worker context
+                // identifies estimates produced by the connection scheduler.
+                if worker {
+                    feedback.set_budget(estimate.video_kbps);
+                }
+            }
             Ok(Some(ControlMessage::VideoNack(nack))) => {
                 if nack.stream_id == 0 {
                     if let Some(repair) = &video_repair {
@@ -2099,6 +2146,11 @@ async fn handle_channel<
                 // 驱动管线降码率（链路在丢包但发送队列未必打得满）
                 if keyframe_gate.request(Instant::now()) {
                     receiver_distress.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(Some(ControlMessage::ClockSync(p))) => {
+                if let Some(reply) = vnt_proto::timing::reply(&p, session_id) {
+                    let _ = control_tx.try_send(ControlMessage::ClockSync(reply));
                 }
             }
             Ok(Some(ControlMessage::Ping(p))) => {
@@ -2142,7 +2194,7 @@ async fn handle_channel<
     };
 
     // ---- 清理 ----
-    held.release_all(&*injector);
+    drop(input_dispatch);
     // 注销剪贴板会话：结束操作并释放源文件句柄
     drop(clipboard_guard);
     // All background tasks are owned by resources; normal and aborted exits cancel them.
@@ -2233,8 +2285,6 @@ struct VideoOut {
     dependencies: Option<pb::VideoDependencies>,
     config_revision: u64,
     desktop_generation: u64,
-    // Follow adaptive encoder changes, with 2x peak headroom for keyframes.
-    bitrate_kbps: u32,
     seq: u16,
     keyframe: bool,
     pts_ms: u32,
@@ -2277,12 +2327,14 @@ impl VideoOut {
 /// 采集端退出（排空残余帧后）或下行通道关闭同样立即退出，
 /// 防止无消费者时空转。
 struct PipelineContext {
+    cursor_composition: bool,
     expected_monitor: Option<String>,
     region: Option<vnt_capture::ScreenRegion>,
     service_desktop: Option<Arc<vnt_capture::DesktopCapture>>,
     portable: Option<Arc<portable::Portable>>,
     scale_target: Option<(u32, u32)>,
     color_depth: u32,
+    quality_mode: pb::QualityMode,
     control_connected: Arc<AtomicBool>,
     udp_reconfigure: Arc<AtomicBool>,
     // Agent IPC always uses TCP framing, including when the Broker paces UDP.
@@ -2313,12 +2365,14 @@ struct PipelineContext {
 fn pipeline_loop(context: PipelineContext) {
     let _timer = vnt_net::timing::TimerResolution::acquire();
     let PipelineContext {
+        cursor_composition,
         expected_monitor,
         region,
         service_desktop,
         portable,
         scale_target,
         color_depth,
+        quality_mode,
         control_connected,
         udp_reconfigure,
         adapt_local_wait,
@@ -2378,14 +2432,19 @@ fn pipeline_loop(context: PipelineContext) {
     );
     // 发送拥塞自适应：队列持续打满 / 接收端长时间拿不到 IDR 时降码率
     let mut congestion = SendCongestion::new(bitrate_kbps, fps);
+    congestion.set_mode(quality_mode);
+    let mut cur_quality = None;
     let mut cur_bitrate = bitrate_kbps;
     let mut cur_fps = fps;
+    let mut next_encode_at: Option<Instant> = None;
     let mut first_capture_pts = None;
     let mut encode_failures = 0;
     let mut configure_failures = 0;
     let mut video_seq: u16 = 0;
     let mut config_revision = 0u64;
     let mut dependencies = vnt_codec::dependencies::FrameTracker::new(codec);
+    let mut frame_timings = std::collections::VecDeque::<(u64, pb::FrameTiming, bool)>::new();
+    let mut cursor_cpu_fallback_logged = false;
     let mut last_stats = std::time::Instant::now();
     let mut stats_frames: u32 = 0;
     let mut stats_inputs: u32 = 0;
@@ -2420,7 +2479,7 @@ fn pipeline_loop(context: PipelineContext) {
         if adapt_local_wait {
             congestion.on_send_wait(Instant::now(), waited);
         }
-        let Some(source_frame) = subscription.recv() else {
+        let Some(mut source_frame) = subscription.recv() else {
             break;
         };
         // 原始帧只被本管线持有：编码后（或提前 continue/break 时）随之释放，
@@ -2477,11 +2536,32 @@ fn pipeline_loop(context: PipelineContext) {
         }) {
             continue;
         }
-        let Some(cropped) = cropper.process(&source_frame, region.as_ref()) else {
+        let now = Instant::now();
+        if let Some(budget) = feedback.budget() {
+            congestion.constrain_budget(budget, now);
+        }
+        if let Some((report, received_at)) = feedback.take() {
+            congestion.on_feedback(report, received_at);
+        }
+        congestion.tick(now);
+        congestion.set_background(background.load(Ordering::Acquire));
+        let (base_width, base_height) = region
+            .as_ref()
+            .map(|r| (r.width, r.height))
+            .unwrap_or((source_frame.width, source_frame.height));
+        let (base_width, base_height) = scale_target
+            .map(|t| crate::resolution::dimensions(base_width, base_height, t))
+            .unwrap_or((base_width, base_height));
+        let scale = congestion.scale_permille();
+        scaler.target = Some((
+            ((base_width * scale / 1000) & !1).max(2),
+            ((base_height * scale / 1000) & !1).max(2),
+        ));
+        let Some(frame) =
+            crate::region::FramePlan::new(&source_frame, region.as_ref(), scaler.target)
+        else {
             continue;
         };
-        let frame = scaler.process(cropped);
-        let now = Instant::now();
         // Shared capture may predate this session. Keep the wire timestamps
         // relative to the first frame received by this encoder.
         let pts_ms = if portable.is_some() || service_desktop.is_some() {
@@ -2513,15 +2593,6 @@ fn pipeline_loop(context: PipelineContext) {
             }
         }
 
-        // Each stream protects the actual encoded rectangle, including dynamic
-        // display changes and the result of region cropping/software scaling.
-        congestion.set_resolution(frame.width, frame.height);
-        if let Some((report, received_at)) = feedback.take() {
-            congestion.on_feedback(report, received_at);
-        }
-        congestion.tick(now);
-        congestion.set_background(background.load(Ordering::Acquire));
-
         // 接收端长时间拿不到关键帧（重复请求）：与队列打满等同的拥塞证据，
         // 覆盖"发送侧队列不满、但链路在丢包"的情形
         let distress = receiver_distress.load(Ordering::Relaxed);
@@ -2541,8 +2612,7 @@ fn pipeline_loop(context: PipelineContext) {
                 udp_reconfigure.store(true, Ordering::Release);
             }
             let target = congestion.target();
-            let params =
-                vnt_codec::EncodeParams::new(frame.width, frame.height, target.fps, target.kbps);
+            let params = vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
             let mut configured =
                 configure_for_frame(encoder.as_mut(), &params, &mut configure_failures);
             // Drivers can reject valid even region dimensions (for example very small crops).
@@ -2574,11 +2644,26 @@ fn pipeline_loop(context: PipelineContext) {
                     break;
                 }
             }
-            if subscription.set_fps(target.fps).is_err() {
-                break;
-            }
             cur_fps = target.fps;
             cur_bitrate = target.kbps;
+            // Quality presets are applied separately; unsupported fallback
+            // backends report that fact through ReconfigureResult.
+            match encoder.reconfigure(&params, congestion.quality()) {
+                Ok(result) => {
+                    cur_quality = (encoder.runtime_capabilities().quality_tiers
+                        && !matches!(
+                            result,
+                            vnt_codec::ReconfigureResult::Rebuilt {
+                                quality_applied: false
+                            }
+                        ))
+                    .then_some(congestion.quality());
+                }
+                Err(error) => {
+                    congestion.attempted(now);
+                    tracing::warn!("画质档位应用失败，保留当前编码器: {error}");
+                }
+            }
             congestion.applied_successfully(target);
             // First capture may already differ from the monitor dimensions in
             // Welcome (a display mode switch can race the handshake).
@@ -2621,40 +2706,27 @@ fn pipeline_loop(context: PipelineContext) {
 
         // Commit only after configuration succeeds; failures leave the applied
         // stream and subscription unchanged and are retried at most once/sec.
-        if congestion.reconfigure_due(now) {
+        if congestion.reconfigure_due(now)
+            || (encoder.runtime_capabilities().quality_tiers
+                && cur_quality != Some(congestion.quality())
+                && congestion.retry_ready(now))
+        {
             let target = congestion.target();
             congestion.attempted(now);
-            let params =
-                vnt_codec::EncodeParams::new(frame.width, frame.height, target.fps, target.kbps);
-            match encoder.configure(&params) {
-                Ok(()) => {
-                    if target.fps != cur_fps {
-                        if !control_connected.load(Ordering::Acquire) {
-                            udp_reconfigure.store(true, Ordering::Release);
-                        }
-                        if subscription.set_fps(target.fps).is_err() {
-                            break;
-                        }
-                        if control_tx
-                            .try_send(stream_config(
-                                service_desktop.is_some(),
-                                desktop_generation,
-                                pb::StreamReset {
-                                    width: frame.width,
-                                    height: frame.height,
-                                    fps: target.fps,
-                                    decoder_config: Vec::new(),
-                                },
-                            ))
-                            .is_err()
-                        {
-                            fatal!("自适应流参数无法送达，结束会话");
-                            break;
-                        }
-                        config_revision += 1;
-                        dependencies.reset(config_revision);
-                        keyframe_gate.request_urgent();
-                    }
+            let params = vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            match encoder.reconfigure(&params, congestion.quality()) {
+                Ok(result) => {
+                    tracing::debug!(?result, "编码器重配结果");
+                    cur_quality = (encoder.runtime_capabilities().quality_tiers
+                        && !matches!(
+                            result,
+                            vnt_codec::ReconfigureResult::Rebuilt {
+                                quality_applied: false
+                            }
+                        ))
+                    .then_some(congestion.quality());
+                    // Encoder timebase/GOP stay fixed. Dropping raw submissions
+                    // does not reset the reference chain or recreate the codec.
                     tracing::info!(
                         "自适应调整：{cur_fps}fps/{cur_bitrate}kbps → {}fps/{}kbps，原因：{}",
                         target.fps,
@@ -2680,13 +2752,76 @@ fn pipeline_loop(context: PipelineContext) {
 
         let mut packets = Vec::new();
         let t0 = std::time::Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
+        if next_encode_at.is_some_and(|next| t0 + Duration::from_millis(1) < next) {
+            continue;
+        }
+        next_encode_at = Some(
+            next_encode_at
+                .map(|next| (next + interval).max(t0))
+                .unwrap_or(t0 + interval),
+        );
         if service_desktop
             .as_ref()
             .is_some_and(|d| !d.accepts(desktop_generation))
         {
             continue;
         }
-        let encode_result = encoder.encode(colors.process(&frame.bgra), pts_ms, &mut packets);
+        if !cursor_composition {
+            match vnt_capture::embed_cursor(&source_frame) {
+                Ok(Some(embedded)) => {
+                    if !cursor_cpu_fallback_logged {
+                        tracing::info!("对端未协商独立光标：启用显式 CPU 光标合成回退");
+                        cursor_cpu_fallback_logged = true;
+                    }
+                    source_frame = Arc::new(embedded);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error,"未协商光标合成：CPU 光标回退失败");
+                    continue;
+                }
+            }
+        }
+        let encode_start_us = vnt_proto::transport::now_us();
+        let capture_start_us =
+            encode_start_us.saturating_sub(source_frame.captured_at.elapsed().as_micros() as u64);
+        if frame_timings.len() >= 32 {
+            frame_timings.pop_front();
+        }
+        frame_timings.push_back((
+            pts_ms,
+            pb::FrameTiming {
+                capture_start_us,
+                capture_end_us: capture_start_us
+                    .saturating_add(frame.capture_ms as u64 * 1000)
+                    .min(encode_start_us),
+                encode_start_us,
+                ..Default::default()
+            },
+            source_frame.cursor_embedded,
+        ));
+        let encode_result = (|| {
+            #[cfg(any(windows, target_os = "macos"))]
+            if color_depth == 24 {
+                if let Some(native) = &source_frame.native {
+                    if encoder.encode_native_region(native, frame.crop, pts_ms, &mut packets)? {
+                        return Ok(());
+                    }
+                }
+            }
+            let cropped = cropper
+                .process(&source_frame, region.as_ref())
+                .ok_or_else(|| vnt_codec::EncodeError::Encode("Invalid crop".into()))?;
+            let software_frame = scaler
+                .process(cropped)
+                .map_err(|e| vnt_codec::EncodeError::Encode(e.to_string()))?;
+            let pixels = software_frame
+                .pixels()
+                .map_err(|e| vnt_codec::EncodeError::Encode(e.to_string()))?;
+            encoder.encode(colors.process(pixels), pts_ms, &mut packets)
+        })();
+        let encode_end_us = vnt_proto::transport::now_us();
         let encode_ms = t0.elapsed().as_millis() as u64;
         if let Err(e) = encode_result {
             tracing::warn!("编码失败: {e}");
@@ -2739,12 +2874,22 @@ fn pipeline_loop(context: PipelineContext) {
                     permit
                 }
             };
-            let dependency = dependencies.frame(&p.data, p.keyframe);
+            let mut dependency = dependencies.frame(&p.data, p.keyframe);
+            if let Some((_, mut timing, embedded)) = frame_timings
+                .iter()
+                .position(|(pts, _, _)| *pts == p.pts_ms)
+                .and_then(|index| frame_timings.remove(index))
+            {
+                timing.encode_end_us = encode_end_us;
+                dependency.cursor_embedded = embedded;
+                dependency.timing = Some(timing);
+            } else {
+                dependency.cursor_embedded = true;
+            }
             permit.send(VideoOut {
                 dependencies: Some(dependency),
                 config_revision,
                 desktop_generation,
-                bitrate_kbps: cur_bitrate,
                 seq,
                 keyframe: p.keyframe,
                 pts_ms: pts,
@@ -2906,6 +3051,9 @@ impl SessionInputInjector {
     }
 }
 impl vnt_input::InputInjector for SessionInputInjector {
+    fn mouse_relative(&self, dx: i32, dy: i32) -> vnt_input::InputResult<()> {
+        self.inner.mouse_relative(dx, dy)
+    }
     fn mouse_move(&self, x: f32, y: f32) -> vnt_input::InputResult<()> {
         self.inner.mouse_move(x, y)
     }
@@ -3009,6 +3157,7 @@ fn configure_for_frame(
 /// 会话内按住状态（连接异常中断时据此释放，避免远端卡键/卡鼠标）。
 #[derive(Default)]
 struct HeldInput {
+    relative: pb::MouseRelative,
     /// (scancode, extended)
     keys: std::collections::HashSet<(u16, bool)>,
     buttons: std::collections::HashSet<vnt_input::MouseButton>,
@@ -3052,7 +3201,25 @@ fn apply_input(
         return InputOutcome::Rejected;
     };
     let r = match ev {
-        pb::input_event::Ev::MouseMove(m) => injector.mouse_move(m.x, m.y),
+        pb::input_event::Ev::MouseMove(m) => {
+            held.relative = Default::default();
+            injector.mouse_move(m.x, m.y)
+        }
+        pb::input_event::Ev::MouseRelative(m) => {
+            let dx = m.total_x.saturating_sub(held.relative.total_x);
+            let dy = m.total_y.saturating_sub(held.relative.total_y);
+            held.relative = *m;
+            // A reset/timeout or malicious jump must not replay unbounded motion.
+            if dx.abs() > 1_000_000 || dy.abs() > 1_000_000 {
+                return InputOutcome::Rejected;
+            }
+            if dx == 0 && dy == 0 {
+                Ok(())
+            } else {
+                injector.mouse_relative(dx as i32, dy as i32)
+            }
+        }
+        pb::input_event::Ev::Heartbeat(_) => Ok(()),
         pb::input_event::Ev::MouseButton(b) => {
             let btn = match b.button() {
                 pb::MouseButton::MouseLeft => MouseButton::Left,
@@ -3351,7 +3518,14 @@ mod input_tests {
         ];
         for ev in &events {
             assert!(matches!(
-                apply_input(&injector, &pb::InputEvent { ev: Some(*ev) }, &mut held),
+                apply_input(
+                    &injector,
+                    &pb::InputEvent {
+                        order: None,
+                        ev: Some(*ev)
+                    },
+                    &mut held
+                ),
                 InputOutcome::Applied
             ));
         }
@@ -3363,7 +3537,14 @@ mod input_tests {
                 _ => unreachable!(),
             }
             assert!(matches!(
-                apply_input(&injector, &pb::InputEvent { ev: Some(ev) }, &mut held),
+                apply_input(
+                    &injector,
+                    &pb::InputEvent {
+                        order: None,
+                        ev: Some(ev)
+                    },
+                    &mut held
+                ),
                 InputOutcome::Failed(_)
             ));
         }
@@ -3392,7 +3573,14 @@ mod input_tests {
                     down,
                 }),
             ] {
-                apply_input(&injector, &pb::InputEvent { ev: Some(ev) }, &mut held);
+                apply_input(
+                    &injector,
+                    &pb::InputEvent {
+                        order: None,
+                        ev: Some(ev),
+                    },
+                    &mut held,
+                );
             }
         }
         assert!(held.keys.is_empty());

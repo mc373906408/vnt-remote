@@ -90,8 +90,19 @@ mod windows_clipboard_tests {
         assert_eq!(text.as_deref(), Some("剪贴板回读 ✅"));
         let maximum = "x".repeat(vnt_proto::control::MAX_CLIPBOARD_TEXT);
         win::set_text(&maximum).unwrap();
+        // Clipboard viewers can briefly own the clipboard after WM_CLIPBOARDUPDATE,
+        // including on the large-text round trip. Keep the content assertion strict.
+        let actual = (0..20)
+            .find_map(|_| match win::read() {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                }
+            })
+            .expect("clipboard remained locked after writing large text");
         assert!(
-            matches!(win::read().unwrap(), Some(ClipboardContent::Text(value)) if value == maximum),
+            matches!(actual, Some(ClipboardContent::Text(value)) if value == maximum),
             "4 MiB ASCII text must not be truncated to a UTF-16 byte bound"
         );
 

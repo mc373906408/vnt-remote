@@ -5520,6 +5520,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "vnt-macos",
+ "vnt-proto",
  "windows 0.61.3",
 ]
 
@@ -5567,6 +5568,7 @@ dependencies = [
  "log",
  "memchr",
  "openh264",
+ "screencap",
  "serde_json",
  "thiserror 2.0.21",
  "vnt-capture",
@@ -5763,7 +5765,24 @@ dependencies = [
  "vnt-macos",
  "vnt-net",
  "vnt-proto",
+ "vnt-render",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "vnt-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "cc",
+ "log",
+ "serde",
+ "serde_json",
+ "vnt-capture",
+ "vnt-codec",
+ "vnt-proto",
+ "windows 0.62.2",
 ]
 
 [[package]]

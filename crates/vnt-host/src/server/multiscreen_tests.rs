@@ -2,6 +2,22 @@ use super::*;
 use crate::config::{AppConfig, CaptureTarget};
 use std::collections::HashSet;
 
+fn feedback_task(
+    client: &vnt_net::session::SessionChannel,
+    receiver: &mut vnt_net::udp::UdpVideoReceiver,
+) -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+    receiver.set_recovery_sender(tx);
+    let mut writer = client.fork_writer().unwrap();
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if writer.send_owned(message).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an accessible interactive Windows desktop; captures pixels in memory over loopback"]
 async fn native_full_display_and_region_stream_concurrently() {
@@ -264,6 +280,7 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
     let (mut second, _) = connect(host.port, &saved.password, vnt_proto::Transport::Tcp).await;
     collect_tcp(&mut second, &[1, 2]).await;
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(64);
+    let mut feedback = None;
     let mut receiver = if transport != vnt_proto::Transport::Tcp {
         let address = SocketAddr::from(([127, 0, 0, 1], host.port));
         let mut receiver = if let Some(media) = media {
@@ -274,6 +291,7 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
         receiver.set_session(welcome.session_id);
         receiver.set_fec(fec);
         receiver.set_audio_sender(audio_tx);
+        feedback = Some(feedback_task(&first, &mut receiver));
         receiver
             .send_bind(welcome.session_id, &welcome.bind_token)
             .await
@@ -387,6 +405,9 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
         collect_tcp(&mut first, &[2]).await;
     }
     host.stop().await;
+    if let Some(task) = feedback {
+        task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -452,12 +473,14 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
     .await
     .unwrap();
     let (first, welcome) = connect(host.port, &saved.password, transport).await;
+    let mut feedback = None;
     let mut receiver = if transport != vnt_proto::Transport::Tcp {
         let mut rx =
             vnt_net::udp::UdpVideoReceiver::bind(SocketAddr::from(([127, 0, 0, 1], host.port)))
                 .await
                 .unwrap();
         rx.set_session(welcome.session_id);
+        feedback = Some(feedback_task(&first, &mut rx));
         rx.send_bind(welcome.session_id, &welcome.bind_token)
             .await
             .unwrap();
@@ -581,7 +604,10 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
         loop {
             let (id, _, s) = stats_rx.recv().await.unwrap();
             if id == 2 && s.applied_fps == 15 {
-                assert_eq!(s.applied_bitrate_kbps, 2000);
+                // Visibility restores submission cadence immediately, while
+                // v3 keeps the bitrate within the shared connection budget.
+                assert!(s.applied_bitrate_kbps > 0 && s.applied_bitrate_kbps <= 2000);
+                assert_eq!(s.applied_bitrate_kbps, s.target_bitrate_kbps);
                 break;
             }
         }
@@ -603,6 +629,9 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
     first_task.abort();
     second_task.abort();
     udp_task.abort();
+    if let Some(task) = feedback {
+        task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -470,6 +470,7 @@ pub async fn client_connect(
     mut params: ConnectParams,
 ) -> Result<crate::client::ClientSessionInfo, String> {
     params.validate()?;
+    crate::video::negotiate(&mut params).await?;
     let mut resolution_notice = state
         .resolution_notices
         .lock()
@@ -499,6 +500,7 @@ pub async fn client_connect(
     }
     let label = window.label().to_string();
     crate::remote_windows::close_children(&app, &label);
+    crate::video::close(&app, &label);
     let (generation, cancel) = state
         .client
         .lock()
@@ -520,6 +522,14 @@ pub async fn client_connect(
             .clone(),
     ));
     let clipboard = state.clipboard.clone();
+    let video_event = crate::video::event(app.clone(), label.clone(), generation, sink.3.clone());
+    let hardware = params.hardware_codecs.clone();
+    let video = tauri::async_runtime::spawn_blocking(move || {
+        crate::video::VideoSession::new(hardware, video_event)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let media = video.clone();
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("连接已取消".to_string()),
@@ -543,7 +553,7 @@ pub async fn client_connect(
                 params.host = prepared.peer.ip().to_string(); params.port = prepared.peer.port();
                 Some(prepared)
             } else { None };
-            crate::client::connect_prepared(sink, params, clipboard, prepared).await
+            crate::client::connect_with_media(sink, params, clipboard, prepared, Some(media)).await
         } => result,
     };
     let mut clients = state.client.lock().unwrap();
@@ -553,7 +563,9 @@ pub async fn client_connect(
     if !resolution_notice.is_empty() {
         info.resolution_reason = resolution_notice;
     }
+    video.set_control(handle.control_tx.clone());
     connections.commit(generation, handle)?;
+    connections.video = Some(video);
     connections.info = Some(info.clone());
     Ok(info)
 }
@@ -593,6 +605,7 @@ pub async fn client_disconnect(
         return Ok(());
     }
     crate::remote_windows::close_children(&app, window.label());
+    crate::video::close(&app, window.label());
     let mut clients = state.client.lock().unwrap();
     let Some(connections) = clients.get_mut(window.label()) else {
         return Ok(());
@@ -622,6 +635,8 @@ pub async fn client_send_input(
 #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardCaptureArea {
+    #[serde(default)]
+    pub relative: bool,
     pub left: i32,
     pub top: i32,
     pub right: i32,
@@ -977,6 +992,7 @@ pub async fn open_control_window(
     .min_inner_size(800.0, 520.0)
     // 自绘标题栏：连接信息合并进标题栏，与主窗口保持一致
     .decorations(false)
+    .transparent(true)
     .build();
     if let Err(error) = result {
         state.resolution_notices.lock().unwrap().remove(&label);

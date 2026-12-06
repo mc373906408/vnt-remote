@@ -75,7 +75,7 @@ fn capture_and_stop() {
             break;
         };
         assert_eq!(
-            frame.bgra.len(),
+            frame.pixels().unwrap().len(),
             frame.width as usize * frame.height as usize * 4
         );
         timestamps.push(frame.pts_ms);

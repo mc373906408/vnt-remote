@@ -1,6 +1,6 @@
 # macOS 免安装版
 
-支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端均须使用协议 v1 的版本。
+支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端均须使用协议 v3 的版本。
 
 ## 下载与运行
 
@@ -36,7 +36,13 @@ ad-hoc 签名的应用身份绑定到具体构建。修改代码并重新打包�
 
 ## 功能边界
 
-支持多屏和区域共享、屏幕拆分窗口、TCP / TCP+UDP / QUIC / VNT、H.264 / HEVC 硬件编码、H.264 软件兜底、文本/图片双向剪贴板和系统音频。主控按 WebKit 实际能力探测解码格式，H.264 是互通基线；没有可用 HEVC 解码器时不会协商 HEVC。Mac 被控端不提供 AV1 编码。
+支持多屏和区域共享、屏幕拆分窗口、TCP / TCP+UDP / QUIC / VNT、H.264 / HEVC 硬件编码、H.264 软件兜底、文本/图片双向剪贴板和系统音频。主控通过 FFmpeg VideoToolbox / 软件解码和 Metal 纹理导入的真实样本探测能力，H.264 是互通基线。Mac 被控端不提供 AV1 编码。
+
+ScreenCaptureKit 通过四槽 GPU 复制池发布原生帧，慢消费者不持有系统采集缓冲。Metal 完成裁剪、缩放和 BT.709 limited NV12 转换，再提交 VideoToolbox；软件编码按需回读。码率更新仅在 VideoToolbox 接受设置时报告热应用；尺寸、GOP 或画质变更先建立替代实例，失败保留当前实例。编码样本成功才上报能力。
+
+显示使用原生 Metal，与 Windows 共用 Rust 生命周期接口。四槽展示纹理独立于解码参考帧，取得 drawable 后选择最新帧；双 drawable 池配合单个未完成提交，提交完成和屏幕实际显示分别统计。设备错误走原有恢复及同格式软解路径，已移除 wgpu。当前改造尚未在真实 Mac 编译和运行验收。
+
+Mac 主控可合成 Windows 被控端发送的独立光标；Mac 被控端当前继续在采集画面中包含光标，不声明独立形状采集能力。Mac 相对鼠标通过 Pointer Lock 使用相同累计位移协议，Windows 使用 Raw Input。输入租约和音频独立调度共用协议 v3。
 
 涉及 Mac 的连接不支持文件或文件夹剪贴板，界面明确提示；协议能力协商会阻止 Windows 向 Mac 发送文件清单和文件请求。Mac 不修改物理显示模式，支持会话内视频缩放；收到物理分辨率修改请求时回退软件缩放并返回原因。
 
@@ -52,6 +58,7 @@ macOS 被控只在当前登录且解锁的用户会话中工作，不提供开�
 
 ```sh
 npm ci
+python3 scripts/build-video-deps.py
 npm run dev:macos
 npm run build:portable
 ```
@@ -78,19 +85,14 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo test --workspace --exclude vnt-remote --lock
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo test -p vnt-remote --lib --locked
 
 # 交互桌面：会真实抓屏，在内存中编码，不保存画面
-cargo test -p vnt-macos native_capture_and_encoding -- --ignored --nocapture --test-threads=1
+VNT_TEST_NATIVE_GPU=1 bash scripts/test-macos-native.sh
 cargo test -p vnt-capture --test desktop_idle -- --ignored --test-threads=1
 ```
 
 会话状态的原生回归测试使用模拟系统字典，不请求权限或抓屏：
 
 ```sh
-clang -fobjc-arc -fblocks -mmacosx-version-min=14.0 -Wno-unused-parameter \
-  crates/vnt-macos/tests/session_state.m -o target/debug/macos-session-state-test \
-  -framework AppKit -framework ApplicationServices -framework ScreenCaptureKit \
-  -framework VideoToolbox -framework AVFoundation -framework AudioToolbox \
-  -framework Security -framework CoreMedia -framework CoreVideo -framework CoreAudio
-target/debug/macos-session-state-test
+bash scripts/test-macos-native.sh
 ```
 
 发布前人工验收 Mac→Windows、Windows→Mac、Mac→Mac：TCP/UDP、双屏和 Retina/非 Retina 混用、区域框选、窗口拆分、Shift/Command/Option、拖拽和滚轮、文本/透明 PNG、系统声音及音频设备拔插。覆盖拒绝/撤销权限、锁屏、睡眠唤醒、显示器拔插、断线重连和退出。真实剪贴板、输入和音频测试只在明确准备好的交互桌面上执行。

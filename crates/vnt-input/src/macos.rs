@@ -18,6 +18,9 @@ impl InputInjector for MacInputInjector {
     fn mouse_move(&self, x: f32, y: f32) -> InputResult<()> {
         self.send(0, x as f64, y as f64, false)
     }
+    fn mouse_relative(&self, dx: i32, dy: i32) -> InputResult<()> {
+        self.send(4, f64::from(dx), f64::from(dy), false)
+    }
     fn mouse_button(&self, b: MouseButton, down: bool) -> InputResult<()> {
         self.send(
             1,

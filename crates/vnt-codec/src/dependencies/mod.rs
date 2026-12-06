@@ -115,6 +115,8 @@ impl FrameTracker {
         references.dedup();
         if references.len() > vnt_proto::recovery::MAX_REFERENCES {
             return VideoDependencies {
+                cursor_embedded: false,
+                timing: None,
                 epoch: self.epoch,
                 frame_id: id,
                 references: vec![],
@@ -123,6 +125,8 @@ impl FrameTracker {
             };
         }
         VideoDependencies {
+            cursor_embedded: false,
+            timing: None,
             epoch: self.epoch,
             frame_id: id,
             references,

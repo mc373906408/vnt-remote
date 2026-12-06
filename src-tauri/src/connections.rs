@@ -9,6 +9,7 @@ pub struct Connections {
     pending: Option<CancellationToken>,
     pub handle: Option<ClientHandle>,
     pub info: Option<crate::client::ClientSessionInfo>,
+    pub video: Option<std::sync::Arc<crate::video::VideoSession>>,
     pub input_lane: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub keyboard_owner: Option<String>,
 
@@ -18,6 +19,7 @@ pub struct Connections {
 
 impl Connections {
     pub fn cancel(&mut self) {
+        self.video = None;
         self.info = None;
         self.keyboard_owner = None;
         self.input_lane = Default::default();

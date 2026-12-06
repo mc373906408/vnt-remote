@@ -508,7 +508,10 @@ impl Decoder {
         f.ratio_permille = g.ratio;
     }
     pub fn take_reports(&mut self, stream: Option<u32>) -> Vec<pb::FecFeedback> {
-        self.expire(Instant::now());
+        // Report the receiver's last advanced state. Advancing with a hidden
+        // wall clock here races the explicit arrival/expiry clock (and can
+        // classify an original as lost while its reorder window is still open).
+        // The receive loop calls expire on every poll, even during silence.
         let keys: Vec<_> = self
             .reports
             .keys()
@@ -1110,16 +1113,19 @@ mod tests {
         let target = std::net::SocketAddr::from(([127, 0, 0, 1], rx.local_addr().unwrap().port()));
         let relay_addr = relay.local_addr().unwrap();
         let proxy = tokio::spawn(async move {
-            let mut buf = vec![0; MAX_PACKET];
+            let mut buf = vec![0; MAX_PACKET + vnt_proto::transport::HEADER];
             let mut block = Vec::new();
             loop {
                 let (len, _) = relay.recv_from(&mut buf).await.unwrap();
                 let p = &buf[..len];
-                let (i, k, m) = (p[33] as usize, p[34] as usize, p[35] as usize);
+                let (_, inner) = vnt_proto::transport::Header::decode(p).unwrap();
+                let (i, k, m) = (inner[33] as usize, inner[34] as usize, inner[35] as usize);
                 if m < 2 || i >= 2 {
                     block.push(p.to_vec());
                 }
-                if i + 1 == k + m {
+                // The connection redundancy gate may omit tail parity. Flush
+                // originals as soon as the block is complete, then each parity.
+                if i + 1 >= k {
                     for p in block.drain(..).rev() {
                         relay.send_to(&p, target).await.unwrap();
                         relay.send_to(&p, target).await.unwrap();

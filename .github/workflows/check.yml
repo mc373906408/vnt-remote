@@ -15,6 +15,19 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          install: make nasm pkgconf diffutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate MSYS2 build tools
+        shell: msys2 {0}
+        run: |
+          echo "VNT_MSYS2=$(cygpath -m /)" >> "$GITHUB_ENV"
+          echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
+      - name: Build MSVC native decoder SDK
+        run: python scripts/build-video-deps.py
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
@@ -40,6 +53,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: test "$(uname -m)" = arm64
+      - run: brew install nasm pkg-config
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 scripts/build-video-deps.py
+      - name: Native macOS session-state regression
+        run: bash scripts/test-macos-native.sh
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check

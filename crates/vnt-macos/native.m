@@ -1,11 +1,11 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
-#import <VideoToolbox/VideoToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <Security/Security.h>
 #include <pthread.h>
+#include <math.h>
 
 static NSString *displayName(CGDirectDisplayID display);
 
@@ -252,10 +252,15 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
     }
 }
 
+void *vnt_capture_open(void);
+void vnt_capture_close(void *capture);
+int vnt_capture_copy(void *capture,void *source,void **output);
 @interface VNTStream : NSObject <SCStreamOutput, SCStreamDelegate>
 @property SCStream *stream;
 @property NSCondition *condition;
-@property NSMutableData *pixels;
+@property (assign) CVPixelBufferRef pixel;
+@property (assign) void *copier;
+@property double captureTime;
 @property NSMutableData *audio;
 @property uint32_t width;
 @property uint32_t height;
@@ -263,6 +268,7 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
 @property BOOL audioOnly;
 @end
 @implementation VNTStream
+- (void)dealloc { if (_pixel) CVPixelBufferRelease(_pixel); if(_copier)vnt_capture_close(_copier); }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     [self.condition lock]; self.failed = YES; [self.condition broadcast]; [self.condition unlock];
 }
@@ -275,15 +281,18 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
             NSDictionary *a = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
             if ([a[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
         }
-        CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
-        size_t w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel), stride = CVPixelBufferGetBytesPerRow(pixel);
+        size_t w = CVPixelBufferGetWidth(pixel), h = CVPixelBufferGetHeight(pixel);
         if (w && h && w <= 16384 && h <= 16384 && w*h <= 64*1024*1024) {
+            void *copied=NULL;
+            int result=vnt_capture_copy(self.copier,pixel,&copied);
+            if(result<0){[self.condition lock];self.failed=YES;[self.condition signal];[self.condition unlock];}
+            if(result!=1)return;
             [self.condition lock]; self.width = (uint32_t)w; self.height = (uint32_t)h;
-            [self.pixels setLength:w*h*4];
-            for (size_t row=0; row<h; row++) memcpy((uint8_t *)self.pixels.mutableBytes+row*w*4, (uint8_t *)CVPixelBufferGetBaseAddress(pixel)+row*stride, w*4);
+            CVPixelBufferRef previous=self.pixel;self.pixel=copied;
+            self.captureTime=CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+            if(previous)CVPixelBufferRelease(previous);
             [self.condition signal]; [self.condition unlock];
         }
-        CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
     } else if (type == SCStreamOutputTypeAudio) {
         const AudioStreamBasicDescription *format = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
         if (!format || format->mFormatID != kAudioFormatLinearPCM || !(format->mFormatFlags & kAudioFormatFlagIsFloat) || format->mBitsPerChannel != 32) return;
@@ -316,7 +325,8 @@ void *vnt_stream_open(uint32_t display, bool audio) {
         SCDisplay *selected = nil;
         for (SCDisplay *d in content.displays) if (d.displayID == (display ?: CGMainDisplayID())) selected = d;
         if (!selected) return NULL;
-        VNTStream *s = [VNTStream new]; s.condition = [NSCondition new]; s.pixels = [NSMutableData data]; s.audio = [NSMutableData data]; s.audioOnly = audio;
+        VNTStream *s = [VNTStream new]; s.condition = [NSCondition new]; s.audio = [NSMutableData data]; s.audioOnly = audio;
+        if(!audio){s.copier=vnt_capture_open();if(!s.copier)return NULL;}
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         SCStreamConfiguration *config = [SCStreamConfiguration new];
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(selected.displayID);
@@ -347,14 +357,39 @@ void vnt_stream_close(void *p) {
 intptr_t vnt_stream_read(void *p, uint8_t *output, size_t capacity, uint32_t *width, uint32_t *height) {
     @autoreleasepool {
         VNTStream *s = (__bridge VNTStream *)p; [s.condition lock];
-        if (!(s.audioOnly ? s.audio.length : s.pixels.length) && !s.failed) [s.condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-        NSData *data = s.audioOnly ? s.audio : s.pixels;
+        if (!s.audioOnly) { [s.condition unlock];return -1; }
+        if (!s.audio.length && !s.failed) [s.condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        NSData *data = s.audio;
         *width = s.width; *height = s.height;
         intptr_t n = s.failed ? -1 : data.length > capacity ? -2 : (intptr_t)data.length;
         if (n > 0) memcpy(output, data.bytes, n);
         if (s.audioOnly && n >= 0) [s.audio setLength:0];
         [s.condition unlock]; return n;
     }
+}
+// Transfers a retain on the latest independent GPU copy, never on the system
+// capture buffer. Slow consumers can exhaust only the bounded application pool.
+int vnt_stream_native(void *p,void **pixel,uint32_t *width,uint32_t *height,uint64_t *age_us) {
+    @autoreleasepool {
+        VNTStream *s=(__bridge VNTStream *)p;[s.condition lock];
+        if(!s.pixel && !s.failed)[s.condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        int result=s.failed || s.audioOnly ? -1 : s.pixel ? 1 : 0;
+        if(result==1){
+            *pixel=CVPixelBufferRetain(s.pixel);*width=s.width;*height=s.height;
+            double age=CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))-s.captureTime;
+            *age_us=isfinite(age) && age>=0 ? (uint64_t)(fmin(age,3600)*1000000) : 0;
+        }
+        [s.condition unlock];return result;
+    }
+}
+void vnt_pixel_release(void *pixel) { CVPixelBufferRelease(pixel); }
+bool vnt_pixel_read(void *raw,uint8_t *output,size_t capacity) {
+    CVPixelBufferRef pixel=raw;size_t w=CVPixelBufferGetWidth(pixel),h=CVPixelBufferGetHeight(pixel);
+    if(CVPixelBufferGetPixelFormatType(pixel)!=kCVPixelFormatType_32BGRA || w*h*4>capacity)return false;
+    if(CVPixelBufferLockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly))return false;
+    const uint8_t *base=CVPixelBufferGetBaseAddress(pixel);size_t stride=CVPixelBufferGetBytesPerRow(pixel);
+    if(base)for(size_t y=0;y<h;++y)memcpy(output+y*w*4,base+y*stride,w*4);
+    CVPixelBufferUnlockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly);return base!=NULL;
 }
 bool vnt_input(uint32_t display, int kind, double a, double b, bool down) {
     if (!AXIsProcessTrusted() || !CGDisplayIsActive(display)) return false;
@@ -366,10 +401,13 @@ bool vnt_input(uint32_t display, int kind, double a, double b, bool down) {
     static int clickButton = -1, clickCount = 0;
     pthread_mutex_lock(&inputLock);
     CGEventRef event = NULL;
-    if (kind == 0) {
-        CGRect r = CGDisplayBounds(display); point = CGPointMake(r.origin.x+fmax(0,fmin(1,a))*fmax(0,r.size.width-1), r.origin.y+fmax(0,fmin(1,b))*fmax(0,r.size.height-1));
+    if (kind == 0 || kind == 4) {
+        CGRect r = CGDisplayBounds(display);
+        if (kind == 4) point=CGPointMake(fmax(r.origin.x,fmin(CGRectGetMaxX(r)-1,point.x+a)),fmax(r.origin.y,fmin(CGRectGetMaxY(r)-1,point.y+b)));
+        else point = CGPointMake(r.origin.x+fmax(0,fmin(1,a))*fmax(0,r.size.width-1), r.origin.y+fmax(0,fmin(1,b))*fmax(0,r.size.height-1));
         CGEventType type = (buttons[0] || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft)) ? kCGEventLeftMouseDragged : (buttons[1] || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonRight)) ? kCGEventRightMouseDragged : kCGEventMouseMoved;
         event = CGEventCreateMouseEvent(NULL, type, point, kCGMouseButtonLeft);
+        if(kind==4 && event) {CGEventSetIntegerValueField(event,kCGMouseEventDeltaX,(int64_t)a);CGEventSetIntegerValueField(event,kCGMouseEventDeltaY,(int64_t)b);}
     } else if (kind == 1) {
         int button = (int)a; CGEventType type = button == 0 ? (down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp) : button == 1 ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp) : (down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp);
         event = CGEventCreateMouseEvent(NULL, type, point, button);
@@ -394,69 +432,6 @@ bool vnt_input(uint32_t display, int kind, double a, double b, bool down) {
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, 0x564e5444);
     CGEventPost(kCGHIDEventTap, event); CFRelease(event);
     pthread_mutex_unlock(&inputLock); return true;
-}
-
-typedef struct { VTCompressionSessionRef session; uint32_t width, height; NSMutableData *packet; BOOL key; OSStatus error; } VNTEncoder;
-static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
-    VNTEncoder *e = ref; e->error = status; if (status || !sample || !CMSampleBufferDataIsReady(sample)) return;
-    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
-    e->key = !attachments.count || ![attachments[0][(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
-    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-    BOOL hevc = CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC;
-    int header = 4;
-    if (e->key) {
-        size_t count = 0;
-        if (hevc) CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &count, &header);
-        else CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &count, &header);
-        for (size_t i=0; i<count; i++) {
-            const uint8_t *bytes = NULL; size_t length = 0;
-            OSStatus s = hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &bytes, &length, NULL, NULL) : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &bytes, &length, NULL, NULL);
-            if (!s) { [e->packet appendBytes:"\0\0\0\1" length:4]; [e->packet appendBytes:bytes length:length]; }
-        }
-    }
-    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample); size_t length = CMBlockBufferGetDataLength(block);
-    NSMutableData *data = [NSMutableData dataWithLength:length];
-    if (CMBlockBufferCopyDataBytes(block, 0, length, data.mutableBytes)) { e->error = -1; return; }
-    const uint8_t *bytes = data.bytes; size_t at = 0;
-    while (at+(size_t)header <= length) {
-        uint32_t n = 0; for (int j=0; j<header; j++) n = (n<<8) | bytes[at++];
-        if (n > length-at) { e->error = -1; return; }
-        [e->packet appendBytes:"\0\0\0\1" length:4]; [e->packet appendBytes:bytes+at length:n]; at += n;
-    }
-}
-void *vnt_encoder_open(bool hevc, uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate) {
-    @autoreleasepool {
-        VNTEncoder *e = calloc(1, sizeof(*e)); e->width = w; e->height = h;
-        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
-        OSStatus s = VTCompressionSessionCreate(NULL, w, h, hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec, NULL, NULL, encoded, e, &e->session);
-        if (s) { free(e); return NULL; }
-        s = VTSessionSetProperty(e->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-        s |= VTSessionSetProperty(e->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-        s |= VTSessionSetProperty(e->session, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrate*1000));
-        s |= VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
-        s |= VTSessionSetProperty(e->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(MAX(fps*2,30)));
-        s |= VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ProfileLevel, hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
-        s |= VTCompressionSessionPrepareToEncodeFrames(e->session);
-        if (s) { VTCompressionSessionInvalidate(e->session); CFRelease(e->session); free(e); return NULL; }
-        return e;
-    }
-}
-void vnt_encoder_close(void *p) { VNTEncoder *e = p; VTCompressionSessionInvalidate(e->session); CFRelease(e->session); e->packet = nil; free(e); }
-intptr_t vnt_encoder_frame(void *p, const uint8_t *pixels, uint64_t pts, bool key, uint8_t *output, size_t capacity, bool *isKey) {
-    @autoreleasepool {
-        VNTEncoder *e = p; e->packet = [NSMutableData data]; e->error = 0;
-        CVPixelBufferRef pixel = NULL;
-        if (CVPixelBufferCreate(NULL, e->width, e->height, kCVPixelFormatType_32BGRA, NULL, &pixel)) return -1;
-        CVPixelBufferLockBaseAddress(pixel, 0); size_t stride = CVPixelBufferGetBytesPerRow(pixel);
-        for (size_t y=0; y<e->height; y++) memcpy((uint8_t *)CVPixelBufferGetBaseAddress(pixel)+y*stride, pixels+y*e->width*4, e->width*4);
-        CVPixelBufferUnlockBaseAddress(pixel, 0);
-        NSDictionary *options = key ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
-        OSStatus s = VTCompressionSessionEncodeFrame(e->session, pixel, CMTimeMake(pts, 1000), kCMTimeInvalid, (__bridge CFDictionaryRef)options, NULL, NULL);
-        CVPixelBufferRelease(pixel);
-        if (!s) s = VTCompressionSessionCompleteFrames(e->session, kCMTimeInvalid);
-        if (s || e->error || e->packet.length > capacity) return -1;
-        memcpy(output, e->packet.bytes, e->packet.length); *isKey = e->key; return e->packet.length;
-    }
 }
 
 @interface VNTRender : NSObject

@@ -203,7 +203,7 @@ mod host_state_tests {
                 ..Default::default()
             };
             save_at(&directory.path().join("config.json"), &config).unwrap();
-            assert_eq!(host_enabled_at(directory.path()).unwrap(), false);
+            assert!(!host_enabled_at(directory.path()).unwrap());
             save_host_enabled_at(directory.path(), false).unwrap();
             save_at(
                 &directory.path().join("config.json"),

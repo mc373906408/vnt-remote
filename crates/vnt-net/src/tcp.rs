@@ -380,6 +380,7 @@ mod tests {
             ControlMessage::Ping(vnt_proto::pb::Ping { timestamp_ms: 7 }),
             ControlMessage::RequestKeyframe,
             ControlMessage::InputEvent(pb::InputEvent {
+                order: None,
                 ev: Some(pb::input_event::Ev::Key(pb::KeyEvent {
                     scancode: 0x1E,
                     extended: false,

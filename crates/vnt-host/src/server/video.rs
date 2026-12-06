@@ -31,7 +31,6 @@ mod tests {
             dependencies: None,
             config_revision: 0,
             desktop_generation: 0,
-            bitrate_kbps: 8000,
             seq: pts_ms as u16,
             keyframe: pts_ms == 0,
             pts_ms,
@@ -69,8 +68,11 @@ mod tests {
     fn pipeline_frames_are_released_when_dropped() {
         // 管线不再归还原始帧：帧随 Arc 释放，不设回收/复用步骤
         let frame = Arc::new(CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: 0,
+            cursor_embedded: false,
             captured_at: Instant::now(),
             width: 2,
             height: 2,

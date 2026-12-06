@@ -1,0 +1,269 @@
+{
+  "method": "same-process DXGI-first capture, GPU crop/scale/NV12, vendor encode, D3D11VA and flip-model present; final-frame readback only for color validation; no network/scanout acceptance",
+  "results": [
+    {
+      "captureToSubmit": {
+        "p50_ms": 25.0,
+        "p90_ms": 28.202,
+        "p95_ms": 29.048,
+        "p99_ms": 35.052,
+        "samples": 1180
+      },
+      "codec": "h264",
+      "codecWait": {
+        "p50_ms": 9.409,
+        "p90_ms": 10.85,
+        "p95_ms": 11.337,
+        "p99_ms": 13.579,
+        "samples": 1180
+      },
+      "colorSamples": 1444,
+      "crop": [0, 0, 1920, 1080],
+      "decode": {
+        "p50_ms": 0.326,
+        "p90_ms": 0.428,
+        "p95_ms": 0.489,
+        "p99_ms": 0.595,
+        "samples": 1180
+      },
+      "encode": {
+        "p50_ms": 9.961,
+        "p90_ms": 11.504,
+        "p95_ms": 11.941,
+        "p99_ms": 14.315,
+        "samples": 1180
+      },
+      "encoder": "QSV / VPL D3D11",
+      "frames": 1200,
+      "height": 1080,
+      "physicalDisplayTime": null,
+      "presentSubmitFps": 59.483515023461536,
+      "steadyCaptureSubscriptionDrops": 0,
+      "transfer": {
+        "p50_ms": 0.072,
+        "p90_ms": 0.108,
+        "p95_ms": 0.122,
+        "p99_ms": 0.163,
+        "samples": 1180
+      },
+      "transformSubmit": {
+        "p50_ms": 0.445,
+        "p90_ms": 0.617,
+        "p95_ms": 0.699,
+        "p99_ms": 0.864,
+        "samples": 1180
+      },
+      "warmupFrames": 20,
+      "width": 1920
+    },
+    {
+      "captureToSubmit": {
+        "p50_ms": 22.357,
+        "p90_ms": 23.343,
+        "p95_ms": 24.371,
+        "p99_ms": 24.835,
+        "samples": 40
+      },
+      "codec": "h264",
+      "codecWait": {
+        "p50_ms": 6.426,
+        "p90_ms": 7.162,
+        "p95_ms": 7.387,
+        "p99_ms": 7.589,
+        "samples": 40
+      },
+      "colorSamples": 146,
+      "crop": [16, 16, 1888, 1048],
+      "decode": {
+        "p50_ms": 0.303,
+        "p90_ms": 0.386,
+        "p95_ms": 0.392,
+        "p99_ms": 0.665,
+        "samples": 40
+      },
+      "encode": {
+        "p50_ms": 6.916,
+        "p90_ms": 7.687,
+        "p95_ms": 7.843,
+        "p99_ms": 8.258,
+        "samples": 40
+      },
+      "encoder": "QSV / VPL D3D11",
+      "frames": 60,
+      "height": 360,
+      "physicalDisplayTime": null,
+      "presentSubmitFps": 60.13057354044307,
+      "steadyCaptureSubscriptionDrops": 0,
+      "transfer": {
+        "p50_ms": 0.062,
+        "p90_ms": 0.091,
+        "p95_ms": 0.123,
+        "p99_ms": 0.206,
+        "samples": 40
+      },
+      "transformSubmit": {
+        "p50_ms": 0.404,
+        "p90_ms": 0.541,
+        "p95_ms": 0.574,
+        "p99_ms": 0.621,
+        "samples": 40
+      },
+      "warmupFrames": 20,
+      "width": 640
+    },
+    {
+      "captureToSubmit": {
+        "p50_ms": 26.344,
+        "p90_ms": 29.058,
+        "p95_ms": 30.268,
+        "p99_ms": 39.108,
+        "samples": 1180
+      },
+      "codec": "hevc",
+      "codecWait": {
+        "p50_ms": 9.28,
+        "p90_ms": 11.14,
+        "p95_ms": 11.932,
+        "p99_ms": 15.43,
+        "samples": 1180
+      },
+      "colorSamples": 1659,
+      "crop": [0, 0, 1920, 1080],
+      "decode": {
+        "p50_ms": 0.326,
+        "p90_ms": 0.439,
+        "p95_ms": 0.48,
+        "p99_ms": 0.639,
+        "samples": 1180
+      },
+      "encode": {
+        "p50_ms": 9.86,
+        "p90_ms": 11.794,
+        "p95_ms": 12.561,
+        "p99_ms": 16.029,
+        "samples": 1180
+      },
+      "encoder": "QSV / VPL D3D11",
+      "frames": 1200,
+      "height": 1080,
+      "physicalDisplayTime": null,
+      "presentSubmitFps": 59.427831058521576,
+      "steadyCaptureSubscriptionDrops": 0,
+      "transfer": {
+        "p50_ms": 0.074,
+        "p90_ms": 0.114,
+        "p95_ms": 0.133,
+        "p99_ms": 0.185,
+        "samples": 1180
+      },
+      "transformSubmit": {
+        "p50_ms": 0.443,
+        "p90_ms": 0.597,
+        "p95_ms": 0.649,
+        "p99_ms": 0.818,
+        "samples": 1180
+      },
+      "warmupFrames": 20,
+      "width": 1920
+    },
+    {
+      "captureToSubmit": {
+        "p50_ms": 21.79,
+        "p90_ms": 23.058,
+        "p95_ms": 23.499,
+        "p99_ms": 24.124,
+        "samples": 40
+      },
+      "codec": "hevc",
+      "codecWait": {
+        "p50_ms": 6.084,
+        "p90_ms": 6.691,
+        "p95_ms": 6.778,
+        "p99_ms": 6.938,
+        "samples": 40
+      },
+      "colorSamples": 175,
+      "crop": [16, 16, 1888, 1048],
+      "decode": {
+        "p50_ms": 0.326,
+        "p90_ms": 0.4,
+        "p95_ms": 0.422,
+        "p99_ms": 0.506,
+        "samples": 40
+      },
+      "encode": {
+        "p50_ms": 6.618,
+        "p90_ms": 7.174,
+        "p95_ms": 7.503,
+        "p99_ms": 7.556,
+        "samples": 40
+      },
+      "encoder": "QSV / VPL D3D11",
+      "frames": 60,
+      "height": 360,
+      "physicalDisplayTime": null,
+      "presentSubmitFps": 60.101797419379075,
+      "steadyCaptureSubscriptionDrops": 0,
+      "transfer": {
+        "p50_ms": 0.066,
+        "p90_ms": 0.106,
+        "p95_ms": 0.122,
+        "p99_ms": 0.155,
+        "samples": 40
+      },
+      "transformSubmit": {
+        "p50_ms": 0.422,
+        "p90_ms": 0.529,
+        "p95_ms": 0.573,
+        "p99_ms": 0.621,
+        "samples": 40
+      },
+      "warmupFrames": 20,
+      "width": 640
+    }
+  ],
+  "protocolVersion": 3,
+  "status": "local-validation-only; overall acceptance pending",
+  "sourceBaseline": ".cache/uu-low-latency/baseline-20261205-164335/",
+  "sourceIdentity": ".cache/uu-low-latency/final-source-identity.json",
+  "hardware": {
+    "name": "Intel UHD Graphics 630",
+    "driver": "31.0.101.2140",
+    "adapterLuid": "00000000:0001208e"
+  },
+  "environment": {
+    "path": ".cache/uu-low-latency/release-benchmark-environment.json",
+    "timestampUtc": "2026-12-05T13:19:55.9889316Z",
+    "uu": "user stopped session; residual processes remained; three pre-test GPU samples showed no activity for their PIDs"
+  },
+  "benchmarkLog": ".cache/uu-low-latency/release-bench-v41.log",
+  "rawFrames": {
+    "path": ".cache/uu-low-latency/capture-vendor-d3d11-release-frames-v41.json",
+    "sha256": "31cc7e450ba04fdc69e7ef365f9422f30dd1e8b84663a17572ec7828dbeedae6",
+    "counts": [1180, 40, 1180, 40]
+  },
+  "parameters": {
+    "bitrateKbps": 12000,
+    "fpsTarget": 60,
+    "warmupFrames": 20,
+    "quantiles": "all post-warmup frames; nearest rank"
+  },
+  "failedAttempt": {
+    "log": ".cache/uu-low-latency/release-bench-v40.log",
+    "reason": "one H.264 final-frame flat desktop sample exceeded the 24-level color tolerance",
+    "followup": "added 17x17 source-neighborhood diagnostics without relaxing the tolerance; v41 passed; isolated failure not reproduced"
+  },
+  "pending": [
+    "NVENC hardware",
+    "AMF hardware",
+    "cross-adapter GPU transfers",
+    "macOS runtime",
+    "Android device",
+    "same two-machine baseline and network impairment matrix",
+    "physical input-to-display P95/P99",
+    "clean-system installation",
+    "long-duration GPU/memory stability",
+    "mixed-DPI/multiscreen physical acceptance",
+    "scene-dependent lossy color variation beyond the current deterministic color fixtures"
+  ]
+}

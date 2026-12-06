@@ -187,6 +187,10 @@ impl SendInputInjector {
 }
 
 impl InputInjector for SendInputInjector {
+    fn mouse_relative(&self, dx: i32, dy: i32) -> InputResult<()> {
+        self.monitor_rect()?;
+        self.mouse(dx, dy, 0, MOUSEEVENTF_MOVE)
+    }
     fn mouse_move(&self, x_norm: f32, y_norm: f32) -> InputResult<()> {
         let m = self.monitor_rect()?;
         let (vx, vy, vw, vh) = self.virtual_desktop();

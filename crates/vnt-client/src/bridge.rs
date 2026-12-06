@@ -28,6 +28,7 @@ pub enum BridgeMsg {
         generation: u32,
         keyframe: bool,
         pts_ms: u32,
+        trace: vnt_proto::timing::FrameTrace,
         // Takes ownership of the reassembled Vec without copying its payload;
         // broadcast clones share the allocation.
         data: Bytes,
@@ -44,6 +45,7 @@ impl BridgeMsg {
                 keyframe,
                 pts_ms,
                 data,
+                ..
             } => {
                 let mut out = Vec::with_capacity(17 + data.len());
                 out.extend_from_slice(&stream_id.to_be_bytes());
@@ -415,6 +417,7 @@ mod tests {
 
     fn screen_frame(id: u32) -> BridgeMsg {
         BridgeMsg::Video {
+            trace: Default::default(),
             stream_id: id,
             generation: 1,
             keyframe: true,
@@ -543,6 +546,7 @@ mod tests {
         let data = vec![7u8; 8 * 1024 * 1024];
         let allocation = data.as_ptr();
         let message = BridgeMsg::Video {
+            trace: Default::default(),
             stream_id: 1,
             generation: 1,
             keyframe: true,
@@ -686,6 +690,7 @@ mod tests {
             bridge
                 .sender
                 .send(BridgeMsg::Video {
+                    trace: Default::default(),
                     stream_id: 1,
                     generation: 1,
                     keyframe: pts_ms == 0,
@@ -737,6 +742,7 @@ mod tests {
         bridge
             .sender
             .send(BridgeMsg::Video {
+                trace: Default::default(),
                 stream_id: 1,
                 generation: 1,
                 keyframe: true,
@@ -908,12 +914,12 @@ impl MediaSender {
     pub fn send(
         &self,
         message: BridgeMsg,
-    ) -> Result<usize, broadcast::error::SendError<BridgeMsg>> {
+    ) -> Result<usize, Box<broadcast::error::SendError<BridgeMsg>>> {
         if let Some(native) = &self.native {
             native.send(message);
             Ok(1)
         } else {
-            self.broadcast.send(message)
+            self.broadcast.send(message).map_err(Box::new)
         }
     }
 }

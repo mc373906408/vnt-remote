@@ -9,6 +9,7 @@ description = "vnt-remote screen capture wrapper around screencap (DXGI/WGC)"
 thiserror = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
+vnt-proto = { path = "../vnt-proto" }
 screencap = { workspace = true }
 
 [[bin]]
@@ -20,7 +21,7 @@ name = "capture-motion-bench"
 path = "src/bin/capture_motion_bench.rs"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
+windows = { workspace = true, features = ["Win32_UI_HiDpi", "Win32_Security"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 vnt-macos = { path = "../vnt-macos" }

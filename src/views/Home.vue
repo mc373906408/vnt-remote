@@ -22,6 +22,12 @@ import {
   type ScreenSize,
 } from '../services/resolution';
 import AppSelect from '../components/AppSelect.vue';
+import {
+  loadQualityModePref,
+  saveQualityModePref,
+  loadMouseModePref,
+  saveMouseModePref,
+} from '../services/prefs';
 import AppUpdater from '../components/AppUpdater.vue';
 import ScreenRegions from '../components/ScreenRegions.vue';
 import ServerSettings from '../components/ServerSettings.vue';
@@ -191,6 +197,10 @@ async function refreshScreen() {
     );
 }
 const showWallpaper = ref(loadShowWallpaperPref());
+const qualityMode = ref(loadQualityModePref());
+const mouseMode = ref(loadMouseModePref());
+watch(qualityMode, saveQualityModePref);
+watch(mouseMode, saveMouseModePref);
 const dragFullWindows = ref(loadDragFullWindowsPref());
 watch(showWallpaper, saveShowWallpaperPref);
 watch(dragFullWindows, saveDragFullWindowsPref);
@@ -314,8 +324,11 @@ function pasteConnection(event: ClipboardEvent) {
 }
 
 // ---------- 已保存设备 ----------
-function currentDeviceAdvanced(): DeviceAdvanced {
+function currentDeviceAdvanced(): DeviceAdvanced &
+  Required<Pick<DeviceAdvanced, 'qualityMode' | 'mouseMode'>> {
   return {
+    qualityMode: qualityMode.value,
+    mouseMode: mouseMode.value,
     colorDepth: colorDepth.value,
     resolutionMode: resolutionMode.value,
     targetResolution: targetResolution.value,
@@ -350,6 +363,9 @@ function onSharedStorage(event: StorageEvent) {
     targetResolution.value = loadTargetResolutionPref();
   if (event.key === 'vnt.resolutionMode' || event.key === null)
     resolutionMode.value = loadResolutionModePref();
+  if (event.key === 'vnt.qualityMode' || event.key === null)
+    qualityMode.value = loadQualityModePref();
+  if (event.key === 'vnt.mouseMode' || event.key === null) mouseMode.value = loadMouseModePref();
   if (event.key === 'vnt.audioPlaybackDevice' || event.key === null)
     audioPlaybackPreference.value = loadAudioPlaybackPref();
 }
@@ -377,7 +393,10 @@ function isLive(id: string): boolean {
 // 地址下拉：选设备即填充地址密码并应用其保存的连接方式
 const ddOpen = ref(false);
 const addrWrap = ref<HTMLElement>();
-const editing = ref<{ isNew: boolean; draft: SavedDevice & DeviceAdvanced } | null>(null);
+const editing = ref<{
+  isNew: boolean;
+  draft: SavedDevice & ReturnType<typeof currentDeviceAdvanced>;
+} | null>(null);
 const deviceEditorResolution = computed({
   get: () => editing.value?.draft.targetResolution ?? SCREEN_RESOLUTION,
   set: (value: string) => {
@@ -438,7 +457,10 @@ function startAdd() {
 function startEdit(d: SavedDevice) {
   void refreshAudioDevices();
   void refreshScreen();
-  editing.value = { isNew: false, draft: { ...d } };
+  editing.value = {
+    isNew: false,
+    draft: { ...d, qualityMode: d.qualityMode ?? 'smooth', mouseMode: d.mouseMode ?? 'absolute' },
+  };
 }
 function saveEdit() {
   const e = editing.value;
@@ -487,6 +509,8 @@ function applyDevice(d: SavedDevice) {
   fps.value = d.fps;
   bitrateKbps.value = d.bitrateKbps;
   const advanced = d;
+  qualityMode.value = advanced.qualityMode ?? 'smooth';
+  mouseMode.value = advanced.mouseMode ?? 'absolute';
   colorDepth.value = advanced.colorDepth;
   resolutionMode.value = advanced.resolutionMode;
   targetResolution.value = advanced.targetResolution ?? SCREEN_RESOLUTION;
@@ -679,6 +703,8 @@ async function connect() {
     }
     await refreshScreen();
     const label = await api.openControlWindow({
+      qualityMode: qualityMode.value,
+      mouseMode: mouseMode.value,
       clipboardEnabled: clipboardSync.value,
       colorDepth: colorDepth.value,
       showWallpaper: showWallpaper.value,
@@ -1252,6 +1278,33 @@ onUnmounted(() => {
                       />
                     </span>
                     <span id="color-depth-hint" class="codec-cap">越低越流畅</span>
+                  </div>
+                  <div class="seg-row resolution-row">
+                    <label class="slb" for="quality-mode">画面偏好</label>
+                    <span class="inp"
+                      ><AppSelect
+                        id="quality-mode"
+                        v-model="qualityMode"
+                        aria-label="画面偏好"
+                        :options="[
+                          { value: 'smooth', label: '流畅优先' },
+                          { value: 'clear', label: '清晰优先' },
+                        ]"
+                    /></span>
+                  </div>
+                  <div class="seg-row">
+                    <label class="slb" for="mouse-mode">鼠标模式</label>
+                    <span class="inp"
+                      ><AppSelect
+                        id="mouse-mode"
+                        v-model="mouseMode"
+                        aria-label="鼠标模式"
+                        :options="[
+                          { value: 'absolute', label: '绝对坐标' },
+                          { value: 'relative', label: '相对移动' },
+                        ]"
+                    /></span>
+                    <span class="codec-cap">相对模式适合游戏；移出控制窗口或失焦后释放</span>
                   </div>
                   <div class="seg-row resolution-row">
                     <label class="slb" for="resolution-mode">分辨率模式</label>
@@ -2026,6 +2079,28 @@ onUnmounted(() => {
                   ]"
                 />
               </span>
+            </label>
+            <label class="field">
+              <span class="lb">画面偏好</span>
+              <AppSelect
+                v-model="editing.draft.qualityMode"
+                aria-label="画面偏好"
+                :options="[
+                  { value: 'smooth', label: '流畅优先' },
+                  { value: 'clear', label: '清晰优先' },
+                ]"
+              />
+            </label>
+            <label class="field">
+              <span class="lb">鼠标模式</span>
+              <AppSelect
+                v-model="editing.draft.mouseMode"
+                aria-label="鼠标模式"
+                :options="[
+                  { value: 'absolute', label: '绝对坐标' },
+                  { value: 'relative', label: '相对移动' },
+                ]"
+              />
             </label>
             <label class="field">
               <span class="lb">帧率 / 码率</span>

@@ -45,7 +45,7 @@ jobs:
             gh repo view "$RELEASE_REPOSITORY" >/dev/null
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 安装版与免安装版；macOS 14+ Apple Silicon 免安装 app.zip。macOS 使用本地签名，首次启动与授权步骤见使用文档。协议 v1，主控与被控须使用相同协议版本。'
+            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 安装版与免安装版；macOS 14+ Apple Silicon 免安装 app.zip。macOS 使用本地签名，首次启动与授权步骤见使用文档。协议 v2，主控与被控须使用相同协议版本。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
   windows:
@@ -68,6 +68,19 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          install: make nasm pkgconf diffutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate MSYS2 build tools
+        shell: msys2 {0}
+        run: |
+          echo "VNT_MSYS2=$(cygpath -m /)" >> "$GITHUB_ENV"
+          echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
+      - name: Build MSVC native decoder SDK
+        run: python scripts/build-video-deps.py
       - run: npm ci
       - name: Validate version and configure signed updates
         run: node scripts/prepare-release.mjs
@@ -100,13 +113,13 @@ jobs:
           npm run tauri -- build --config src-tauri/tauri.portable.conf.json -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/package-portable.mjs
-      - name: Upload portable executable
+      - name: Upload portable ZIP
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          $executables = Get-ChildItem -LiteralPath target/release/bundle/portable -Filter '*-portable.exe'
-          if ($executables.Count -ne 1) { throw 'Expected one portable executable' }
+          $executables = Get-ChildItem -LiteralPath target/release/bundle/portable -Filter '*-portable.zip'
+          if ($executables.Count -ne 1) { throw 'Expected one portable ZIP' }
           gh release upload $env:RELEASE_TAG $executables[0].FullName --repo $env:RELEASE_REPOSITORY --clobber
 
   macos:
@@ -127,6 +140,11 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: test "$(uname -m)" = arm64
+      - run: brew install nasm pkg-config
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 scripts/build-video-deps.py
       - run: npm ci
       - name: Validate release version
         run: node scripts/prepare-release.mjs --portable

@@ -103,6 +103,8 @@ async fn vnts_auto_group_device_sync_passwordless_password_and_fec_video() {
             }
         });
         let params = |password: &str| ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: Some(host_id.clone()),
@@ -304,6 +306,8 @@ async fn vnts_multiple_profiles_keep_control_and_media_on_the_selected_source() 
         prepared
             .channel
             .send(&Msg::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
                 color_depth: 24,
                 desktop_effects: Some(Default::default()),

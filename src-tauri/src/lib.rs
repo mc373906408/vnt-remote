@@ -3,8 +3,8 @@
 //! 模块：
 //! - `config`:  密码/端口等持久化
 //! - `server`:  被控端（抓屏→编码→UDP 推流，输入注入）
-//! - `client`:  控制端（协商→UDP 收流→回环 WS 桥→前端 WebCodecs）
-//! - `bridge`:  回环 WebSocket（视频帧进 webview 的通道）
+//! - `client`:  控制端（协商→收流→原生 MediaSink）
+//! - `video`:   原生解码、D3D11/Metal 显示与窗口归属适配
 //! - `clipboard`: 剪贴板同步（文本 + 文件复制粘贴）
 //! - `commands`:前端 invoke 入口
 
@@ -35,6 +35,7 @@ mod region_picker;
 mod remote_windows;
 pub mod server;
 mod tray;
+mod video;
 mod visibility;
 
 use std::sync::Arc;
@@ -196,6 +197,7 @@ pub fn run() {
     let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
     builder
         .setup(move |app| {
+            app.manage(video::Views::default());
             logging::init(&app.path().app_data_dir()?)?;
             let store = config::ConfigStore::new(&app.path().app_data_dir()?);
             #[cfg(windows)]
@@ -296,6 +298,7 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 )
             {
+                video::close(window.app_handle(), window.label());
                 remote_windows::close_window(window.app_handle(), window.label());
                 return;
             }
@@ -308,6 +311,10 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            video::video_capabilities,
+            video::video_attach,
+            video::video_viewport,
+            video::video_detach,
             commands::app_edition,
             commands::computer_name,
             platform::platform_info,

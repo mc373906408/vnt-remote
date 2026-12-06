@@ -178,7 +178,9 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         .await
         .unwrap();
     receiver.set_session(welcome.session_id);
-    receiver.set_rtt(Some(2));
+    // Exercise authenticated whole-frame repair within the bounded 50 ms
+    // deadline. Deterministic recovery tests cover the minimum 20 ms budget.
+    receiver.set_rtt(Some(25));
     let (tx, mut rx) = tokio::sync::mpsc::channel(128);
     receiver.set_recovery_sender(tx);
     let (mut reader, mut writer) = client.into_split();
@@ -198,6 +200,8 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
     let proxy = tokio::spawn(async move {
         let mut client = None;
         let mut dropped = None;
+        let mut window = std::time::Instant::now();
+        let mut original_bytes = 0usize;
         let mut bytes = vec![0; 65536];
         loop {
             let (len, from) = relay.recv_from(&mut bytes).await.unwrap();
@@ -209,14 +213,27 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
             let Some(client) = client else {
                 continue;
             };
-            let (h, payload) = vnt_proto::udp::FragHeader::decode(&bytes[..len]).unwrap();
+            let (_, wire_payload) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
+            let (h, payload) = vnt_proto::udp::FragHeader::decode(wire_payload).unwrap();
             let (d, _) = vnt_proto::recovery::decode_dependencies(if h.flags & 0x04 != 0 {
                 &payload[8..]
             } else {
                 payload
             })
             .unwrap();
-            if !h.is_keyframe() && dropped.is_none() {
+            if window.elapsed() >= Duration::from_secs(1) {
+                window = std::time::Instant::now();
+                original_bytes = 0;
+            }
+            // A variable-bitrate frame is not guaranteed to fit RTX just by
+            // waiting N frames. Select a whole frame whose upper-bound wire
+            // size fits the observed 10% credit, away from the window boundary.
+            let wire = len + 48;
+            let fits = h.frag_idx == 0
+                && wire * h.frag_count as usize * 12 <= original_bytes
+                && window.elapsed() < Duration::from_millis(750);
+            original_bytes += wire;
+            if !h.is_keyframe() && fits && dropped.is_none() {
                 dropped = Some((d.epoch, d.frame_id));
             }
             if dropped == Some((d.epoch, d.frame_id))
@@ -232,13 +249,21 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        for _ in 0..8 {
+        loop {
             assert!(receiver.recv_frame().await.unwrap().is_some());
+            if receiver.recovery_stats(1).recovered_frames > 0 {
+                break;
+            }
         }
     })
     .await
     .unwrap();
-    assert_eq!(receiver.recovery_stats(1).recovered_frames, 1);
+    assert_eq!(
+        receiver.recovery_stats(1).recovered_frames,
+        1,
+        "{:?}",
+        receiver.recovery_stats(1)
+    );
     assert_eq!(receiver.stats.lost_frames, 0);
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     host.stop().await;

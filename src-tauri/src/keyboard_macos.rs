@@ -48,6 +48,7 @@ impl KeyboardCapture {
                     let route = stream.map(|(id, g)| (id, g, state.revision));
                     drop(state);
                     let msg = ControlMessage::InputEvent(pb::InputEvent {
+                        order: None,
                         ev: Some(pb::input_event::Ev::Key(pb::KeyEvent {
                             scancode: scan as u32,
                             extended,

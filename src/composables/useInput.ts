@@ -11,19 +11,20 @@
 //   时，拥塞下旧鼠标坐标会占着 IPC 排队，导致松键事件被拖后——远端
 //   看到的是"按住的键迟迟不松"。
 // - 批内**相邻**的连续移动只保留最新坐标（中间夹了其他事件则不能合，
-//   顺序必须保留）。移动本就按 rAF 节流，合并不损失可达精度。
+//   顺序必须保留）。输入调度独立于显示刷新。
 // - 冲刷窗口约 1ms（setTimeout 0）：同窗口内的事件才合并，不为批量
 //   牺牲输入延迟。
 
 import { onUnmounted, ref } from 'vue';
-import { isTauri } from '@tauri-apps/api/core';
-import { api, type InputEventArg, type ScreenInputTarget } from '../services/api';
+import type { InputEventArg, ScreenInputTarget } from '../services/api';
+import { remoteSession } from '../services/remote';
 import { lookupCode, type ScanCode } from '../services/keymap';
 
 export function useInput(
-  canvas: () => HTMLCanvasElement | undefined,
+  canvas: () => HTMLElement | undefined,
   sessionId: number,
   getTarget?: () => ScreenInputTarget | undefined,
+  mouseMode: 'absolute' | 'relative' = 'absolute',
 ) {
   const cleanups: Array<() => void> = [];
   const unsupportedKey = ref('');
@@ -37,14 +38,22 @@ export function useInput(
   let captureQueue = Promise.resolve();
   let captureVersion = 0;
   let captureArea = '';
+  let relativeX = 0;
+  let relativeY = 0;
+  let relativeTarget = '';
+  let inputVersion = 0;
+  let inputActive = false;
+  let lastInputTarget: ScreenInputTarget | undefined;
 
   function setKeyboardCapture(
     enabled: boolean,
-    area?: { left: number; top: number; right: number; bottom: number },
+    area?: { left: number; top: number; right: number; bottom: number; relative?: boolean },
   ) {
-    if (!isTauri()) return;
-    const areaKey = enabled ? JSON.stringify(area) : '';
+    if (!remoteSession.canCaptureSystemKeys()) return;
+    const target = getTarget?.();
+    const areaKey = enabled ? JSON.stringify({ area, target }) : '';
     if (captureRequested === enabled && captureArea === areaKey) return;
+    if (enabled && !inputActive) lastInputTarget = target;
     const version = ++captureVersion;
     // Serialize focus transitions so stale enables cannot survive blur/unmount
     // or take over a replacement session. This flag only controls capture
@@ -55,11 +64,16 @@ export function useInput(
     if (enabled) flush();
     captureQueue = captureQueue
       .then(async () => {
-        await sendQueue;
-        const target = getTarget?.();
+        await waitForInputs();
+        if (enabled && area?.relative && remoteSession.canCaptureRelativeMouse?.()) {
+          relativeX = 0;
+          relativeY = 0;
+          send({ type: 'reset' });
+          await waitForInputs();
+        }
         const captured = target
-          ? await api.clientSetKeyboardCapture(sessionId, enabled, area, target)
-          : await api.clientSetKeyboardCapture(sessionId, enabled, area);
+          ? await remoteSession.setKeyboardCapture(sessionId, enabled, area, target)
+          : await remoteSession.setKeyboardCapture(sessionId, enabled, area);
         if (version === captureVersion) {
           captureRequested = captured;
           captureEnabled.value = captured;
@@ -95,12 +109,12 @@ export function useInput(
   }
 
   // ---- 上行批处理 ----
-  let sendQueue = Promise.resolve();
-  let pending = 0;
+  let inFlight: Promise<void> | null = null;
   let failed = false;
   let batch: InputEventArg[] = [];
   let batchTarget: ScreenInputTarget | undefined;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  const queued: Array<{ events: InputEventArg[]; target?: ScreenInputTarget }> = [];
   /** 批内上限：超过就立即冲刷，避免无限堆积 */
   const MAX_BATCH = 64;
 
@@ -108,7 +122,9 @@ export function useInput(
     if (failed) return;
     failed = true;
     // 可靠输入失败后无法保证松键送达，结束对应会话让服务端释放按住状态。
-    api.clientDisconnect(sessionId).catch(() => undefined);
+    queued.length = 0;
+    batch = [];
+    remoteSession.disconnect(sessionId).catch(() => undefined);
   }
 
   function flush() {
@@ -122,22 +138,45 @@ export function useInput(
     batch = [];
     batchTarget = undefined;
     if (failed) return;
-    if (pending >= 128) {
+    if (queued.reduce((count, item) => count + item.events.length, 0) + events.length > 8192) {
       fail();
       return;
     }
-    pending++;
-    sendQueue = sendQueue
+    const tail = queued.at(-1);
+    if (tail && JSON.stringify(tail.target) === JSON.stringify(target)) {
+      for (const event of events) {
+        if (
+          (event.type === 'mouseMove' || event.type === 'mouseRelative') &&
+          tail.events.at(-1)?.type === event.type
+        )
+          tail.events[tail.events.length - 1] = event;
+        else tail.events.push(event);
+      }
+    } else queued.push({ events, target });
+    pump();
+  }
+
+  function pump() {
+    if (inFlight || failed || !queued.length) return;
+    const item = queued[0]!;
+    const events = item.events.splice(0, MAX_BATCH);
+    const version = inputVersion;
+    if (!item.events.length) queued.shift();
+    inFlight = Promise.resolve()
       .then(async () => {
-        if (!failed) {
-          if (target) await api.clientSendInputBatch(events, sessionId, target);
-          else await api.clientSendInputBatch(events, sessionId);
-        }
+        if (version !== inputVersion) return;
+        if (item.target) await remoteSession.sendInput(events, sessionId, item.target);
+        else await remoteSession.sendInput(events, sessionId);
       })
       .catch(fail)
       .finally(() => {
-        pending--;
+        inFlight = null;
+        pump();
       });
+  }
+  async function waitForInputs() {
+    flush();
+    while (inFlight) await inFlight;
   }
 
   function scheduleFlush() {
@@ -149,11 +188,16 @@ export function useInput(
   function send(arg: InputEventArg) {
     if (failed) return;
     const target = getTarget?.();
+    inputActive = true;
+    lastInputTarget = target;
     if (batch.length && JSON.stringify(target) !== JSON.stringify(batchTarget)) flush();
     batchTarget = target;
     // 入队时合并相邻移动，保留键鼠事件的边界；冲刷时直接转移数组所有权，
     // 避免每批额外创建数组并再次遍历全部事件。
-    if (arg.type === 'mouseMove' && batch.at(-1)?.type === 'mouseMove') {
+    if (
+      (arg.type === 'mouseMove' || arg.type === 'mouseRelative') &&
+      batch.at(-1)?.type === arg.type
+    ) {
       batch[batch.length - 1] = arg;
     } else {
       batch.push(arg);
@@ -190,11 +234,47 @@ export function useInput(
     pressedKeys.clear();
   }
 
+  function resetInput() {
+    const needsReset = inputActive || captureRequested || captureEnabled.value;
+    if (!needsReset) return;
+    inputVersion++;
+    // Discard unsent work from the old focus; a reliable boundary invalidates
+    // already in-flight datagrams before the next cumulative origin is used.
+    batch = [];
+    queued.length = 0;
+    batchTarget = undefined;
+    pressedKeys.clear();
+    pressedButtons.clear();
+    relativeX = 0;
+    relativeY = 0;
+    if (needsReset) {
+      batchTarget = lastInputTarget;
+      batch.push({ type: 'reset' });
+    }
+    flush();
+    inputActive = false;
+  }
+
   function bind(el: HTMLElement) {
+    const heartbeat = setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        document.hasFocus() &&
+        el.contains(document.activeElement)
+      ) {
+        send({ type: 'heartbeat' });
+      }
+    }, 250);
+    cleanups.push(() => clearInterval(heartbeat));
     const enableKeyboardCapture = () => {
+      if (mouseMode === 'relative' && document.pointerLockElement !== el) {
+        setKeyboardCapture(false);
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const scale = window.devicePixelRatio || 1;
       setKeyboardCapture(true, {
+        relative: mouseMode === 'relative',
         left: Math.round(rect.left * scale),
         top: Math.round(rect.top * scale),
         right: Math.round((rect.left + rect.width) * scale),
@@ -215,6 +295,7 @@ export function useInput(
       }
     };
     const onPointerLeave = () => {
+      if (document.pointerLockElement === el) return;
       // Keep the hook installed for the session. Native cursor/window/rectangle
       // hit testing decides ownership on every key, without an IPC race when
       // the pointer re-enters and a system shortcut is pressed immediately.
@@ -222,31 +303,19 @@ export function useInput(
       pressedKeys.clear();
       flush();
     };
-    // ---- 鼠标移动（rAF 节流，只发最新位置）----
+    // ---- 鼠标移动（直接进入有界输入队列，不等待显示刷新）----
     let pendingMove: { x: number; y: number } | null = null;
-    let moveScheduled = false;
-    let moveRaf = 0;
-    const flushMove = () => {
-      moveScheduled = false;
-      if (pendingMove) {
-        send({ type: 'mouseMove', x: pendingMove.x, y: pendingMove.y });
-        pendingMove = null;
-      }
-    };
     /** 同步入队：按下/抬起前把最新坐标排进同一批，保证批内时序
      *  「移动 → 按下」而非「按下 → 移动」（快速移动后点击会点旧位置）。
      *  与按键事件同批发出，一次 IPC 完成，不存在跨批乱序 */
     const flushMoveSync = () => {
-      if (moveScheduled) {
-        moveScheduled = false;
-        cancelAnimationFrame(moveRaf);
-      }
       if (pendingMove) {
         send({ type: 'mouseMove', x: pendingMove.x, y: pendingMove.y });
         pendingMove = null;
       }
     };
     const updatePosition = (e: MouseEvent) => {
+      if (mouseMode === 'relative') return;
       const c = canvas();
       if (!c) return;
       const rect = c.getBoundingClientRect();
@@ -259,15 +328,51 @@ export function useInput(
     const onPointerMove = (e: PointerEvent) => {
       updateKeyboardCapture(e);
       updatePosition(e);
-      if (!pendingMove) return;
-      if (!moveScheduled) {
-        moveScheduled = true;
-        moveRaf = requestAnimationFrame(flushMove);
+      flushMoveSync();
+    };
+    const onRelativeMove = (e: MouseEvent) => {
+      // Windows uses native Raw Input while the system-key capture is active.
+      // Other clients retain the same cumulative wire contract via Pointer Lock.
+      if (
+        mouseMode !== 'relative' ||
+        document.pointerLockElement !== el ||
+        (remoteSession.canCaptureRelativeMouse?.() && (captureEnabled.value || captureRequested))
+      )
+        return;
+      const target = JSON.stringify(getTarget?.());
+      if (target !== relativeTarget) {
+        relativeTarget = target;
+        relativeX = 0;
+        relativeY = 0;
+      }
+      relativeX += Math.trunc(e.movementX);
+      relativeY += Math.trunc(e.movementY);
+      send({ type: 'mouseRelative', total_x: relativeX, total_y: relativeY });
+    };
+    const onPointerLock = () => {
+      if (document.pointerLockElement === el) enableKeyboardCapture();
+      else {
+        resetInput();
+        setKeyboardCapture(false);
       }
     };
 
     // ---- 鼠标按键：指针捕获 + 状态跟踪 ----
     const onPointerDown = (e: PointerEvent) => {
+      if (mouseMode === 'relative') {
+        if (document.pointerLockElement !== el) {
+          try {
+            const request = el.requestPointerLock();
+            if (request)
+              void request.catch((error: unknown) => {
+                captureError.value = `相对鼠标捕获失败：${String(error)}`;
+              });
+          } catch (error) {
+            captureError.value = `相对鼠标捕获失败：${String(error)}`;
+          }
+        }
+        return;
+      }
       // Pointer events only report the first pressed / last released mouse
       // button. Mouse events below preserve intermediate chord transitions.
       try {
@@ -278,6 +383,10 @@ export function useInput(
     };
     const onMouseDown = (e: MouseEvent) => {
       e.preventDefault();
+      if (mouseMode === 'relative' && document.pointerLockElement !== el) {
+        el.focus();
+        return;
+      }
       updatePosition(e);
       flushMoveSync(); // 先送坐标，再送按下
       el.focus();
@@ -339,6 +448,10 @@ export function useInput(
 
     // ---- 键盘 ----
     const onKeyDown = (e: KeyboardEvent) => {
+      if (mouseMode === 'relative' && e.code === 'Escape') {
+        if (document.pointerLockElement === el) document.exitPointerLock();
+        return;
+      }
       e.preventDefault();
       const sc = lookupCode(e.code);
       if (!sc) {
@@ -373,9 +486,10 @@ export function useInput(
 
     // ---- 窗口级兜底释放（切换窗口或拖出画面时释放按键）----
     const onWindowBlur = () => {
-      flushMoveSync();
-      releaseAll();
-      flush(); // Hidden windows may suspend timers and animation callbacks.
+      if (document.pointerLockElement === el) document.exitPointerLock();
+      if (mouseMode === 'relative') setKeyboardCapture(false);
+      pendingMove = null;
+      resetInput(); // Hidden windows may suspend timers and animation callbacks.
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -407,6 +521,8 @@ export function useInput(
       }
     };
     window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('pointerlockchange', onPointerLock);
+    el.addEventListener('mousemove', onRelativeMove);
     window.addEventListener('pointermove', updateKeyboardCapture, true);
     el.addEventListener('pointerenter', updateKeyboardCapture);
     el.addEventListener('pointerleave', onPointerLeave);
@@ -416,7 +532,9 @@ export function useInput(
     el.addEventListener('focusout', onFocusOut);
 
     cleanups.push(() => {
-      cancelAnimationFrame(moveRaf);
+      document.removeEventListener('pointerlockchange', onPointerLock);
+      el.removeEventListener('mousemove', onRelativeMove);
+      if (document.pointerLockElement === el) document.exitPointerLock();
       pendingMove = null;
       el.removeEventListener('pointermove', onPointerMove);
       el.removeEventListener('pointerdown', onPointerDown);
@@ -449,10 +567,9 @@ export function useInput(
   }
 
   function stop() {
+    resetInput();
     setKeyboardCapture(false);
     cleanups.splice(0).forEach((fn) => fn());
-    releaseAll();
-    flush(); // 释放事件与残留输入一起提交，不依赖卸载后的定时器。
   }
   onUnmounted(stop);
   return { bind, releaseAll, stop, unsupportedKey, captureError, captureEnabled };

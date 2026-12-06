@@ -5,7 +5,7 @@
 //!   （事件在同线程以 NO_WAIT 轮询消费，语义对齐 ffmpeg mfenc）。
 //! - 软件兜底：微软内置 "Microsoft H.264 Video Encoder MFT"（同步 MFT）。
 //! - 输出为 Annex B 裸流（含起始码），SPS/PPS 随 IDR 内联。
-//! - 平均目标码率 VBR，保留低延迟模式；目标码率支持运行时热更新。
+//! - 平均目标码率 CBR，保留低延迟模式；目标码率支持运行时热更新。
 //! - AV1 硬件 MFT 输出为 IVF 容器封装（`DKIF` 文件头 + 逐帧 12 字节帧头），
 //!   出编码器前剥成裸 OBU 低开销码流（见 [`av1_strip_ivf`]）。
 //!
@@ -29,6 +29,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows_core::{Interface, GUID};
+mod gpu;
 
 /// COM 指针的 Send 包装（调用方保证实际使用线程安全：MFT 为自由线程模型）。
 struct SendPtr<T>(T);
@@ -379,6 +380,9 @@ fn collect_ivf_frames_exact(data: &[u8]) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 pub struct MfEncoder {
+    wait_timer: WaitTimer,
+    gpu: Option<gpu::GpuInput>,
+    gpu_disabled: bool,
     codec: vnt_proto::Codec,
     hardware: bool,
     name: String,
@@ -391,6 +395,7 @@ pub struct MfEncoder {
     /// 每个 HaveOutput 事件对应一次 ProcessOutput，不能合并事件。
     have_output: usize,
     params: Option<EncodeParams>,
+    configuration_serial: u64,
     /// MFT 是否自行提供输出样本。
     mft_provides_samples: bool,
     output_buffer_size: u32,
@@ -409,6 +414,52 @@ const MAX_QUEUED: usize = 1;
 /// 每段无输出期间只等待一次；跳帧不能让之后每帧都阻塞 100ms。
 const OUTPUT_WAIT: Duration = Duration::from_millis(100);
 const OUTPUT_STALL: Duration = Duration::from_secs(3);
+
+struct WaitTimer(Option<isize>);
+impl Default for WaitTimer {
+    fn default() -> Self {
+        use windows::Win32::System::Threading::*;
+        Self(
+            unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .ok()
+            .map(|h| h.0 as isize),
+        )
+    }
+}
+impl WaitTimer {
+    fn wait(&self, delay: Duration) {
+        use windows::Win32::{Foundation::HANDLE, System::Threading::*};
+        if let Some(handle) = self.0 {
+            let handle = HANDLE(handle as *mut _);
+            let due = -(delay.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64).max(1);
+            unsafe {
+                if SetWaitableTimerEx(handle, &due, 0, None, None, None, 0).is_ok() {
+                    WaitForSingleObject(handle, INFINITE);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(delay);
+    }
+}
+impl Drop for WaitTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(h as *mut _),
+                );
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct OutputProgress {
@@ -499,6 +550,9 @@ impl MfEncoder {
 
         log::info!("MfEncoder 创建: {name} (hw={hardware}, async={is_async})");
         Ok(Self {
+            wait_timer: WaitTimer::default(),
+            gpu: None,
+            gpu_disabled: false,
             codec,
             hardware,
             name,
@@ -508,6 +562,7 @@ impl MfEncoder {
             need_input_tokens: 0,
             have_output: 0,
             params: None,
+            configuration_serial: 0,
             mft_provides_samples: false,
             output_buffer_size: 0,
             queued: VecDeque::new(),
@@ -523,6 +578,14 @@ impl MfEncoder {
         self.apply_codec_api(p);
         let out_mt = self.make_output_type(p)?;
         unsafe {
+            out_mt.SetUINT32(
+                &MF_MT_MPEG2_PROFILE,
+                match self.codec {
+                    vnt_proto::Codec::H264 => eAVEncH264VProfile_Base.0 as u32,
+                    vnt_proto::Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+                    vnt_proto::Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
+                },
+            )?;
             self.transform.SetOutputType(0, &out_mt, 0)?;
             let in_mt = self
                 .find_input_type(p)?
@@ -632,7 +695,7 @@ impl MfEncoder {
             if now >= deadline {
                 return false;
             }
-            std::thread::sleep(delay.min(deadline - now));
+            self.wait_timer.wait(delay.min(deadline - now));
             delay = (delay * 2).min(Duration::from_millis(1));
         }
     }
@@ -687,7 +750,7 @@ impl MfEncoder {
     fn apply_codec_api(&self, p: &EncodeParams) {
         let Some(api) = &self.codec_api else {
             log::warn!(
-                "{} 缺少 ICodecAPI，无法设置 VBR，使用驱动默认码控",
+                "{} 缺少 ICodecAPI，无法设置 CBR，使用驱动默认码控",
                 self.name
             );
             return;
@@ -699,20 +762,18 @@ impl MfEncoder {
             }
         };
         unsafe {
-            // VBR varies output with screen complexity while MeanBitRate remains
-            // the adaptive average target. It does not add a peak property that
-            // could become stale after a bitrate-only hot update; UDP pacing
-            // independently bounds send bursts. Keep AVLowLatencyMode below.
+            // Match the reference desktop encoder: CBR, no B pictures, fastest
+            // quality/speed setting. Avoid driver defaults that buffer or reorder.
             match api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
-                &variant_u32(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                &variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
             ) {
                 Ok(()) => log::info!(
-                    "{} 已接受 VBR 码控，目标 {} kbps",
+                    "{} 已接受 CBR 码控，目标 {} kbps",
                     self.name,
                     p.bitrate_kbps
                 ),
-                Err(e) => log::warn!("{} 不支持设置 VBR，使用驱动默认码控: {e}", self.name),
+                Err(e) => log::warn!("{} 不支持设置 CBR，使用驱动默认码控: {e}", self.name),
             }
             set_u32(
                 &CODECAPI_AVEncCommonMeanBitRate,
@@ -720,6 +781,8 @@ impl MfEncoder {
                 "MeanBitRate",
             );
             set_u32(&CODECAPI_AVEncMPVGOPSize, p.gop, "GOPSize");
+            set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount");
+            set_u32(&CODECAPI_AVEncCommonQualityVsSpeed, 0, "QualityVsSpeed");
             if let Err(e) = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(true)) {
                 log::debug!("CodecAPI LowLatency 不受支持: {e}");
             }
@@ -939,6 +1002,96 @@ impl MfEncoder {
     }
 }
 
+impl MfEncoder {
+    fn encode_sample(
+        &mut self,
+        sample: IMFSample,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<(), EncodeError> {
+        // Collect already available output before checking the wall clock:
+        // capture can be idle while an asynchronous output is waiting for us.
+        if self.progress.failed {
+            return self.progress.check(Instant::now());
+        }
+        self.pump(out)?;
+        self.progress.check(Instant::now())?;
+        self.progress.begin(Instant::now());
+        if self.force_idr {
+            if let Some(api) = &self.codec_api {
+                unsafe {
+                    let v = variant_u32(1);
+                    if let Err(e) = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v) {
+                        log::debug!("强制关键帧不受支持: {e}");
+                    }
+                }
+            }
+            self.force_idr = false;
+        }
+        self.first_sample = false;
+
+        if self.gen.is_none() {
+            // 同步 MFT（微软软件编码器）：无事件接口，提交后直接取输出
+            if !self.submit_input(&sample)? {
+                // NOTACCEPTING 表示还有输出待取；先取输出，再原样重试一次。
+                self.collect_outputs(out)
+                    .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
+                if !self.submit_input(&sample)? {
+                    self.dropped_inputs += 1;
+                    self.first_sample = true;
+                    return Err(EncodeError::Encode(format!(
+                        "同步 MFT 取输出后仍拒收输入（累计丢帧 {}）",
+                        self.dropped_inputs
+                    )));
+                }
+            }
+            self.collect_outputs(out)
+                .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
+            return self.progress.check(Instant::now());
+        }
+
+        // 异步 MFT：先收发电（可能腾出令牌、带走上一帧的输出），再决定本帧
+        // 去向——有令牌立即提交，否则排队，队列也满则丢帧。全程不预等令牌，
+        // 输入输出两侧各自推进。
+        let produced = out.len();
+        if self.submit_input(&sample)? {
+            // 提交成功：输出可能立刻就绪
+            self.collect_outputs(out)
+                .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
+        } else if self.queued.len() < MAX_QUEUED {
+            self.queued.push_back(SendPtr(sample));
+        } else {
+            // 编码器饱和：驱动迟迟不请求输入。丢帧而不是阻塞管线——
+            // 原始帧彼此独立，丢一帧不影响后续帧解码
+            self.queued.pop_back();
+            self.queued.push_back(SendPtr(sample));
+            self.dropped_inputs += 1;
+            if self.dropped_inputs % 60 == 1 {
+                log::warn!(
+                    "编码器输入饱和，持续丢帧（排队 {}，累计 {}）",
+                    self.queued.len(),
+                    self.dropped_inputs
+                );
+            }
+        }
+        // 等待本轮首个输出，而不是假设每帧输入都对应输出。
+        // 首次超时后继续按 NeedInput 令牌送帧、非阻塞收包：码控跳帧不会
+        // 泄漏计数并把帧率压到 10fps。持续无输出则报错，由服务端结束会话。
+        let deadline = Instant::now() + OUTPUT_WAIT;
+        while out.len() == produced && !self.progress.wait_exhausted {
+            if !self.wait_event(deadline.saturating_duration_since(Instant::now())) {
+                self.progress.wait_exhausted = true;
+                break;
+            }
+            self.pump(out)?;
+            if Instant::now() >= deadline {
+                self.progress.wait_exhausted = true;
+                break;
+            }
+        }
+        self.progress.check(Instant::now())
+    }
+}
+
 impl VideoEncoder for MfEncoder {
     fn codec(&self) -> vnt_proto::Codec {
         self.codec
@@ -988,14 +1141,44 @@ impl VideoEncoder for MfEncoder {
         }
 
         if self.params.is_none() {
-            return self.configure_initial(p);
+            self.configure_initial(p)?;
+            self.configuration_serial += 1;
+            return Ok(());
         }
         // 在新的 MFT 上完成全部协商后再替换。失败时旧流、参数和队列保持可用；
         // 成功后销毁旧 MFT，旧尺寸的在途样本随之丢弃（上层发送 StreamReset）。
         let mut replacement = Self::new(self.codec)?;
+        replacement.gpu_disabled = self.gpu_disabled;
         replacement.configure_initial(p)?;
+        replacement.configuration_serial = self.configuration_serial + 1;
         *self = replacement;
         Ok(())
+    }
+
+    fn runtime_capabilities(&self) -> crate::RuntimeCapabilities {
+        crate::RuntimeCapabilities {
+            gpu_transform: self.hardware && !self.gpu_disabled,
+            bitrate_reconfigure: self.codec_api.is_some(),
+            quality_tiers: false,
+        }
+    }
+    fn reconfigure(
+        &mut self,
+        p: &EncodeParams,
+        _quality: crate::QualityTier,
+    ) -> Result<crate::ReconfigureResult, EncodeError> {
+        if self.params == Some(*p) {
+            return Ok(crate::ReconfigureResult::Unchanged);
+        }
+        let serial = self.configuration_serial;
+        self.configure(p)?;
+        Ok(if self.configuration_serial == serial {
+            crate::ReconfigureResult::Applied
+        } else {
+            crate::ReconfigureResult::Rebuilt {
+                quality_applied: false,
+            }
+        })
     }
 
     fn encode(
@@ -1008,95 +1191,74 @@ impl VideoEncoder for MfEncoder {
             .params
             .ok_or_else(|| EncodeError::Encode("未 configure".into()))?;
         if bgra.len() != p.width as usize * p.height as usize * 4 {
-            return Err(EncodeError::Encode(format!(
-                "帧尺寸不符: {} != {}x{}x4",
-                bgra.len(),
-                p.width,
-                p.height
-            )));
+            return Err(EncodeError::Encode("帧尺寸不符".into()));
         }
-        // Collect already available output before checking the wall clock:
-        // capture can be idle while an asynchronous output is waiting for us.
-        if self.progress.failed {
-            return self.progress.check(Instant::now());
+        let sample =
+            self.fill_input_sample(bgra, p.width as usize, p.height as usize, pts_ms, p.fps)?;
+        self.encode_sample(sample, out)
+    }
+
+    fn encode_native(
+        &mut self,
+        frame: &screencap::NativeFrame,
+        pts_ms: u64,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<bool, EncodeError> {
+        if !self.hardware || self.gpu_disabled {
+            return Ok(false);
         }
-        self.pump(out)?;
-        self.progress.check(Instant::now())?;
-        self.progress.begin(Instant::now());
-        if self.force_idr {
-            if let Some(api) = &self.codec_api {
+        let p = self
+            .params
+            .ok_or_else(|| EncodeError::Encode("未 configure".into()))?;
+        if (frame.width, frame.height) != (p.width, p.height) {
+            return Ok(false);
+        }
+        let result = (|| {
+            if self.gpu.as_ref().is_none_or(|g| !g.same_device(frame)) {
+                let gpu = gpu::GpuInput::new(frame, &p)?;
+                let mut replacement = Self::new(self.codec)?;
                 unsafe {
-                    let v = variant_u32(1);
-                    if let Err(e) = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v) {
-                        log::debug!("强制关键帧不受支持: {e}");
+                    if replacement
+                        .transform
+                        .GetAttributes()?
+                        .GetUINT32(&MF_SA_D3D11_AWARE)
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        return Err(EncodeError::Unsupported);
                     }
+                    replacement.transform.ProcessMessage(
+                        MFT_MESSAGE_SET_D3D_MANAGER,
+                        gpu.manager.as_raw() as usize,
+                    )?;
                 }
-            }
-            self.force_idr = false;
-        }
-        let sample = self
-            .fill_input_sample(bgra, p.width as usize, p.height as usize, pts_ms, p.fps)
-            .map_err(|e| EncodeError::Encode(format!("构造输入样本失败: {e}")))?;
-        self.first_sample = false;
-
-        if self.gen.is_none() {
-            // 同步 MFT（微软软件编码器）：无事件接口，提交后直接取输出
-            if !self.submit_input(&sample)? {
-                // NOTACCEPTING 表示还有输出待取；先取输出，再原样重试一次。
-                self.collect_outputs(out)
-                    .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
-                if !self.submit_input(&sample)? {
-                    self.dropped_inputs += 1;
-                    self.first_sample = true;
-                    return Err(EncodeError::Encode(format!(
-                        "同步 MFT 取输出后仍拒收输入（累计丢帧 {}）",
-                        self.dropped_inputs
-                    )));
-                }
-            }
-            self.collect_outputs(out)
-                .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
-            return self.progress.check(Instant::now());
-        }
-
-        // 异步 MFT：先收发电（可能腾出令牌、带走上一帧的输出），再决定本帧
-        // 去向——有令牌立即提交，否则排队，队列也满则丢帧。全程不预等令牌，
-        // 输入输出两侧各自推进。
-        let produced = out.len();
-        if self.submit_input(&sample)? {
-            // 提交成功：输出可能立刻就绪
-            self.collect_outputs(out)
-                .map_err(|e| EncodeError::Encode(format!("ProcessOutput: {e}")))?;
-        } else if self.queued.len() < MAX_QUEUED {
-            self.queued.push_back(SendPtr(sample));
-        } else {
-            // 编码器饱和：驱动迟迟不请求输入。丢帧而不是阻塞管线——
-            // 原始帧彼此独立，丢一帧不影响后续帧解码
-            self.dropped_inputs += 1;
-            if self.dropped_inputs % 60 == 1 {
-                log::warn!(
-                    "编码器输入饱和，持续丢帧（排队 {}，累计 {}）",
-                    self.queued.len(),
-                    self.dropped_inputs
-                );
-            }
-        }
-        // 等待本轮首个输出，而不是假设每帧输入都对应输出。
-        // 首次超时后继续按 NeedInput 令牌送帧、非阻塞收包：码控跳帧不会
-        // 泄漏计数并把帧率压到 10fps。持续无输出则报错，由服务端结束会话。
-        let deadline = Instant::now() + OUTPUT_WAIT;
-        while out.len() == produced && !self.progress.wait_exhausted {
-            if !self.wait_event(deadline.saturating_duration_since(Instant::now())) {
-                self.progress.wait_exhausted = true;
-                break;
+                replacement.gpu = Some(gpu);
+                replacement.configure_initial(&p)?;
+                *self = replacement;
+                log::info!("{}：GPU BGRA → NV12 → MFT，无像素回读", self.name);
             }
             self.pump(out)?;
-            if Instant::now() >= deadline {
-                self.progress.wait_exhausted = true;
-                break;
+            if let Some(sample) =
+                self.gpu
+                    .as_ref()
+                    .unwrap()
+                    .sample(frame, pts_ms, &p, self.first_sample)?
+            {
+                self.encode_sample(sample, out)?;
+            } else {
+                self.progress.check(Instant::now())?;
             }
+            Ok::<_, EncodeError>(())
+        })();
+        if let Err(error) = result {
+            log::warn!("GPU 编码输入不可用，改用 CPU 输入：{error}");
+            let mut replacement = Self::new(self.codec)?;
+            replacement.gpu_disabled = true;
+            replacement.configure_initial(&p)?;
+            *self = replacement;
+            return Ok(false);
         }
-        self.progress.check(Instant::now())
+        Ok(true)
     }
 
     fn force_keyframe(&mut self) -> Result<(), EncodeError> {

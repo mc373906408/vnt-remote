@@ -1,0 +1,57 @@
+{
+  "createdUtc": "2026-12-05T14:08:43.988907+00:00",
+  "protocolVersion": 3,
+  "status": "implemented and locally verified; overall device acceptance pending",
+  "artifacts": [
+    {
+      "kind": "portable",
+      "path": "target/release/bundle/portable/vnt-remote-0.1.0-windows-x64-low-latency-v3-portable.zip",
+      "sha256": "6c7d2a93465acfaafdf16775acc1f81dc172dae9bc10aa2ed4a7a2be7508a95f",
+      "bytes": 17185412
+    },
+    {
+      "kind": "nsis",
+      "path": "target/release/bundle/nsis/vnt-remote_0.1.0_x64-low-latency-v3-setup.exe",
+      "sha256": "975d099f4028586fb5afb6b5e5230506f9d2e7a6a269523ab084ac7583ec8eb6",
+      "bytes": 16440703
+    }
+  ],
+  "portableStartup": ".cache/uu-low-latency/portable-v3-startup.json",
+  "installedExtraction": ".cache/uu-low-latency/installed-v3-package.json",
+  "sourceIdentity": ".cache/uu-low-latency/final-source-identity.json",
+  "localPerformance": "docs/low-latency-v3-windows-20261205.json",
+  "checks": {
+    "frontend": [
+      "254 tests passed",
+      "lint-v49.log passed",
+      "format-v46.log passed; later docs formatted",
+      "production build passed"
+    ],
+    "rust": [
+      "workspace-v31.log: all nonignored tests except RTX passed; RTX fixture corrected and managed-v37.log passed",
+      "repair-v31.log: 2 passed",
+      "integration-v38.log: 36 passed, 5 initially ignored; desktop-idle-v39.log subsequently passed all 3 desktop cases",
+      "clippy-v42.log: workspace/all-targets/locked/-D warnings passed",
+      "cargo fmt and git diff --check passed"
+    ],
+    "native": [
+      "native-codec-v36.log: 2 passed",
+      "native-render-v36.log: 11 passed",
+      "webview-v36.log passed",
+      "release-bench-v41.log passed"
+    ],
+    "notes": "5 implemented notes verified; 0 archived; original decisions retained and linked"
+  },
+  "knownValidationLimit": "release-bench-v40.log had one lossy H.264 desktop color sample over tolerance; v41 passed unchanged tolerance with extra diagnostics; failure not reproduced",
+  "notPerformed": [
+    "installation or deployment",
+    "commit or push",
+    "NVENC/AMF hardware acceptance",
+    "dual-GPU acceptance",
+    "macOS/Android device acceptance",
+    "same two-machine baseline and impairment matrix",
+    "physical input-to-display measurement",
+    "clean-system acceptance",
+    "long-duration memory/VRAM and mixed-DPI acceptance"
+  ]
+}

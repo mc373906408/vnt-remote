@@ -48,7 +48,7 @@ impl CursorObserver {
     }
 }
 #[cfg(windows)]
-fn sample(name: &str) -> Option<CursorSample> {
+pub(crate) fn sample(name: &str) -> Option<CursorSample> {
     use windows::{
         core::PCWSTR,
         Win32::{Foundation::POINT, Graphics::Gdi::*, UI::WindowsAndMessaging::GetCursorPos},

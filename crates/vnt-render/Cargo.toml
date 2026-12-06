@@ -1,0 +1,24 @@
+[package]
+name = "vnt-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native desktop video decoding and GPU presentation"
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+vnt-proto = { path = "../vnt-proto" }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+vnt-capture = { path = "../vnt-capture" }
+vnt-codec = { path = "../vnt-codec" }

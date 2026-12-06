@@ -102,6 +102,7 @@ struct Outcome {
 }
 
 fn original(packet: &[u8]) -> Option<&[u8]> {
+    let (_, packet) = vnt_proto::transport::Header::decode(packet)?;
     if *packet.get(10)? != vnt_net::fec::FLAG {
         return Some(packet);
     }
@@ -234,6 +235,8 @@ async fn measure(loss: Loss, fec: bool) -> Outcome {
     let (connection, info) = client::connect_split(
         events.clone(),
         client::ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,

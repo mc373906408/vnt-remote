@@ -3,7 +3,17 @@ import ts from 'typescript-eslint';
 import vue from 'eslint-plugin-vue';
 
 export default [
-  { ignores: ['dist/**', 'target/**', 'src-tauri/gen/**', '.zcode/**'] },
+  {
+    ignores: [
+      'dist/**',
+      'target/**',
+      'src-tauri/gen/**',
+      '.zcode/**',
+      '.cache/**',
+      'vendor/**',
+      'src-tauri/native-runtime/**',
+    ],
+  },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...vue.configs['flat/essential'],

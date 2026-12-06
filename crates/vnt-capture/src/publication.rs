@@ -28,8 +28,16 @@ struct Subscriber {
 }
 
 impl Subscriber {
-    fn accepts(&mut self, pts_ms: u64) -> bool {
+    fn accepts(&mut self, pts_ms: u64, source_fps: u32) -> bool {
         let now = pts_ms.saturating_mul(1000);
+        // The producer already limits the fastest subscription. Applying a
+        // second clock here discards fresh frames whenever WGC/compositor
+        // arrival jitter crosses the millisecond tolerance. Only downsample
+        // subscribers that actually request a slower rate than the source.
+        if self.fps >= source_fps {
+            self.next_due_us = Some(now + 1_000_000 / self.fps as u64);
+            return true;
+        }
         let next = self.next_due_us.get_or_insert(now);
         // Preserve the existing source-time cadence and millisecond tolerance.
         if now.saturating_add(1000) < *next {
@@ -41,6 +49,8 @@ impl Subscriber {
 }
 
 pub(crate) struct Publication {
+    #[cfg(windows)]
+    wake: Option<crate::pacing::Event>,
     subscribers: Mutex<HashMap<u64, Subscriber>>,
     generation: AtomicU64,
     changed: Condvar,
@@ -51,12 +61,35 @@ pub(crate) struct Publication {
 impl Publication {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(windows)]
+            wake: crate::pacing::Event::new(),
             subscribers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             changed: Condvar::new(),
             stopped: AtomicBool::new(false),
             target_fps: Arc::new(AtomicU32::new(1)),
         })
+    }
+
+    fn notify_change(&self) {
+        self.changed.notify_all();
+        #[cfg(windows)]
+        if let Some(wake) = &self.wake {
+            wake.signal();
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn wait_precise(&self, duration: Duration, timer: &crate::pacing::Timer) -> bool {
+        let Some(wake) = &self.wake else {
+            return false;
+        };
+        let subscribers = self.subscribers.lock().unwrap();
+        if self.is_stopped() {
+            return true;
+        }
+        wake.reset();
+        drop(subscribers);
+        timer.wait(wake, duration)
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>, id: u64, fps: u32) -> Option<CaptureCancelHandle> {
@@ -88,7 +121,7 @@ impl Publication {
             !self.stopped.swap(true, Ordering::AcqRel)
         };
         if changed {
-            self.changed.notify_all();
+            self.notify_change();
         }
     }
 
@@ -113,8 +146,9 @@ impl Publication {
             {
                 return false;
             }
+            let source_fps = self.target_fps.load(Ordering::Relaxed);
             for subscriber in subscribers.values_mut() {
-                if !subscriber.accepts(frame.pts_ms) {
+                if !subscriber.accepts(frame.pts_ms, source_fps) {
                     continue;
                 }
                 let mut state = subscriber.mailbox.state.lock().unwrap();
@@ -143,7 +177,7 @@ impl Publication {
                 retired.push(frame);
             }
         }
-        self.changed.notify_all();
+        self.notify_change();
         retired
     }
 
@@ -160,7 +194,7 @@ impl Publication {
             state.closed = true;
             subscriber.mailbox.ready.notify_all();
         }
-        self.changed.notify_all();
+        self.notify_change();
     }
 
     pub(crate) fn cancel(&self) {
@@ -180,7 +214,7 @@ impl Publication {
             }
             std::mem::take(&mut *subscribers)
         };
-        self.changed.notify_all();
+        self.notify_change();
         drop(subscribers);
         drop(retired);
     }
@@ -298,8 +332,11 @@ mod tests {
 
     fn frame(pts_ms: u64) -> Arc<CapturedFrame> {
         Arc::new(CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: 0,
+            cursor_embedded: false,
             captured_at: Instant::now(),
             width: 2,
             height: 2,
@@ -345,6 +382,26 @@ mod tests {
         for (subscriber, fps) in subscribers {
             assert_eq!(subscriber.dropped_frames() + 1, fps as u64);
         }
+    }
+
+    #[test]
+    fn compositor_jitter_does_not_drop_frames_for_the_fastest_subscriber() {
+        let source = Publication::new();
+        let fast = source.subscribe(0, 60).unwrap();
+        let slow = source.subscribe(1, 30).unwrap();
+        // An alternating 20/13 ms compositor cadence averages 60 fps. A
+        // second 60 Hz limiter used to discard every short interval.
+        for pts in [0, 20, 33, 53, 66, 86, 100, 120, 133, 153, 166, 186] {
+            source.publish(frame(pts));
+        }
+        assert_eq!(fast.dropped_frames() + 1, 12);
+        assert_eq!(slow.dropped_frames() + 1, 6);
+        assert_eq!(fast.recv().unwrap().pts_ms, 186);
+        fast.cancel();
+        // Once the source slows to 30 Hz, its remaining subscriber also
+        // accepts every produced frame rather than retaining the old phase.
+        source.publish(frame(200));
+        assert_eq!(slow.recv().unwrap().pts_ms, 200);
     }
 
     #[test]

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Build the pinned native FFmpeg SDK used by the desktop video pipeline.
+
+Windows: run with MSVC x64 tools and MSYS2 (make, nasm, pkgconf) installed.
+macOS: Xcode command-line tools. Products stay in .cache/native-video.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache/native-video"
+WINDOWS = sys.platform == "win32"
+PLATFORM = "windows-x64" if WINDOWS else "macos-arm64"
+PREFIX = CACHE / PLATFORM
+SOURCES = {
+    "ffmpeg-9.0.3": ("https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz",
+                     "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da"),
+    "dav1d-1.5.5": ("https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.gz",
+                    "76ad07ab121d68407b64a6f50f540c90ca0b066d178bdc9adbea14acf4ce25a9"),
+}
+
+
+def run(args, **kwargs):
+    print("+", " ".join(map(str, args)), flush=True)
+    subprocess.run(list(map(str, args)), check=True, **kwargs)
+
+
+def source(name):
+    url, digest = SOURCES[name]
+    archive = CACHE / Path(url).name
+    if not archive.exists():
+        temporary = archive.with_suffix(archive.suffix + ".part")
+        with urllib.request.urlopen(url, timeout=120) as response, temporary.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        temporary.replace(archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f"Source checksum mismatch: {archive}")
+    destination = CACHE / "sources" / name
+    if not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive) as tar:
+            tar.extractall(destination.parent, filter="data")
+    return destination
+
+
+def msvc_environment():
+    if shutil.which("cl") and os.environ.get("VCToolsRedistDir"):
+        return
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    install = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires",
+                                      "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], text=True).strip()
+    batch = Path(install) / "VC/Auxiliary/Build/vcvars64.bat"
+    result = subprocess.check_output(f'call "{batch}" >nul && set', shell=True, text=True)
+    for line in result.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key:
+            os.environ[key] = value
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+    if not WINDOWS and (sys.platform != "darwin" or platform.machine() != "arm64"):
+        raise RuntimeError("Supported SDK targets: Windows x64, macOS arm64")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    stamp = PREFIX / "manifest.json"
+    manifest = {"target": PLATFORM, "sources": SOURCES, "recipe": 7,
+                "meson": "1.9.1", "ninja": "1.13.0"}
+    if WINDOWS:
+        # Codec headers/dispatcher share this SDK prefix. Check them even when
+        # the FFmpeg build is cached, including on CI cache restores.
+        run([sys.executable, ROOT / "scripts/build-codec-deps.py"])
+    if not args.force and stamp.exists() and json.loads(stamp.read_text()) == json.loads(json.dumps(manifest)):
+        print(f"Native video SDK ready: {PREFIX}")
+        return
+    if WINDOWS:
+        msvc_environment()
+        msys = Path(os.environ.get("VNT_MSYS2", "C:/msys64"))
+        # Do not mix Git Bash's MSYS runtime and MSYS2 awk/sed/make: their
+        # argument conversion rules differ and corrupt configure/dependency commands.
+        os.environ["PATH"] = str(msys / "usr/bin") + os.pathsep + os.environ["PATH"]
+        bash = msys / "usr/bin/bash.exe"
+    else:
+        bash = Path("/bin/bash")
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
+    tools = CACHE / "build-tools"
+    if not (tools / "mesonbuild").exists():
+        run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--target", tools,
+             "meson==1.9.1", "ninja==1.13.0"])
+    os.environ["PYTHONPATH"] = str(tools) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    os.environ["PATH"] = str(tools / "ninja/data/bin") + os.pathsep + os.environ["PATH"]
+    meson = [sys.executable, "-m", "mesonbuild.mesonmain"]
+    dav1d = source("dav1d-1.5.5")
+    davbuild = CACHE / (PLATFORM + "-dav1d-build")
+    if not (davbuild / "build.ninja").exists():
+        run(meson + ["setup", davbuild, dav1d, "--prefix", PREFIX, "--libdir", "lib",
+                     "--buildtype", "release", "--default-library", "static", "-Denable_tools=false", "-Denable_tests=false"])
+    run(meson + ["compile", "-C", davbuild])
+    run(meson + ["install", "-C", davbuild])
+    if WINDOWS:
+        # MSVC's linker expects dav1d.lib, while Meson names the static archive libdav1d.a.
+        shutil.copy2(PREFIX / "lib/libdav1d.a", PREFIX / "lib/dav1d.lib")
+    ffmpeg = source("ffmpeg-9.0.3")
+    if not WINDOWS:
+        # A narrowly scoped, checked source patch: FFmpeg permits HEVC software
+        # inside VideoToolbox by default. Our software fallback must be explicit.
+        vt = ffmpeg / "libavcodec/videotoolbox.c"
+        original = vt.read_text()
+        before = '''avctx->codec_id == AV_CODEC_ID_HEVC
+                        || avctx->codec_id == AV_CODEC_ID_PRORES
+                        || avctx->codec_id == AV_CODEC_ID_PRORES_RAW
+                            ?
+                            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder :
+                            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder'''
+        after = 'kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder /* vnt: explicit software fallback */'
+        if before not in original and after not in original:
+            raise RuntimeError("FFmpeg VideoToolbox hardware-only patch no longer applies")
+        patched = original.replace(before, after)
+        metal = 'CFDictionarySetValue(buffer_attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);'
+        anchor = 'CFDictionarySetValue(buffer_attributes, kCVPixelBufferWidthKey, w);'
+        if metal not in patched:
+            if anchor not in patched:
+                raise RuntimeError("FFmpeg Metal-compatible buffer patch no longer applies")
+            patched = patched.replace(anchor, metal + '\n    ' + anchor)
+        vt.write_text(patched)
+    build = CACHE / (PLATFORM + "-ffmpeg-build")
+    build.mkdir(exist_ok=True)
+    # MSYS understands drive-letter paths when they use forward slashes.
+    pkg_path = (PREFIX / "lib/pkgconfig").as_posix()
+    os.environ["PKG_CONFIG_PATH"] = "/" + pkg_path[0].lower() + pkg_path[2:] if WINDOWS else pkg_path
+    configure = [str(ffmpeg / "configure").replace("\\", "/"), "--prefix=" + PREFIX.as_posix(),
+                 "--disable-everything", "--disable-autodetect", "--disable-programs", "--disable-doc",
+                 "--disable-debug", "--enable-shared", "--disable-static", "--disable-avformat",
+                 "--disable-avdevice", "--disable-avfilter", "--disable-swresample", "--disable-swscale",
+                 "--enable-avcodec", "--enable-avutil", "--enable-libdav1d",
+                 "--enable-decoder=h264,hevc,av1,libdav1d", "--enable-parser=h264,hevc,av1",
+                 "--pkg-config-flags=--static"]
+    if WINDOWS:
+        configure += ["--toolchain=msvc", "--arch=x86_64", "--target-os=win64",
+                      "--extra-cflags=-MD",
+                      # FFmpeg shares dxva2_*.o between the legacy and HW-device
+                      # APIs; its Makefile gates these objects on the legacy flag.
+                      "--enable-d3d11va", "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2"]
+    else:
+        configure += ["--arch=arm64", "--enable-videotoolbox",
+                      "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox",
+                      "--install-name-dir=@rpath"]
+    if not (build / "config.h").exists() or args.force or not stamp.exists() or json.loads(stamp.read_text()) != json.loads(json.dumps(manifest)):
+        # FFmpeg's MSVC dependency files do not reliably invalidate every object
+        # when the hardware backend changes. Never link objects from an old recipe.
+        if (build / "config.h").exists():
+            run([bash, "-c", "make clean"], cwd=build)
+        run([bash] + configure, cwd=build)
+    run([bash, "-c", f"make -j{min(os.cpu_count() or 4, 16)} && make install"], cwd=build)
+    licenses = PREFIX / "licenses"
+    licenses.mkdir(exist_ok=True)
+    shutil.copy2(ffmpeg / "COPYING.LGPLv2.1", licenses / "FFmpeg-LGPL-2.1.txt")
+    shutil.copy2(dav1d / "COPYING", licenses / "dav1d-BSD.txt")
+    if WINDOWS:
+        runtime = PREFIX / "runtime"
+        runtime.mkdir(exist_ok=True)
+        redist = Path(os.environ["VCToolsRedistDir"]) / "x64"
+        candidates = list(redist.glob("Microsoft.VC*.CRT"))
+        if len(candidates) != 1:
+            raise RuntimeError(f"Cannot locate the app-local MSVC CRT in {redist}")
+        for library in candidates[0].glob("*.dll"):
+            shutil.copy2(library, runtime / library.name)
+        (licenses / "MSVC-runtime.txt").write_text(
+            "Microsoft Visual C++ Runtime. Copyright Microsoft Corporation.\n"
+            "Distributed under the Visual Studio redistributable code license.\n"
+            "https://visualstudio.microsoft.com/license-terms/\n")
+    (licenses / "native-video-build-recipe.py").write_bytes(Path(__file__).read_bytes())
+    (licenses / "native-video-sources.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    stamp.write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Native video SDK built: {PREFIX}")
+
+
+if __name__ == "__main__":
+    main()

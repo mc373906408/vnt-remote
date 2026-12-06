@@ -25,6 +25,8 @@ pub fn allowed_on(message: &Message, channel: ChannelKind, transport: Transport)
     !matches!(
         message,
         Message::ScreenThrottle(_)
+            | Message::CursorUpdate(_)
+            | Message::TransportEstimate(_)
             | Message::Agent(_)
             | Message::StopVideo(_)
             | Message::CursorPosition(_)

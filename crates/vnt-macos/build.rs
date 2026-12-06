@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=native.m");
+    println!("cargo:rerun-if-changed=media.mm");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -10,6 +11,14 @@ fn main() {
         .flag("-Wno-unused-parameter")
         .flag("-mmacosx-version-min=14.0")
         .compile("vnt_macos");
+    cc::Build::new()
+        .cpp(true)
+        .file("media.mm")
+        .flag("-std=c++17")
+        .flag("-fobjc-arc")
+        .flag("-fblocks")
+        .flag("-mmacosx-version-min=14.0")
+        .compile("vnt_macos_media");
     for framework in [
         "AppKit",
         "ApplicationServices",
@@ -17,6 +26,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "VideoToolbox",
+        "Metal",
         "AVFoundation",
         "AudioToolbox",
         "CoreAudio",

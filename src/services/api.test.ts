@@ -86,6 +86,8 @@ describe('codec fallback connection', () => {
         {
           params: {
             colorDepth: 24,
+            qualityMode: 'smooth',
+            mouseMode: 'absolute',
             showWallpaper: true,
             dragFullWindows: false,
             host: '192.168.1.20',
@@ -117,6 +119,8 @@ describe('per-connection transport', () => {
       mockInvoke.mockReset();
       const params = {
         colorDepth: 24 as const,
+        qualityMode: 'smooth' as const,
+        mouseMode: 'absolute' as const,
         showWallpaper: true,
         dragFullWindows: false,
         resolutionMode: 'none' as const,
@@ -194,6 +198,8 @@ describe('selected audio endpoint', () => {
     mockInvoke.mockReset();
     const params = {
       colorDepth: 24 as const,
+      qualityMode: 'smooth' as const,
+      mouseMode: 'absolute' as const,
       showWallpaper: true,
       dragFullWindows: false,
       resolutionMode: 'none' as const,
@@ -240,6 +246,8 @@ describe('desktop effects snapshot', () => {
     mockInvoke.mockReset();
     const params = {
       colorDepth: 24 as const,
+      qualityMode: 'smooth' as const,
+      mouseMode: 'absolute' as const,
       host: '127.0.0.1',
       port: 29875,
       password: 'pw',

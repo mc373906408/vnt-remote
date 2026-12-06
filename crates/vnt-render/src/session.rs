@@ -1,0 +1,895 @@
+use crate::{
+    decoder::{Decoder, Frame},
+    gpu::{Devices, Display, Gpu, Viewport},
+};
+use anyhow::Result;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamConfig {
+    pub stream_id: u32,
+    pub generation: u32,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+#[derive(Clone)]
+struct Packet {
+    trace: vnt_proto::timing::FrameTrace,
+    data: Bytes,
+    pts: u32,
+    keyframe: bool,
+    received: Instant,
+}
+#[derive(Default)]
+struct Queue {
+    packets: VecDeque<Packet>,
+    closed: bool,
+    reset: bool,
+    needs_keyframe: bool,
+    epoch: u64,
+}
+impl Queue {
+    fn push(&mut self, packet: Packet) -> bool {
+        let aged = self
+            .packets
+            .front()
+            .is_some_and(|old| old.received.elapsed() > Duration::from_millis(100));
+        let overflow = self.packets.len() >= 8 || aged;
+        if overflow {
+            self.packets.clear();
+            self.reset = true;
+            self.needs_keyframe = true;
+            self.epoch += 1;
+        }
+        if self.needs_keyframe && !packet.keyframe {
+            return overflow;
+        }
+        if packet.keyframe {
+            self.needs_keyframe = false;
+        }
+        self.packets.push_back(packet);
+        overflow
+    }
+}
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub pipeline: crate::telemetry::PipelineStats,
+    #[serde(skip)]
+    metrics: crate::telemetry::Metrics,
+    pub fps: u32,
+    pub displayed_fps: u32,
+    pub bitrate_kbps: u32,
+    pub frames: u64,
+    pub displayed: u64,
+    pub dropped_decoded: u64,
+    pub queue_size: usize,
+    pub lag_ms: u32,
+    pub p95_ms: u32,
+    pub decode_ms: f64,
+    pub pending_ms: f64,
+    pub submit_ms: f64,
+    pub acquire_ms: f64,
+    pub gpu_ms: Option<f64>,
+    pub decoder_name: String,
+    pub hardware_decode: bool,
+    pub reason: String,
+    #[serde(skip)]
+    pub bytes: u64,
+}
+type ReadyFrame = (
+    Arc<Frame>,
+    Instant,
+    Instant,
+    u64,
+    crate::telemetry::DecodedTrace,
+);
+struct Stream {
+    config: StreamConfig,
+    cursor: crate::cursor::Cursor,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    latest: Arc<Mutex<Option<ReadyFrame>>>,
+    acquired: Arc<AtomicU64>,
+    stats: Arc<Mutex<Stats>>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.queue.0.lock().unwrap().closed = true;
+        self.queue.1.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+pub type Event = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+pub type Keyframe = Arc<dyn Fn(u32, u32) + Send + Sync>;
+#[derive(Default)]
+struct Wake {
+    version: Mutex<u64>,
+    changed: Condvar,
+}
+impl Wake {
+    fn notify(&self) {
+        *self.version.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+    fn wait(&self, last: &mut u64, retry: bool) {
+        let current = self.version.lock().unwrap();
+        let (current, _) = self
+            .changed
+            .wait_timeout_while(
+                current,
+                Duration::from_millis(if retry { 5 } else { 100 }),
+                |value| *value == *last,
+            )
+            .unwrap();
+        *last = *current;
+    }
+}
+
+impl Stream {
+    fn new(
+        config: StreamConfig,
+        hardware: bool,
+        devices: Arc<Devices>,
+        request: Keyframe,
+        event: Event,
+        wake: Arc<Wake>,
+    ) -> Self {
+        let queue = Arc::new((
+            Mutex::new(Queue {
+                needs_keyframe: true,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        ));
+        let latest = Arc::new(Mutex::new(None));
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let acquired = Arc::new(AtomicU64::new(0));
+        let presented = acquired.clone();
+        let (q, output, status, cfg) =
+            (queue.clone(), latest.clone(), stats.clone(), config.clone());
+        let worker = std::thread::Builder::new().name(format!("video-decode-{}", config.stream_id)).spawn(move || {
+            let mut decoder = None;
+            let mut use_hardware = hardware;
+            let mut hardware_failures = 0;
+            let mut sequence = 0;
+            let mut gpu=devices.current();
+            let mut arrivals=VecDeque::new();
+            loop {
+                let (packet, reset, epoch) = {
+                    let mut state = q.0.lock().unwrap();
+                    while state.packets.is_empty() && !state.closed && !state.reset { state = q.1.wait(state).unwrap(); }
+                    if state.closed { break; }
+                    let reset = std::mem::take(&mut state.reset);
+                    (state.packets.pop_front(), reset,state.epoch)
+                };
+                if reset { decoder = None; arrivals.clear(); *output.lock().unwrap() = None; }
+                let Some(packet) = packet else { continue; };
+                let current_gpu=devices.current();
+                if !Arc::ptr_eq(&current_gpu,&gpu) {decoder=None;gpu=current_gpu;}
+                if decoder.is_none() {
+                    let opened = Decoder::new(&cfg.codec, cfg.width, cfg.height, use_hardware, &gpu);
+                    match opened {
+                        Ok(d) => decoder = Some(d),
+                        Err(error) if use_hardware => {
+                            use_hardware = false;
+                            status.lock().unwrap().reason = format!("硬解初始化失败，使用软件解码：{error}");
+                            match Decoder::new(&cfg.codec, cfg.width, cfg.height, false, &gpu) {
+                                Ok(d) => decoder = Some(d),
+                                Err(e) => { event(serde_json::json!({"type":"rendererError","streamId":cfg.stream_id,"generation":cfg.generation,"reason":e.to_string()})); break; }
+                            }
+                        }
+                        Err(e) => { event(serde_json::json!({"type":"rendererError","streamId":cfg.stream_id,"generation":cfg.generation,"reason":e.to_string()})); break; }
+                    }
+                    let mut s = status.lock().unwrap();
+                    s.hardware_decode = use_hardware;
+                    s.decoder_name = if use_hardware { if cfg!(windows) { "D3D11VA" } else { "VideoToolbox" } }
+                        else if cfg.codec == "av1" { "dav1d" } else { "FFmpeg software" }.into();
+                }
+                let started = Instant::now();
+                arrivals.push_back((packet.pts,packet.received,packet.trace.clone(),vnt_proto::transport::now_us()));
+                if arrivals.len()>32 {arrivals.pop_front();}
+                match decoder.as_mut().unwrap().decode(&packet.data, packet.pts) {
+                    Ok(frames) => {
+                        let state=q.0.lock().unwrap();
+                        if state.closed || state.epoch!=epoch {continue;}
+                        let mut s = status.lock().unwrap();
+                        s.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        for frame in frames {
+                            sequence += 1; s.frames += 1;
+                            let (_,received,trace,decode_started_us)=arrivals.iter().position(|(pts,..)|*pts as i64==frame.info.pts)
+                                .and_then(|index|arrivals.remove(index)).unwrap_or((packet.pts,packet.received,Default::default(),0));
+                            let trace=crate::telemetry::DecodedTrace{frame:trace,decode_started_us,decoded_us:vnt_proto::transport::now_us()};
+                            let old = output.lock().unwrap().replace((Arc::new(frame), received, Instant::now(), sequence,trace));
+                            if old.is_some_and(|(_,_,_,sequence,_)|sequence>presented.load(Ordering::Acquire)) {
+                                s.dropped_decoded += 1; s.metrics.drop_frame("supersededDecoded",1);
+                            }
+                        }
+                        wake.notify();
+                    }
+                    Err(error) => {
+                        status.lock().unwrap().metrics.drop_frame("decodeFailure",1);
+                        decoder = None; arrivals.clear(); *output.lock().unwrap() = None;
+                        if use_hardware { hardware_failures += 1; if sequence==0 || hardware_failures >= 2 { use_hardware = false; } }
+                        status.lock().unwrap().reason = if !use_hardware && hardware {format!("硬解失败，已降级软件解码：{error}")} else {format!("解码重建：{error}")};
+                        let mut state = q.0.lock().unwrap();
+                        state.packets.clear(); state.needs_keyframe = true;state.epoch+=1;
+                        drop(state); wake.notify(); request(cfg.stream_id, cfg.generation);
+                    }
+                }
+            }
+        }).expect("video decoder worker");
+        Self {
+            config,
+            cursor: Default::default(),
+            queue,
+            latest,
+            acquired,
+            stats,
+            worker: Some(worker),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct NativeWindow {
+    pub handle: usize,
+}
+// A numeric HWND/NSView address is only used on the rendering thread after creation on the UI thread.
+impl NativeWindow {
+    unsafe fn target(self) -> usize {
+        self.handle
+    }
+}
+#[derive(Default)]
+struct ViewState {
+    closed: bool,
+    suspended: bool,
+    stream: u32,
+    viewport: Viewport,
+}
+struct View {
+    state: Arc<(Mutex<ViewState>, Condvar)>,
+    wake: Arc<Wake>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        self.state.0.lock().unwrap().closed = true;
+        self.state.1.notify_all();
+        self.wake.notify();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub struct Session {
+    devices: Arc<Devices>,
+    streams: Arc<Mutex<HashMap<u32, Stream>>>,
+    views: Mutex<HashMap<String, View>>,
+    view_operations: Mutex<()>,
+    wake: Arc<Wake>,
+    metadata: Mutex<HashMap<String, serde_json::Value>>,
+    hardware_codecs: Vec<String>,
+    event: Event,
+    request: Keyframe,
+}
+impl Session {
+    pub fn new(
+        gpu: Arc<Gpu>,
+        hardware_codecs: Vec<String>,
+        event: Event,
+        request: Keyframe,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            devices: Arc::new(Devices::new(gpu)),
+            streams: Default::default(),
+            views: Default::default(),
+            view_operations: Default::default(),
+            wake: Default::default(),
+            metadata: Default::default(),
+            hardware_codecs,
+            event,
+            request,
+        })
+    }
+    pub fn text(&self, value: serde_json::Value) {
+        let kind = value["type"].as_str().unwrap_or("");
+        if kind == "cursor" {
+            let Some(id) = value["streamId"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                return;
+            };
+            let mut streams = self.streams.lock().unwrap();
+            let Some(stream) = streams.get_mut(&id) else {
+                return;
+            };
+            if value["generation"].as_u64() != Some(stream.config.generation as u64) {
+                return;
+            }
+            if stream.cursor.apply(value.clone()).is_none() {
+                return;
+            }
+        } else if kind == "streamInfo" {
+            if let Ok(config) = serde_json::from_value::<StreamConfig>(value.clone()) {
+                let mut streams = self.streams.lock().unwrap();
+                if streams
+                    .get(&config.stream_id)
+                    .is_some_and(|s| s.config.generation > config.generation)
+                {
+                    return;
+                }
+                if streams
+                    .get(&config.stream_id)
+                    .is_none_or(|s| s.config != config)
+                {
+                    let old = streams.remove(&config.stream_id);
+                    drop(streams);
+                    drop(old);
+                    let hardware = self.hardware_codecs.contains(&config.codec);
+                    let id = config.stream_id;
+                    let stream = Stream::new(
+                        config,
+                        hardware,
+                        self.devices.clone(),
+                        self.request.clone(),
+                        self.event.clone(),
+                        self.wake.clone(),
+                    );
+                    self.streams.lock().unwrap().insert(id, stream);
+                }
+            }
+        } else if kind == "screensState" {
+            if self
+                .metadata
+                .lock()
+                .unwrap()
+                .get("screensState:null")
+                .is_some_and(|previous| previous["revision"].as_u64() > value["revision"].as_u64())
+            {
+                return;
+            }
+            if let Some(screens) = value["screens"].as_array() {
+                let ids: Vec<_> = screens
+                    .iter()
+                    .filter_map(|s| s["streamId"].as_u64())
+                    .collect();
+                self.metadata.lock().unwrap().retain(|_, message| {
+                    message["streamId"]
+                        .as_u64()
+                        .is_none_or(|id| ids.contains(&id))
+                });
+                let old: Vec<_> = {
+                    let mut streams = self.streams.lock().unwrap();
+                    let removed: Vec<_> = streams
+                        .keys()
+                        .copied()
+                        .filter(|id| !ids.contains(&(*id as u64)))
+                        .collect();
+                    removed
+                        .into_iter()
+                        .filter_map(|id| streams.remove(&id))
+                        .collect()
+                };
+                drop(old);
+            }
+            if let Some(streams) = value["streams"].as_object() {
+                for stream in streams.values() {
+                    for key in ["config", "desktop"] {
+                        if stream[key].is_object() {
+                            self.text(stream[key].clone());
+                        }
+                    }
+                }
+            }
+        } else if kind == "videoReset" || (kind == "desktopState" && value["ready"] == false) {
+            let mut streams = self.streams.lock().unwrap();
+            for stream in streams.values_mut() {
+                if value["streamId"]
+                    .as_u64()
+                    .is_some_and(|id| id != stream.config.stream_id as u64)
+                {
+                    continue;
+                }
+                if value["generation"]
+                    .as_u64()
+                    .is_some_and(|generation| generation < stream.config.generation as u64)
+                {
+                    continue;
+                }
+                let mut q = stream.queue.0.lock().unwrap();
+                q.packets.clear();
+                q.reset = true;
+                q.needs_keyframe = true;
+                q.epoch += 1;
+                *stream.latest.lock().unwrap() = None;
+                stream.cursor.hide();
+                stream.queue.1.notify_one();
+            }
+        }
+        if matches!(
+            kind,
+            "screensState" | "streamInfo" | "desktopState" | "transportState"
+        ) {
+            self.metadata.lock().unwrap().insert(
+                format!(
+                    "{kind}:{}",
+                    if kind == "transportState" {
+                        &value["kind"]
+                    } else {
+                        &value["streamId"]
+                    }
+                ),
+                value.clone(),
+            );
+        }
+        (self.event)(value);
+        self.wake.notify();
+    }
+    pub fn packet(&self, stream_id: u32, generation: u32, keyframe: bool, pts: u32, data: Bytes) {
+        self.packet_received(stream_id, generation, keyframe, pts, data, Instant::now());
+    }
+    pub fn packet_received(
+        &self,
+        stream_id: u32,
+        generation: u32,
+        keyframe: bool,
+        pts: u32,
+        data: Bytes,
+        received: Instant,
+    ) {
+        self.packet_timed(
+            stream_id,
+            generation,
+            keyframe,
+            pts,
+            data,
+            received,
+            Default::default(),
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn packet_timed(
+        &self,
+        stream_id: u32,
+        generation: u32,
+        keyframe: bool,
+        pts: u32,
+        data: Bytes,
+        received: Instant,
+        trace: vnt_proto::timing::FrameTrace,
+    ) {
+        let request = {
+            let streams = self.streams.lock().unwrap();
+            let Some(stream) = streams
+                .get(&stream_id)
+                .filter(|s| s.config.generation == generation)
+            else {
+                return;
+            };
+            stream.stats.lock().unwrap().bytes += data.len() as u64;
+            let overflow = stream.queue.0.lock().unwrap().push(Packet {
+                trace,
+                data,
+                pts,
+                keyframe,
+                received,
+            });
+            stream.queue.1.notify_one();
+            if overflow {
+                stream
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .metrics
+                    .drop_frame("decodeQueueExpiredOrFull", 1);
+            }
+            overflow
+        };
+        if request {
+            (self.request)(stream_id, generation);
+        }
+        for view in self.views.lock().unwrap().values() {
+            view.state.1.notify_one();
+        }
+    }
+    pub fn snapshot(&self) -> Vec<serde_json::Value> {
+        let values = self.metadata.lock().unwrap();
+        let mut output: Vec<_> = values.values().cloned().collect();
+        output.sort_by_key(|v| if v["type"] == "screensState" { 0 } else { 1 });
+        output
+    }
+    /// Native window must remain alive until detach returns.
+    pub fn attach(
+        &self,
+        label: String,
+        window: NativeWindow,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let _operation = self.view_operations.lock().unwrap();
+        anyhow::ensure!(
+            !cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "Display attachment was cancelled"
+        );
+        let old = self.views.lock().unwrap().remove(&label);
+        drop(old);
+        let state = Arc::new((Mutex::new(ViewState::default()), Condvar::new()));
+        let (thread_state, streams, devices, event, request) = (
+            state.clone(),
+            self.streams.clone(),
+            self.devices.clone(),
+            self.event.clone(),
+            self.request.clone(),
+        );
+        let view_label = label.clone();
+        let wake = self.wake.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("video-present".into()).spawn(move || {
+            let mut gpu=devices.current();
+            let display = unsafe { Display::new(gpu.clone(), window.target()) };
+            let mut display = match display { Ok(d) => { let _ = ready_tx.send(Ok(())); Some(d) }, Err(e) => { let _ = ready_tx.send(Err(e.to_string())); return; } };
+            let mut previous = (0,0,0); let mut last_stats = Instant::now(); let mut last_frames=0; let mut last_displayed=0; let mut last_bytes=0;
+            let mut current = None;
+            let mut last_viewport = Viewport::default();
+            let mut last_cursor=0;
+            let mut samples = VecDeque::new();
+            let mut last_epoch=0;
+            let mut cleared=false;
+            let mut display_failures=0;
+            let mut wake_version=0;
+            let mut retry_present=false;
+            let mut last_log=Instant::now();
+            loop {
+                wake.wait(&mut wake_version,retry_present);
+                retry_present=false;
+                let (id, viewport, closed) = {
+                    let s = thread_state.0.lock().unwrap();
+                    let mut viewport=s.viewport;
+                    if s.suspended {viewport.visible=false;viewport.window_width=0;viewport.window_height=0;}
+                    (s.stream, viewport, s.closed)
+                };
+                if closed { break; }
+                if gpu.is_lost() || !Arc::ptr_eq(&gpu,&devices.current()) {
+                    drop(display.take());
+                    match devices.recover().and_then(|new|unsafe{Display::new(new.clone(),window.target()).map(|display|(new,display))}) {
+                        Ok((new,recreated))=>{
+                            gpu=new;display=Some(recreated);current=None;last_viewport=Viewport::default();
+                            for stream in streams.lock().unwrap().values() {
+                                let mut q=stream.queue.0.lock().unwrap();q.packets.clear();q.reset=true;q.needs_keyframe=true;q.epoch+=1;
+                                *stream.latest.lock().unwrap()=None;stream.queue.1.notify_all();
+                                request(stream.config.stream_id,stream.config.generation);
+                            }
+                        }
+                        Err(error)=>{event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"reason":error.to_string()}));break;}
+                    }
+                }
+                let (frame, stats, generation, queue, epoch, fps, cursor_revision) = {
+                    let map = streams.lock().unwrap();
+                    let Some(stream) = map.get(&id) else {
+                        current=None;
+                        if !cleared || last_viewport!=viewport {cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;}
+                        let _=gpu.poll();
+                        continue;
+                    };
+                    let q = stream.queue.0.lock().unwrap();
+                    let frame = stream.latest.lock().unwrap().clone();
+                    (frame, stream.stats.clone(), stream.config.generation, q.packets.len(), q.epoch, stream.config.fps, stream.cursor.revision)
+                };
+                if previous.0 != id || previous.1 != generation || last_epoch!=epoch {
+                    current=None; previous=(id,generation,0);last_frames=0;last_displayed=0;last_bytes=0;samples.clear();
+                    if last_epoch!=epoch {let s=stats.lock().unwrap();last_frames=s.frames;last_displayed=s.displayed;last_bytes=s.bytes;}
+                    last_epoch=epoch;
+                }
+                if frame.is_some() { current=frame; }
+                if (!viewport.visible || current.is_none()) && (!cleared || last_viewport!=viewport) {
+                    cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;
+                }
+                let mut first_frame=false;
+                if viewport.visible {
+                    if let Some((_, _, _, sequence, _)) = current.as_ref() {
+                        if previous != (id, generation, *sequence) || last_viewport != viewport || last_cursor!=cursor_revision {
+                            let started=Instant::now();
+                            let mut selected=None;
+                            let mut acquired=None;
+                            let mut selected_cursor=0;
+                            match display.as_mut().unwrap().draw_latest_cursor(viewport, || {
+                                let state=thread_state.0.lock().unwrap();
+                                if state.closed || state.suspended || state.stream!=id || state.viewport!=viewport {return None;}
+                                let map=streams.lock().unwrap();
+                                let stream=map.get(&id)?;
+                                let q=stream.queue.0.lock().unwrap();
+                                if stream.config.generation!=generation || q.epoch!=epoch {return None;}
+                                let frame=stream.latest.lock().unwrap().clone().or_else(||current.clone())?;
+                                acquired=Some(Instant::now());
+                                stream.acquired.store(frame.3,Ordering::Release);
+                                selected_cursor=stream.cursor.revision;
+                                let cursor=stream.cursor.overlay(frame.4.frame.cursor_embedded);
+                                let output=frame.0.clone();selected=Some(frame);Some((output,cursor))
+                            }) {
+                                Ok(true) => {
+                                    let (frame, received, decoded, sequence, trace)=selected.as_ref().unwrap();
+                                    display_failures=0;
+                                    cleared=false;
+                                    let mut s=stats.lock().unwrap();
+                                    if previous.2 != *sequence {
+                                        first_frame=previous.2==0;
+                                        s.displayed+=1;s.lag_ms=received.elapsed().as_millis() as u32;
+                                        s.pending_ms=acquired.unwrap().saturating_duration_since(*decoded).as_secs_f64()*1000.0;
+                                        let submitted=vnt_proto::transport::now_us();
+                                        let acquired_us=submitted.saturating_sub(acquired.unwrap().elapsed().as_micros() as u64);
+                                        s.metrics.submitted(trace,acquired_us,submitted,fps);
+                                        s.pipeline=s.metrics.snapshot();
+                                        crate::telemetry::record(id,generation,frame.info.pts,trace,acquired_us,submitted);
+                                        event(serde_json::json!({"type":"cursorMode","streamId":id,"generation":generation,"embedded":trace.frame.cursor_embedded}));
+                                        samples.push_back(s.lag_ms);if samples.len()>240 {samples.pop_front();}
+                                    }
+                                    s.acquire_ms=acquired.unwrap().duration_since(started).as_secs_f64()*1000.0;
+                                    s.submit_ms=acquired.unwrap().elapsed().as_secs_f64()*1000.0;
+                                    previous=(id,generation,*sequence);last_viewport=viewport;
+                                    last_cursor=selected_cursor;
+                                    current=selected;
+                                }
+                                Ok(false) => {retry_present=true;},
+                                Err(e) => {
+                                    display_failures+=1;
+                                    if display_failures>=3 {
+                                        event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"streamId":id,"generation":generation,"reason":format!("无法恢复原生显示：{e}")}));break;
+                                    }
+                                    stats.lock().unwrap().reason = format!("视频显示恢复中：{e}");
+                                    drop(display.take());
+                                    match unsafe { Display::new(gpu.clone(), window.target()) } {
+                                        Ok(recreated)=>{display=Some(recreated);last_viewport=Viewport::default();}
+                                        Err(error)=>{event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"streamId":id,"generation":generation,"reason":error.to_string()}));break;}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if first_frame || last_stats.elapsed() >= Duration::from_millis(500) {
+                    let mut s=stats.lock().unwrap(); let elapsed=last_stats.elapsed().as_secs_f64();
+                    s.fps=((s.frames.saturating_sub(last_frames)) as f64/elapsed).round() as u32;
+                    s.displayed_fps=((s.displayed.saturating_sub(last_displayed)) as f64/elapsed).round() as u32;
+                    s.bitrate_kbps=(s.bytes.saturating_sub(last_bytes) as f64*8.0/elapsed/1000.0).round() as u32;
+                    s.queue_size=queue;
+                    s.gpu_ms=display.as_ref().and_then(Display::gpu_ms);
+                    let mut sorted:Vec<_>=samples.iter().copied().collect();sorted.sort_unstable();
+                    s.p95_ms=sorted.get(sorted.len().saturating_sub(1)*95/100).copied().unwrap_or(0);
+                    if last_log.elapsed()>=Duration::from_secs(5) {
+                        log::info!("native-video stream={id} generation={generation} decoded_fps={} submitted_fps={} decode_ms={:.2} pending_ms={:.2} acquire_ms={:.2} submit_ms={:.2} gpu_ms={:?} queue={} dropped={}",s.fps,s.displayed_fps,s.decode_ms,s.pending_ms,s.acquire_ms,s.submit_ms,s.gpu_ms,s.queue_size,s.dropped_decoded);
+                        last_log=Instant::now();
+                    }
+                    last_frames=s.frames; last_displayed=s.displayed;last_bytes=s.bytes; last_stats=Instant::now();
+                    let value=serde_json::json!({"type":"rendererStats", "viewLabel":view_label,"streamId":id,"generation":generation,"stats":*s,"frameReady":previous.2!=0});
+                    drop(s);event(value);
+                }
+                let _ = gpu.poll();
+            }
+            let _ = gpu.wait();
+        })?;
+        if let Err(error) = ready_rx.recv()? {
+            let _ = worker.join();
+            anyhow::bail!(error);
+        }
+        self.views.lock().unwrap().insert(
+            label,
+            View {
+                state,
+                wake: self.wake.clone(),
+                worker: Some(worker),
+            },
+        );
+        Ok(())
+    }
+    pub fn viewport(&self, label: &str, stream: u32, viewport: Viewport) {
+        let views = self.views.lock().unwrap();
+        if viewport.visible {
+            for view in views
+                .iter()
+                .filter(|(other, _)| other.as_str() != label)
+                .map(|(_, view)| view)
+            {
+                let mut state = view.state.0.lock().unwrap();
+                if state.stream == stream {
+                    state.stream = 0;
+                    state.viewport.visible = false;
+                    view.state.1.notify_one();
+                }
+            }
+        }
+        if let Some(view) = views.get(label) {
+            let mut state = view.state.0.lock().unwrap();
+            state.stream = stream;
+            state.viewport = viewport;
+            view.state.1.notify_one();
+        }
+        self.wake.notify();
+    }
+    pub fn detach(&self, label: &str) {
+        let _operation = self.view_operations.lock().unwrap();
+        let view = self.views.lock().unwrap().remove(label);
+        drop(view);
+    }
+    pub fn suspend(&self, label: &str, suspended: bool) {
+        if let Some(view) = self.views.lock().unwrap().get(label) {
+            let mut state = view.state.0.lock().unwrap();
+            if state.suspended != suspended {
+                state.suspended = suspended;
+                self.wake.notify();
+            }
+        }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.views.get_mut().unwrap().clear();
+        self.streams.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn packet(pts: u32, keyframe: bool) -> Packet {
+        Packet {
+            trace: Default::default(),
+            data: Bytes::new(),
+            pts,
+            keyframe,
+            received: Instant::now(),
+        }
+    }
+    #[test]
+    fn overflow_waits_for_a_new_keyframe() {
+        let mut q = Queue::default();
+        for i in 0..8 {
+            assert!(!q.push(packet(i, false)));
+        }
+        assert!(q.push(packet(9, false)));
+        assert!(q.packets.is_empty());
+        assert!(!q.push(packet(10, false)));
+        assert!(q.packets.is_empty());
+        assert!(!q.push(packet(11, true)));
+        assert_eq!(q.packets.len(), 1);
+        assert!(q.reset);
+    }
+    #[test]
+    fn timestamp_jump_alone_does_not_discard_fresh_work() {
+        let mut q = Queue::default();
+        q.push(packet(0, true));
+        assert!(!q.push(packet(10000, false)));
+        assert_eq!(q.packets.len(), 2);
+    }
+    #[test]
+    fn stale_wall_clock_backlog_recovers_even_when_timestamps_stop() {
+        let mut q = Queue::default();
+        let mut old = packet(1, true);
+        old.received = Instant::now() - Duration::from_millis(101);
+        q.push(old);
+        assert!(q.push(packet(1, false)));
+        assert!(q.needs_keyframe);
+        assert!(q.packets.is_empty());
+        assert_eq!(q.epoch, 1);
+    }
+    fn until(mut check: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(
+                Instant::now() < deadline,
+                "native video worker did not reach the expected state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
+    fn native_stream_recovery_generation_and_resolution() {
+        let gpu = Gpu::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::new(
+            gpu,
+            vec!["h264".into()],
+            Arc::new(|e| {
+                assert_ne!(e["type"], "rendererError", "{e}");
+            }),
+            Arc::new(move |id, generation| {
+                let _ = tx.send((id, generation));
+            }),
+        );
+        let config = |generation, width, height| serde_json::json!({"type":"streamInfo","streamId":1,"generation":generation,"codec":"h264","width":width,"height":height,"fps":60});
+        session.text(config(1, 192, 128));
+        let data = Bytes::from_static(include_bytes!("../fixtures/h264.bin"));
+        session.packet(1, 1, true, 0, data.clone());
+        until(|| {
+            session.streams.lock().unwrap()[&1]
+                .stats
+                .lock()
+                .unwrap()
+                .frames
+                > 0
+        });
+        let started_hardware = session.streams.lock().unwrap()[&1]
+            .stats
+            .lock()
+            .unwrap()
+            .hardware_decode;
+        if started_hardware {
+            for (attempt, hardware) in [(1, true), (2, false)] {
+                session.packet(1, 1, false, attempt * 2, Bytes::from_static(&[0xFF]));
+                assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (1, 1));
+                session.packet(1, 1, true, attempt * 2 + 1, data.clone());
+                until(|| {
+                    session.streams.lock().unwrap()[&1]
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .frames
+                        > attempt as u64
+                });
+                assert_eq!(
+                    session.streams.lock().unwrap()[&1]
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .hardware_decode,
+                    hardware
+                );
+            }
+        }
+        session.text(config(2, 256, 144));
+        session.packet(1, 1, true, 20, data); // A late completion from the previous reference chain.
+        assert!(session.streams.lock().unwrap()[&1]
+            .latest
+            .lock()
+            .unwrap()
+            .is_none());
+        session.packet(
+            1,
+            2,
+            true,
+            21,
+            Bytes::from_static(include_bytes!("../fixtures/h264-resize.bin")),
+        );
+        until(|| {
+            session.streams.lock().unwrap()[&1]
+                .latest
+                .lock()
+                .unwrap()
+                .is_some()
+        });
+        {
+            let streams = session.streams.lock().unwrap();
+            let frame = streams[&1].latest.lock().unwrap();
+            let frame = &frame.as_ref().unwrap().0;
+            assert_eq!((frame.info.width, frame.info.height), (256, 144));
+        }
+        session.text(
+            serde_json::json!({"type":"desktopState","streamId":1,"generation":2,"ready":false}),
+        );
+        assert!(session.streams.lock().unwrap()[&1]
+            .latest
+            .lock()
+            .unwrap()
+            .is_none());
+        // Closing while the decoder waits for a keyframe must wake and join it.
+        drop(session);
+    }
+}

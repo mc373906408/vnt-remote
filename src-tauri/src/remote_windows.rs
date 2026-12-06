@@ -334,6 +334,7 @@ pub async fn detach_screen(
     .inner_size(1280.0, 800.0)
     .min_inner_size(800.0, 520.0)
     .decorations(false)
+    .transparent(true)
     .build();
     if let Err(error) = built {
         state.child_windows.lock().unwrap().remove(&label);

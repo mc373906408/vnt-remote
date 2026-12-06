@@ -49,6 +49,8 @@ mod tests {
             pts_ms: 0,
         };
         let d = pb::VideoDependencies {
+            cursor_embedded: false,
+            timing: None,
             epoch: 2,
             frame_id: id,
             references: vec![],
@@ -68,6 +70,7 @@ mod tests {
     }
     fn nack() -> pb::VideoNack {
         pb::VideoNack {
+            remaining_ms: 30,
             stream_id: 0,
             generation: 0,
             epoch: 2,
@@ -87,7 +90,11 @@ mod tests {
         assert_eq!(packets.len(), 1);
         assert_ne!(packets[0].0[10] & recovery::FLAG_REPAIR, 0);
         assert_eq!(FragHeader::decode(&packets[0].0).unwrap().0.frag_idx, 1);
+        // A denied budget does not consume either of the two wire attempts.
         assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
+        r.sent(&n, peer, 1);
+        assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
+        r.sent(&n, peer, 1);
         assert!(r.take(&n, peer, Instant::now()).is_empty());
         let mut n = nack();
         n.epoch = 3;
@@ -113,13 +120,9 @@ mod tests {
 struct State {
     frames: VecDeque<Cached>,
     bytes: usize,
-    next: Option<tokio::time::Instant>,
-    rates: BTreeMap<Route, (u32, Instant)>,
 }
 impl State {
     fn expire(&mut self, now: Instant) {
-        self.rates
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < TTL);
         while self.frames.front().is_some_and(|f| {
             now.saturating_duration_since(f.created) >= TTL || self.bytes > MAX_BYTES
         }) {
@@ -159,7 +162,7 @@ impl VideoRepair {
                     request = rx.recv() => { let Some(request) = request else { break; }; request },
                     _ = expiry.tick() => { worker.state.lock().unwrap().expire(Instant::now()); continue; },
                 };
-                let deadline = request.at + Duration::from_millis(50);
+                let deadline = request.at + Duration::from_millis(request.nack.remaining_ms as u64);
                 if tokio::time::Instant::now() >= deadline {
                     continue;
                 }
@@ -167,23 +170,45 @@ impl VideoRepair {
                     continue;
                 };
                 let packets = worker.take(&request.nack, target, Instant::now());
-                let peak = packets.first().map_or(100, |(_, peak)| *peak);
-                let mut batch = 0;
+                log::debug!(
+                    "RTX request: stream={} frame={} packets={} remaining_ms={}",
+                    request.nack.stream_id,
+                    request.nack.frame_id,
+                    packets.len(),
+                    request.nack.remaining_ms
+                );
                 for (packet, peak) in packets {
                     // No stale request may monopolize the wire or delay input.
                     if tokio::time::Instant::now() >= deadline {
                         break;
                     }
                     let result = tokio::time::timeout_at(deadline, async {
-                        let burst = (peak.max(100) as usize / 2).clamp(127, 128 * 1024);
-                        if batch + packet.len() + 48 > burst {
-                            worker.pace(batch, peak).await;
-                            batch = 0;
+                        let Some((header, _)) = FragHeader::decode(&packet) else {
+                            return Ok(());
+                        };
+                        let budget =
+                            crate::transport::connection(&socket, target, header.session_id, peak)?;
+                        // Account for both control delivery and the return trip.
+                        if tokio::time::Instant::now() + budget.rtt() >= deadline {
+                            return Ok(());
                         }
                         // A rebind invalidates the old destination/cache entry.
                         if *peer.read().await == Some(target) {
-                            socket.send_to(&packet, target).await?;
-                            batch += packet.len() + 48;
+                            let send_by = deadline - budget.rtt();
+                            if tokio::time::timeout_at(
+                                send_by,
+                                budget.send(&socket, target, &packet, crate::transport::Class::Rtx),
+                            )
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "repair playback deadline",
+                                )
+                            })?? > 0
+                            {
+                                worker.sent(&request.nack, target, header.frag_idx);
+                            }
                         }
                         Ok::<_, std::io::Error>(())
                     })
@@ -191,11 +216,6 @@ impl VideoRepair {
                     if !matches!(result, Ok(Ok(()))) {
                         break;
                     }
-                }
-                // Charge short repairs as well; otherwise repeated one-packet
-                // NACKs could consume bandwidth outside the shared budget.
-                if batch > 0 {
-                    let _ = tokio::time::timeout_at(deadline, worker.pace(batch, peak)).await;
                 }
             }
         });
@@ -208,26 +228,6 @@ impl VideoRepair {
                 at: tokio::time::Instant::now(),
             });
         }
-    }
-    pub(crate) async fn pace(&self, bytes: usize, peak: u32) {
-        let at = {
-            let mut s = self.state.lock().unwrap();
-            let now = tokio::time::Instant::now();
-            // Screens retain their own original pacing. The connection-wide
-            // budget is their aggregate, with retransmissions charged to it.
-            let peak = s
-                .rates
-                .values()
-                .fold(0u32, |sum, (rate, _)| sum.saturating_add(*rate))
-                .max(peak)
-                .max(100);
-            // Four ms of burst credit, shared across originals and repair.
-            let next = s.next.unwrap_or(now).max(now - Duration::from_millis(4));
-            s.next =
-                Some(next + Duration::from_secs_f64(bytes as f64 * 8.0 / (peak as f64 * 1000.0)));
-            next
-        };
-        tokio::time::sleep_until(at).await;
     }
     pub(crate) fn cache(
         &self,
@@ -242,9 +242,6 @@ impl VideoRepair {
         let key = (route, d.epoch, d.frame_id);
         let mut s = self.state.lock().unwrap();
         s.expire(now);
-        s.rates
-            .retain(|r, _| r.stream != route.stream || *r == route);
-        s.rates.insert(route, (peak_kbps, now));
         // Remove obsolete encoder epochs and screen generations immediately.
         let mut removed = 0;
         s.frames.retain(|f| {
@@ -312,11 +309,33 @@ impl VideoRepair {
                 {
                     return None;
                 }
-                *attempts += 1;
                 let mut packet = packet.clone();
                 packet[10] |= recovery::FLAG_REPAIR;
                 Some((packet, f.peak_kbps))
             })
             .collect()
+    }
+    // Only the single repair worker commits successful sends. Merely selecting
+    // packets (or cancelling during pacing) must not exhaust retry allowance.
+    fn sent(&self, nack: &pb::VideoNack, target: SocketAddr, index: u16) {
+        let key = (
+            Route {
+                stream: nack.stream_id,
+                generation: nack.generation,
+            },
+            nack.epoch,
+            nack.frame_id,
+        );
+        if let Some((_, attempts)) = self
+            .state
+            .lock()
+            .unwrap()
+            .frames
+            .iter_mut()
+            .find(|f| f.key == key && f.target == target)
+            .and_then(|f| f.packets.get_mut(&index))
+        {
+            *attempts = attempts.saturating_add(1);
+        }
     }
 }
