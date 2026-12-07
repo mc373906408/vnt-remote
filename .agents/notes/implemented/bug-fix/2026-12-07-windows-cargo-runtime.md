@@ -32,6 +32,8 @@ Status: implemented
 
 本地检查包括 Rust 格式、全目标 Clippy、工作区测试和笔记门禁；macOS 本地结果不能证明 Windows 加载成功，最终结果以修复提交对应的自有仓库 Checks 为准。
 
+第二轮 [Checks 47833275035](https://github.com/mc373906408/vnt-remote/actions/runs/47833275035) 中 Windows 编码库测试正常加载并通过，主机库运行 155 项测试，其中 154 项通过；仅吞吐测试因并行基线不足失败，见[独立吞吐回归](../testing/2026-12-07-keyframe-throughput.md)。这证明本轮不再停在 DLL 加载阶段，不代表其后所有测试已通过。
+
 ## Consequences
 
 Cargo 测试与开发入口能够在已有两种输出布局下找到原生运行库，不要求全局修改 PATH。代价是每个 crate 的 OUT_DIR 增加 DLL 副本；这些副本随 target 清理。profile 定位仍依赖 Cargo 使用 `build` 目录这一约定，若布局进一步改变，应以 Cargo 提供的输出信息调整，而不是重新写死层数。

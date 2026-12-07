@@ -20,6 +20,8 @@ DXGI 优先，WGC/GDI 按能力兜底。GPU 完成裁剪、缩放和 NV12 转换
 
 新增阶段延迟分位和有界统计，跨端时间带偏差误差估计。工作区修改前快照及原便携包位于 `.cache/uu-low-latency/baseline-20261205-164335/`，不覆盖上一轮未提交修改。
 
+服务启动在采集源创建前初始化单调时钟。非 Windows 的时钟原点由首次调用确定，若延后到首帧编码才建立，回推采集时刻会饱和为零，违反 FrameTiming 的非零约束。独立进程回归与 CI 调度边界见[吞吐测试隔离](../testing/2026-12-07-keyframe-throughput.md)。
+
 原生依赖按 Cargo 构建目录隔离输出。SVT 的默认输出位于源码目录，会使 Clippy/测试的不同依赖变体并发覆盖同一库；构建脚本显式使用各自 OUT_DIR，避免该竞态。
 
 SVT 与 Kvazaar 均固定使用 Release 配置，不继承 Cargo 的 Debug 配置；NASM 3.02 的 Win64 CodeView 崩溃及构建取舍由[SVT 原生构建修复](../bug-fix/2026-12-07-svt-release-build.md)持有，应用自身继续保留调试信息。

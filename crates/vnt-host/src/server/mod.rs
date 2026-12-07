@@ -315,6 +315,9 @@ async fn start_with_source(
     if !(1..=120).contains(&cfg.fps) || !(100..=200_000).contains(&cfg.bitrate_kbps) {
         return Err("帧率或码率超出支持范围".into());
     }
+    // Establish the process clock before capturing a frame. Otherwise the first
+    // encode can initialize it after capture and produce an invalid zero stamp.
+    let _ = vnt_proto::transport::now_us();
     // Avoid Windows' excluded ephemeral UDP ranges when choosing a port.
     // Prefer a port supporting both transports, retaining a TCP-only fallback.
     let mut fallback = None;
