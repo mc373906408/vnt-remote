@@ -18,6 +18,8 @@ ScreenCaptureKit 保存有界原生 CVPixelBuffer 引用，VideoToolbox 接收 G
 
 macOS 本地验证按显式 `NINJA`、系统 PATH、受管工具目录内可执行文件发现的顺序定位 Ninja，并通过 `NINJA` 传给 Meson；不假定 wheel 的可执行文件安装目录。候选不唯一或显式配置不可执行时直接报错，避免误用工具。macOS Tauri 配置使用 `python3`，与本地构建文档及 CI 一致，不依赖系统存在 `python` 别名。实际构建用于验证这两个入口，原始日志保存在 `target/macos-validation-20261206/`。
 
+Windows SDK 的 MSVC 与 MSYS2 工具优先级由[构建工具顺序](../../implemented/bug-fix/2026-12-07-windows-sdk-tool-order.md)持有，Ninja 发现规则继续适用。
+
 源码已切换为共用 Rust `gpu.rs`、Windows `d3d11.cpp` 和 macOS `metal.mm`。Windows 旧 D3D12/wgpu 接口、Mac wgpu 导入器、WGSL 和仅由旧渲染器使用的 Cargo 依赖已删除。D3D11/Metal 解码导入均释放原解码 AVFrame，复制任务独立保持原图引用直至 GPU 完成。
 
 macOS `media.mm` 接管采集复制和编码。ScreenCaptureKit 系统帧先复制到最多四个应用 CVPixelBuffer，慢消费者占满时丢弃新展示候选；不会无限保留系统缓冲。编码器复用有界 NV12 池和 CPU 兼容上传纹理；帧率调度继续在原始帧侧完成。码率设置返回成功才标为 Applied；画质属性拒绝时能力及 Rebuilt 结果均为 false，不能缓存为已应用。GPU 转换的等待上限为 5 秒，异常实例不再复用。GPU 时间与 CPU 观测时间保持区分。

@@ -85,6 +85,15 @@ def msvc_environment():
             os.environ[key] = value
 
 
+def prefer_windows_build_tools(msys):
+    """Keep MSVC link.exe first without mixing Git Bash and MSYS2 tools."""
+    compiler = shutil.which("cl")
+    if not compiler:
+        raise RuntimeError("MSVC cl.exe is not executable after environment initialization")
+    os.environ["PATH"] = os.pathsep.join([
+        str(Path(compiler).parent), str(msys / "usr/bin"), os.environ.get("PATH", "")])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
@@ -105,9 +114,9 @@ def main():
     if WINDOWS:
         msvc_environment()
         msys = Path(os.environ.get("VNT_MSYS2", "C:/msys64"))
-        # Do not mix Git Bash's MSYS runtime and MSYS2 awk/sed/make: their
-        # argument conversion rules differ and corrupt configure/dependency commands.
-        os.environ["PATH"] = str(msys / "usr/bin") + os.pathsep + os.environ["PATH"]
+        # MSYS2 also ships GNU link.exe: keep the MSVC compiler directory first,
+        # then prefer MSYS2 awk/sed/make over Git Bash's incompatible MSYS runtime.
+        prefer_windows_build_tools(msys)
         bash = msys / "usr/bin/bash.exe"
     else:
         bash = Path("/bin/bash")
