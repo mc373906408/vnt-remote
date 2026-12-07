@@ -22,6 +22,8 @@ DXGI 优先，WGC/GDI 按能力兜底。GPU 完成裁剪、缩放和 NV12 转换
 
 原生依赖按 Cargo 构建目录隔离输出。SVT 的默认输出位于源码目录，会使 Clippy/测试的不同依赖变体并发覆盖同一库；构建脚本显式使用各自 OUT_DIR，避免该竞态。
 
+SVT 与 Kvazaar 均固定使用 Release 配置，不继承 Cargo 的 Debug 配置；NASM 3.02 的 Win64 CodeView 崩溃及构建取舍由[SVT 原生构建修复](../bug-fix/2026-12-07-svt-release-build.md)持有，应用自身继续保留调试信息。
+
 Windows SDK 的编译器和 shell 工具归属由[构建工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)约束，防止 MSYS2 的 GNU `link.exe` 遮蔽 MSVC 链接器。
 
 便携包先在独立暂存目录完整压缩，再替换下载文件；旧 ZIP 无法替换时保留旧包并输出带 UTC 时间标识的新包，日志明确报告实际路径。禁止先删除或截断旧包来规避占用错误。安装包和便携包同时携带 FFmpeg、VPL Dispatcher、MSVC 运行库及许可证。

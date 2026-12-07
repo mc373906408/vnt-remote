@@ -50,6 +50,9 @@ fn main() {
     };
 
     let dst = cmake::Config::new(&svt)
+        // Keep this real-time codec optimized like Kvazaar. Debug also enables
+        // NASM's CodeView output, which crashes NASM 3.02 on SVT's Win64 sources.
+        .profile("Release")
         // Cargo may build feature/profile variants concurrently. SVT otherwise
         // writes every variant into vendor/svt-av1/Bin and races the linker.
         .define(
