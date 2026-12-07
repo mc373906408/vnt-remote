@@ -11,6 +11,8 @@
 //!        └─ UDP sender:   完整帧分片 → 客户端
 //! ```
 
+#[cfg(test)]
+mod agent_tests;
 mod congestion;
 #[cfg(test)]
 mod managed_session_tests;
