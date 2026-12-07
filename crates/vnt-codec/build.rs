@@ -119,13 +119,17 @@ fn build_native(manifest: &std::path::Path) {
     for name in ["vpl", "d3d11", "dxgi"] {
         println!("cargo:rustc-link-lib={name}");
     }
-    let profile = PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let profile = out_dir
         .ancestors()
-        .nth(3)
-        .unwrap()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .expect("Cargo profile build directory")
         .to_path_buf();
     let source = sdk.join("bin/libvpl.dll");
-    for dir in [profile.clone(), profile.join("deps")] {
+    // Cargo also executes tests inside OUT_DIR. Keep that loader directory
+    // populated without assuming how many package/hash components it contains.
+    for dir in [out_dir, profile.clone(), profile.join("deps")] {
         std::fs::create_dir_all(&dir).unwrap();
         let destination = dir.join("libvpl.dll");
         if std::fs::read(&source).ok() != std::fs::read(&destination).ok() {

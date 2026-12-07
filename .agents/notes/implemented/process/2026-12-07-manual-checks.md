@@ -31,6 +31,8 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 
 工作流仅增加 `workflow_dispatch` 事件，不修改任务和命令。Prettier 与笔记结构、状态、链接、归档门禁检查配置；真正可运行性通过推送后向自有仓库发起 dispatch 并核对 `event`、`headSha` 和双平台任务验证。构建是否通过以该次 Actions 结果为准。
 
+首次手动运行 [Checks 47828314754](https://github.com/mc373906408/vnt-remote/actions/runs/47828314754) 对应提交 `8972d115552dd1c5363bd479ae0b5cdfe35d0023`，事件为 `workflow_dispatch`。Windows 执行到工作区测试，暴露的 [DLL 加载问题](../bug-fix/2026-12-07-windows-cargo-runtime.md)独立修复；macOS 未分配到 runner，15 分钟后取消，注释明确报告 arm64 容量不足。这些结果证明手动触发有效，不代表双平台已通过。
+
 ## Consequences
 
 自有仓库可以先验证修复，减少对上游审批时间的依赖，并在同一个 Checks 入口查看日志和产物。代价是手动运行需要用户选择分支，且结果不会自动替代上游 PR 的检查；引用通过结果时必须保留仓库、运行链接与提交身份。

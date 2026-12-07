@@ -26,6 +26,8 @@ SVT 与 Kvazaar 均固定使用 Release 配置，不继承 Cargo 的 Debug 配�
 
 Windows SDK 的编译器和 shell 工具归属由[构建工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)约束，防止 MSYS2 的 GNU `link.exe` 遮蔽 MSVC 链接器。
 
+Windows 开发与测试的 DLL 同时放入各 crate 的 OUT_DIR 以及 profile 和 deps 目录；Cargo 路径层数不作为固定契约，见[运行库目录修复](../bug-fix/2026-12-07-windows-cargo-runtime.md)。
+
 便携包先在独立暂存目录完整压缩，再替换下载文件；旧 ZIP 无法替换时保留旧包并输出带 UTC 时间标识的新包，日志明确报告实际路径。禁止先删除或截断旧包来规避占用错误。安装包和便携包同时携带 FFmpeg、VPL Dispatcher、MSVC 运行库及许可证。
 
 采集与编码使用同一适配器上的独立 D3D11 设备，利用 NT 共享纹理和 keyed mutex 同步。采集池创建并持有共享句柄，编码器直接打开四槽纹理，避免在编码线程调用采集上下文再次复制。驱动不能提供共享纹理时仍有经过探测的共享搬运和显式 CPU 回退。MF 和 CPU 回读同样必须取得 keyed mutex；WAIT_TIMEOUT 不能当作成功。解码器与显示器继续共享另一台设备和受保护上下文。

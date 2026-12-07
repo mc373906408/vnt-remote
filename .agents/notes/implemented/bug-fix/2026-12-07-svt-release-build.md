@@ -32,6 +32,8 @@ PR #5 的 Windows Checks 在 `node scripts/build-service.mjs --debug` 编译 SVT
 
 Rust 格式、编码库全目标 Clippy、16 项编码库测试、Prettier 和 10 篇笔记的门禁通过。macOS 运行的 Win64 汇编对照不等于 MSVC 全量构建，最终 Windows 结果以修复提交对应的 PR Checks 为准。
 
+自有仓库的 [Checks 47828314754](https://github.com/mc373906408/vnt-remote/actions/runs/47828314754) 在 NASM 3.02 环境通过完整 Windows Debug 服务构建与全工作区 Clippy，确认已越过原始汇编失败。后续测试程序启动时的 DLL 缺失由[Cargo 运行库目录修复](2026-12-07-windows-cargo-runtime.md)持有，不能将本轮报告为全部测试通过。
+
 ## Consequences
 
 Debug 应用可以继续构建优化的 SVT 软件编码兜底，绕开已复现的 NASM CodeView 崩溃；代价是无法像普通 Debug 库那样单步追踪 SVT 内部的原生变量。需要调试 SVT 本身时，应先确认汇编器的 CodeView 缺陷已修复，再在独立构建中启用原生 Debug 配置，不把调试需要扩散到默认实时链路。

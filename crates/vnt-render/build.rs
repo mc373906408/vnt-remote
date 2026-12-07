@@ -75,17 +75,19 @@ fn main() {
     }
     // Cargo and tauri dev binaries need the same app-local DLLs as release ZIPs.
     if target == "windows" {
-        let profile = PathBuf::from(env::var_os("OUT_DIR").unwrap())
+        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let profile = out_dir
             .ancestors()
-            .nth(3)
-            .unwrap()
+            .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+            .and_then(std::path::Path::parent)
+            .expect("Cargo profile build directory")
             .to_path_buf();
         for folder in [sdk.join("bin"), sdk.join("runtime")] {
             if let Ok(entries) = std::fs::read_dir(folder) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().is_some_and(|e| e == "dll") {
-                        for output in [profile.clone(), profile.join("deps")] {
+                        for output in [out_dir.clone(), profile.clone(), profile.join("deps")] {
                             std::fs::create_dir_all(&output).unwrap();
                             let destination = output.join(entry.file_name());
                             // Another test process may have this DLL loaded. Identical
