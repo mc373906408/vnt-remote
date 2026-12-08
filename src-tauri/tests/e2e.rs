@@ -87,6 +87,8 @@ async fn connection_limit_releases_capacity_after_a_peer_disconnects() {
     .unwrap();
     let addr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let hello = ControlMessage::Hello(pb::Hello {
+        quality_mode: 0,
+        mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
         hardware_codecs: Vec::new(),
         color_depth: 24,
@@ -207,6 +209,8 @@ async fn closing_controller_windows_allows_reconnect_without_restarting_shared_s
         client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -322,6 +326,8 @@ async fn abrupt_tcp_close_across_codecs_does_not_leave_sessions_behind() {
         let mut channel = ControlChannel::connect(addr).await.unwrap();
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
@@ -396,6 +402,8 @@ async fn independent_connections_preserve_requested_stream_settings() {
         let (client, info) = client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -489,6 +497,8 @@ async fn authentication_rejects_wrong_password_and_cross_connection_replay() {
     .unwrap();
     let addr: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let hello = pb::Hello {
+        quality_mode: 0,
+        mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
         color_depth: 24,
         desktop_effects: Some(Default::default()),
@@ -578,6 +588,8 @@ async fn invalid_stream_preferences_are_denied_before_claiming_session() {
         let mut channel = ControlChannel::connect(addr).await.unwrap();
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
                 hardware_codecs: Vec::new(),
                 color_depth: depth,
@@ -646,6 +658,8 @@ async fn concurrent_handshakes_get_independent_sessions() {
         handles.push(tokio::spawn(async move {
             let mut ch = ControlChannel::connect(addr).await.ok()?;
             ch.send(&ControlMessage::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
@@ -733,6 +747,8 @@ async fn server_stop_terminates_active_session() {
     let addr: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let mut ch = ControlChannel::connect(addr).await.expect("TCP 连接");
     ch.send(&ControlMessage::Hello(pb::Hello {
+        quality_mode: 0,
+        mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
         hardware_codecs: Vec::new(),
         color_depth: 24,
@@ -859,6 +875,8 @@ async fn udp_bind_requires_token() {
     let addr: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let mut ch = ControlChannel::connect(addr).await.unwrap();
     ch.send(&ControlMessage::Hello(pb::Hello {
+        quality_mode: 0,
+        mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
         hardware_codecs: Vec::new(),
         color_depth: 24,
@@ -1084,6 +1102,8 @@ async fn video_over_ws_bridge_with_color_depth(
     let (client, info) = client::connect_split(
         sink,
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -1257,6 +1277,8 @@ async fn tcp_and_hybrid_stream_together_without_udp_binding_for_tcp() {
         let (client, info) = client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -1351,6 +1373,8 @@ async fn udp_unavailable_rejects_hybrid_but_tcp_streams() {
             .unwrap();
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                quality_mode: 0,
+                mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
@@ -1381,6 +1405,8 @@ async fn udp_unavailable_rejects_hybrid_but_tcp_streams() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -1476,6 +1502,8 @@ async fn clipboard_disabled_preference_blocks_both_directions_from_connection_st
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: false,
             server_config_id: None,
             server_node_id: None,
@@ -1566,6 +1594,8 @@ async fn clipboard_text_syncs_over_the_control_channel() {
     let (client, _info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -1646,6 +1676,8 @@ async fn clipboard_images_sync_over_tcp_in_both_directions() {
     let (client, _info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -1734,6 +1766,8 @@ async fn view_only_session_blocks_clipboard_and_advertises_the_flag() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -1875,6 +1909,8 @@ async fn clipboard_native_reads_are_lazy_bidirectional_and_repeatable() {
     let (client, _) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -2172,6 +2208,13 @@ async fn desktop_switch_rejects_late_frames_from_the_previous_desktop() {
                             vnt_proto::udp::FRAG_HEADER_LEN..vnt_proto::udp::FRAG_HEADER_LEN,
                             route,
                         );
+                        let packet = vnt_proto::transport::Header {
+                            session: 42,
+                            epoch: 1,
+                            id: u64::from(seq) + 1,
+                            sent_us: vnt_proto::transport::now_us(),
+                        }
+                        .wrap(&packet);
                         udp.send_to(&packet, target).await.unwrap();
                     }
                 } else {
@@ -2204,6 +2247,8 @@ async fn desktop_switch_rejects_late_frames_from_the_previous_desktop() {
         let (client, info) = client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,

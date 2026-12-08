@@ -26,8 +26,10 @@ fn frame(id: u64, references: Vec<u64>) -> pb::VideoFrame {
     pb::VideoFrame {
         keyframe: id == 1,
         pts_ms: id as u32 * 16,
-        data: vec![id as u8; 9000],
+        data: vec![id as u8; if id == 1 { 120_000 } else { 9000 }],
         dependencies: Some(pb::VideoDependencies {
+            cursor_embedded: false,
+            timing: None,
             epoch: 1,
             frame_id: id,
             references,
@@ -40,6 +42,9 @@ fn frame(id: u64, references: Vec<u64>) -> pb::VideoFrame {
 async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Preserve the deliberate loss model: the RTX-funding keyframe is larger
+    // than Winsock's default receive buffer, especially with FEC envelopes.
+    relay.configure_recv_buffer(1024 * 1024).unwrap();
     let relay_addr = relay.local_addr().unwrap();
     let mut receiver = UdpVideoReceiver::bind(relay_addr).await.unwrap();
     receiver.set_session(7);
@@ -71,6 +76,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
                     received_repairs.fetch_add(1, Ordering::Relaxed);
                     repair_handler.request(n);
                 }
+                Msg::TransportFeedback(_) => {}
                 Msg::RequestKeyframe | Msg::ScreenPacket(_) => {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
@@ -83,19 +89,20 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
         loop {
             let (len, _) = relay.recv_from(&mut buf).await.unwrap();
             let packet = &buf[..len];
-            let original = if packet[10] & vnt_net::fec::FLAG != 0 {
+            let (_, media) = vnt_proto::transport::Header::decode(packet).unwrap();
+            let original = if media[10] & vnt_net::fec::FLAG != 0 {
                 // Deliberately lose parity as well: FEC alone cannot recover
                 // this burst, but the independent repair envelope still can.
-                if packet[33] >= packet[34] {
+                if media[33] >= media[34] {
                     continue;
                 }
-                &packet[vnt_net::fec::HEADER + 2..]
+                &media[vnt_net::fec::HEADER + 2..]
             } else {
-                packet
+                media
             };
             let (h, _) = FragHeader::decode(original).unwrap();
             let repair = h.flags & recovery::FLAG_REPAIR != 0;
-            if h.frame_seq == 0 && !repair && (whole || (1..=4).contains(&h.frag_idx)) {
+            if h.frame_seq == 0 && !repair && (whole || h.frag_idx == 1) {
                 continue;
             }
             relay.send_to(packet, client_addr).await.unwrap();
@@ -109,7 +116,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
         for id in 1..=3 {
             let (stream, generation, f) = receiver.recv_screen_frame().await.unwrap().unwrap();
             assert_eq!((stream, generation), if routed { (2, 3) } else { (0, 0) });
-            assert_eq!(f.data, vec![id as u8; 9000]);
+            assert_eq!(f.data, frame(id, vec![]).data);
         }
         assert_eq!(
             receiver
@@ -121,12 +128,14 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
             receiver
                 .recovery_stats(if routed { 2 } else { 0 })
                 .recovered_frames,
-            1
+            1,
+            "fec={fec} whole={whole} routed={routed}"
         );
     });
     let mut sender = UdpFrameSender::default();
     sender.set_repair(Some(repair));
     sender.set_fec(vnt_net::fec::Sender::negotiated(u32::from(fec), true));
+    // The first keyframe funds the RTX <=10% cap for a lost inter frame.
     for id in 1..=3u64 {
         let f = frame(id, if id == 1 { vec![] } else { vec![id - 1] });
         let sequence = (id as u16).wrapping_sub(2); // MAX -> 0 -> 1
@@ -148,7 +157,13 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     }
     tokio::time::timeout(Duration::from_secs(2), receive)
         .await
-        .expect("repair deadline")
+        .unwrap_or_else(|_| {
+            panic!(
+                "repair deadline fec={fec} whole={whole} routed={routed}, nack={}, idr={}",
+                repairs.load(Ordering::Relaxed),
+                idrs.load(Ordering::Relaxed)
+            )
+        })
         .unwrap();
     assert!(repairs.load(Ordering::Relaxed) >= 1);
     assert_eq!(idrs.load(Ordering::Relaxed), 0);
@@ -202,7 +217,10 @@ async fn permanent_loss_only_requests_idr_when_a_later_frame_uses_the_missing_re
         .unwrap()
         .unwrap();
     while let Ok(message) = control.try_recv() {
-        assert!(matches!(message, Msg::VideoNack(_)));
+        assert!(matches!(
+            message,
+            Msg::VideoNack(_) | Msg::TransportFeedback(_)
+        ));
     }
     // This complete frame uses frame two and must never reach the decoder.
     sender

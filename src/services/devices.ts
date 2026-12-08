@@ -5,6 +5,8 @@ import type { ResolutionMode, Transport } from './api';
 import type { ColorDepth } from './prefs';
 
 export interface DeviceAdvanced {
+  qualityMode?: 'smooth' | 'clear';
+  mouseMode?: 'absolute' | 'relative';
   colorDepth: ColorDepth;
   resolutionMode: ResolutionMode;
   targetResolution?: string;
@@ -56,6 +58,8 @@ function validDevice(d: unknown): d is SavedDevice {
     [15, 16, 24, 32].includes(Number(value.colorDepth)) &&
     typeof value.colorDepth === 'number' &&
     ['none', 'scale', 'change'].includes(String(value.resolutionMode)) &&
+    (value.qualityMode === undefined || ['smooth', 'clear'].includes(String(value.qualityMode))) &&
+    (value.mouseMode === undefined || ['absolute', 'relative'].includes(String(value.mouseMode))) &&
     (value.targetResolution === undefined || validResolution(value.targetResolution)) &&
     ['fecEnabled', 'showWallpaper', 'dragFullWindows', 'hwDecode', 'clipboardSync'].every(
       (key) => typeof value[key] === 'boolean',

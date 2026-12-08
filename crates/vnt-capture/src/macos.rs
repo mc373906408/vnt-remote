@@ -35,6 +35,19 @@ impl Monitor {
 }
 pub struct ScreenGrabber(vnt_macos::Stream);
 impl ScreenGrabber {
+    pub fn next_native_frame(
+        &mut self,
+    ) -> io::Result<Option<std::sync::Arc<vnt_macos::NativeFrame>>> {
+        self.0
+            .native_frame()
+            .map_err(io::Error::other)?
+            .map(std::sync::Arc::new)
+            .map(Some)
+            .ok_or(io::ErrorKind::WouldBlock.into())
+    }
+    pub fn cursor_embedded(&self) -> bool {
+        true
+    }
     pub fn new(monitor: &Monitor) -> io::Result<Self> {
         vnt_macos::Stream::open(monitor.index(), false)
             .map(Self)

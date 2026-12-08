@@ -1,11 +1,12 @@
 //! 控制端会话：连接被控端 → 协商 → TCP/UDP 收流 → 回环 WS 桥 → webview。
 //!
-//! 输入事件：前端 invoke `client_send_input` → TCP 上行。
+//! 输入事件：顺序边界走可靠控制通道，鼠标移动优先走认证数据报。
 
 pub mod address;
 pub mod bridge;
 pub mod clipboard;
 mod feedback;
+mod input_lane;
 pub mod platform;
 pub mod screens;
 pub mod visibility;
@@ -26,6 +27,10 @@ use crate::bridge::{BridgeHandle, BridgeMsg};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
+    #[serde(default)]
+    pub quality_mode: String,
+    #[serde(default)]
+    pub mouse_mode: String,
     #[serde(default)]
     pub server_config_id: Option<String>,
     #[serde(default)]
@@ -57,6 +62,11 @@ pub struct ConnectParams {
 
 impl ConnectParams {
     pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.quality_mode.as_str(), "" | "smooth" | "clear")
+            || !matches!(self.mouse_mode.as_str(), "" | "absolute" | "relative")
+        {
+            return Err("无效的画质或鼠标模式".into());
+        }
         if !vnt_proto::color_depth::valid(self.color_depth) {
             return Err("颜色深度须为 15、16、24 或 32 位".into());
         }
@@ -120,6 +130,8 @@ impl ConnectParams {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSessionInfo {
+    pub mouse_mode: String,
+    pub quality_mode: String,
     pub local_system: &'static str,
     pub remote_system: &'static str,
     pub capabilities: u32,
@@ -267,7 +279,7 @@ impl ClientHandle {
     pub fn reset_screen_input(&self) -> Result<(), String> {
         if let Some(message) = screens::input(
             &self.screens,
-            ControlMessage::ResetInput(pb::ResetInput {}),
+            ControlMessage::ResetInput(pb::ResetInput::default()),
             None,
         ) {
             self.control_tx
@@ -354,6 +366,12 @@ impl Drop for ClientHandle {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InputArg {
+    Reset,
+    Heartbeat,
+    MouseRelative {
+        total_x: i64,
+        total_y: i64,
+    },
     MouseMove {
         x: f32,
         y: f32,
@@ -391,13 +409,10 @@ pub async fn send_screen_input_events(
         return Err("输入批次超过 64 个事件".into());
     }
     for event in events {
-        let event = event.into_proto();
-        if !vnt_proto::validation::valid_input(&event) {
-            return Err("无效的输入事件".into());
-        }
+        let message = event.into_message()?;
         if let Some(message) = screens::input(
             state,
-            ControlMessage::InputEvent(event),
+            message,
             target.map(|t| (t.stream_id, t.generation, t.revision)),
         ) {
             tokio::time::timeout(Duration::from_secs(2), tx.send(message))
@@ -410,8 +425,13 @@ pub async fn send_screen_input_events(
 }
 
 impl InputArg {
-    fn into_proto(self) -> pb::InputEvent {
+    fn into_message(self) -> Result<ControlMessage, String> {
         let ev = match self {
+            InputArg::Reset => return Ok(ControlMessage::ResetInput(Default::default())),
+            InputArg::Heartbeat => pb::input_event::Ev::Heartbeat(pb::InputHeartbeat {}),
+            InputArg::MouseRelative { total_x, total_y } => {
+                pb::input_event::Ev::MouseRelative(pb::MouseRelative { total_x, total_y })
+            }
             InputArg::MouseMove { x, y } => pb::input_event::Ev::MouseMove(pb::MouseMove { x, y }),
             InputArg::MouseButton { button, down } => {
                 let b = match button {
@@ -438,7 +458,14 @@ impl InputArg {
                 down,
             }),
         };
-        pb::InputEvent { ev: Some(ev) }
+        let event = pb::InputEvent {
+            order: None,
+            ev: Some(ev),
+        };
+        if !vnt_proto::validation::valid_input(&event) {
+            return Err("无效的输入事件".into());
+        }
+        Ok(ControlMessage::InputEvent(event))
     }
 }
 
@@ -506,6 +533,8 @@ pub async fn connect_with(
         .collect();
     channel
         .send(&ControlMessage::Hello(pb::Hello {
+            quality_mode: i32::from(params.quality_mode == "clear"),
+            mouse_mode: i32::from(params.mouse_mode == "relative"),
             system: vnt_proto::system::local() as i32,
             color_depth: params.color_depth,
             desktop_effects: Some(pb::DesktopEffects {
@@ -643,11 +672,14 @@ pub async fn connect_with(
     };
     let (tcp_video_tx, mut tcp_video_rx) =
         mpsc::channel::<(u32, u32, pb::VideoFrame)>(2 * welcome.screens.len().max(1));
+    let input_socket = receiver.as_ref().map(|receiver| receiver.input_socket());
 
     // ---- 回环桥 ----
     // 流信息缓存：初始值 + StreamReset 更新；桥在每个新 WS 连接时重发，
     // 避免前端连接前到达的分辨率更新被广播通道丢弃
     let info = ClientSessionInfo {
+        mouse_mode: params.mouse_mode.clone(),
+        quality_mode: params.quality_mode.clone(),
         local_system: vnt_proto::system::name(vnt_proto::system::local()),
         remote_system: vnt_proto::system::name(vnt_proto::system::from_wire(welcome.system)?),
         capabilities: welcome.capabilities & clipboard.capabilities(),
@@ -838,6 +870,9 @@ pub async fn connect_with(
         tokio::time::Instant,
     )>::new()));
     let recent_rtt = Arc::new(std::sync::Mutex::new(None::<(tokio::time::Instant, u32)>));
+    let clock = Arc::new(std::sync::Mutex::new(
+        vnt_proto::timing::ClockEstimator::default(),
+    ));
 
     let mut clip_rx = clip_rx;
     let separate_files = writer.fork();
@@ -853,12 +888,48 @@ pub async fn connect_with(
             }
         }));
     }
-    // Every task is owned by the handle and observes the same cancellation token.
+    // Route before either transport can block. Every worker is session-owned.
+    let (reliable_tx, reliable_rx) = mpsc::channel(128);
+    let moves = input_socket.map(|(socket, address)| {
+        let (tx, mut rx) = tokio::sync::watch::channel(Vec::new());
+        let end = end.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {biased; _=end.cancel.cancelled()=>break,
+                changed=rx.changed()=>if changed.is_err(){break;}}
+                let bytes = rx.borrow_and_update().clone();
+                if bytes.is_empty() {
+                    continue;
+                }
+                tokio::select! {biased; _=end.cancel.cancelled()=>break,
+                _=tokio::time::timeout(Duration::from_millis(5),socket.send_to(&bytes,address))=>{}}
+            }
+        }));
+        tx
+    });
+    {
+        let end = end.clone();
+        let input_token = bind_token.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Err(reason) = input_lane::route(
+                control_rx,
+                reliable_tx,
+                moves,
+                end.session_id,
+                input_token,
+                end.cancel.clone(),
+            )
+            .await
+            {
+                end.finish(reason);
+            }
+        }));
+    }
     {
         let end = end.clone();
         tasks.push(tokio::spawn(async move {
             let mut writer = writer;
-            let mut control_rx = control_rx;
+            let mut control_rx = reliable_rx;
             let mut clip_rx = clip_rx;
             let mut input_sent = false;
             loop {
@@ -867,7 +938,7 @@ pub async fn connect_with(
                     _ = end.cancel.cancelled() => break,
                     msg = control_rx.recv() => {
                         let Some(msg) = msg else { break };
-                        let is_input = matches!(&msg, ControlMessage::InputEvent(_));
+                        let is_input = vnt_proto::input::event(&msg).is_some();
                         let result = tokio::select! {
                             biased;
                             _ = end.cancel.cancelled() => break,
@@ -902,6 +973,8 @@ pub async fn connect_with(
         let end = end.clone();
         let heartbeat_tx = control_tx.clone();
         let pending_ping = pending_ping.clone();
+        let clock = clock.clone();
+        let session = welcome.session_id;
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
@@ -909,6 +982,8 @@ pub async fn connect_with(
                     biased;
                     _ = end.cancel.cancelled() => break,
                     _ = interval.tick() => {
+                        let probe = clock.lock().unwrap().request(session, vnt_proto::transport::now_us());
+                        let _ = heartbeat_tx.try_send(ControlMessage::ClockSync(probe));
                         let ts = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -931,6 +1006,7 @@ pub async fn connect_with(
         let control_tx = control_tx.clone();
         let bridge_tx = bridge.sender.clone();
         let sid = welcome.session_id;
+        let clock = clock.clone();
         let screen_state = screen_state.clone();
         let recent_rtt = recent_rtt.clone();
         let media_generation = media_generation.clone();
@@ -942,6 +1018,7 @@ pub async fn connect_with(
             let mut windows=std::collections::HashMap::<u32,feedback::ReceiveWindow>::new();
             let mut screen_last=std::collections::HashMap::<u32,tokio::time::Instant>::new();
             let mut screen_generations=std::collections::HashMap::<u32,u32>::new();
+            let mut cursor_modes=std::collections::HashMap::new();
             let mut screen_requests=std::collections::HashMap::<u32,tokio::time::Instant>::new();
             let mut received_video = false;
             let mut observed_generation = 0;
@@ -1020,14 +1097,19 @@ pub async fn connect_with(
                     _ = end.cancel.cancelled() => break,
                     result = tokio::time::timeout(Duration::from_millis(200), async {
                         if let Some(receiver) = receiver.as_mut() {
-                            receiver.recv_screen_frame().await.map(|f| f.map(|(id,generation,f)| (id,generation,pb::VideoFrame { dependencies: None, keyframe: f.keyframe, pts_ms: f.pts_ms, data: f.data })))
+                            receiver.recv_screen_frame().await.map(|f| f.map(|(id,generation,f)| (id,generation,pb::VideoFrame { dependencies: f.dependencies, keyframe: f.keyframe, pts_ms: f.pts_ms, data: f.data },f.trace)))
                         } else {
-                            Ok(tcp_video_rx.recv().await)
+                            Ok(tcp_video_rx.recv().await.map(|(id,generation,f): (u32,u32,pb::VideoFrame)| {
+                                let now = vnt_proto::transport::now_us();
+                                let trace = vnt_proto::timing::FrameTrace { cursor_embedded:f.dependencies.as_ref().is_none_or(|d|d.cursor_embedded),host:f.dependencies.as_ref().and_then(|d|d.timing),
+                                    first_received_us:now,assembled_us:now,clock:None, ..Default::default() };
+                                (id,generation,f,trace)
+                            }))
                         }
                     }) => result,
                 };
                 match frame {
-                    Ok(Ok(Some((stream_id,generation,f)))) => {
+                    Ok(Ok(Some((stream_id,generation,f,mut trace)))) => {
                         if stream_id==0{continue;}
                         {
                             let valid=screen_state.lock().unwrap().screens.iter().any(|s|s.stream_id==stream_id && s.generation==generation && s.available);
@@ -1035,7 +1117,12 @@ pub async fn connect_with(
                             let now=tokio::time::Instant::now();screen_last.insert(stream_id,now);
                             if let Some(window)=windows.get_mut(&stream_id){window.received(now,f.data.len());}
                             received_video = true;
-                            let _=bridge_tx.send(BridgeMsg::Video{stream_id,generation,keyframe:f.keyframe,pts_ms:f.pts_ms,data:f.data.into()});continue;
+                            trace.clock = clock.lock().unwrap().estimate(vnt_proto::transport::now_us());
+                            if cursor_modes.insert((stream_id,generation),trace.cursor_embedded)!=Some(trace.cursor_embedded){
+                                cursor_modes.retain(|(id,epoch),_|*id!=stream_id||*epoch==generation);
+                                let _=bridge_tx.send(BridgeMsg::Text(serde_json::json!({"type":"cursorMode","streamId":stream_id,"generation":generation,"embedded":trace.cursor_embedded}).to_string()));
+                            }
+                            let _=bridge_tx.send(BridgeMsg::Video{stream_id,generation,keyframe:f.keyframe,pts_ms:f.pts_ms,data:f.data.into(),trace});continue;
                         }
                     }
                     Ok(Err(_)) => {
@@ -1058,6 +1145,7 @@ pub async fn connect_with(
         let control_available = control_available.clone();
         let media_generation = media_generation.clone();
         let paste_pending = paste_pending.clone();
+        let clock = clock.clone();
         tasks.push(tokio::spawn(async move {
             let mut reader = reader;
             let mut rtt_ms = 0;
@@ -1066,6 +1154,7 @@ pub async fn connect_with(
             let mut playback_generation = 0u32;
             let mut reset_audio_generation = true;
             let mut previous_desktop_ready = true;
+            let mut input_metrics=std::collections::HashMap::<(u32,u32),vnt_proto::timing::InputMetrics>::new();
             let reason = loop {
                 let result = tokio::select! {
                     biased;
@@ -1094,6 +1183,20 @@ pub async fn connect_with(
                         let Some(screen)=screen else {continue;};
                         if packet.generation<screen.generation{continue;}
                         match message {
+                            ControlMessage::InputExecution(ack) if packet.generation==screen.generation => {
+                                if input_metrics.len()>32 {input_metrics.clear();}
+                                let now=vnt_proto::transport::now_us();
+                                let estimate=clock.lock().unwrap().estimate(now);
+                                if let Some(stats)=input_metrics.entry((packet.stream_id,packet.generation)).or_default().observe(&ack,now,estimate) {
+                                    let json=serde_json::json!({"type":"inputStats","streamId":packet.stream_id,"generation":packet.generation,"stats":stats});
+                                    let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
+                                }
+                            }
+                            ControlMessage::CursorUpdate(cursor) if info.capabilities & vnt_proto::CAP_CURSOR!=0 && packet.generation==screen.generation => {
+                                let shape=cursor.shape.map(|s|serde_json::json!({"id":s.id.to_string(),"width":s.width,"height":s.height,"hotspotX":s.hotspot_x,"hotspotY":s.hotspot_y,"rgba":s.rgba,"invert":s.invert}));
+                                let json=serde_json::json!({"type":"cursor","streamId":packet.stream_id,"generation":packet.generation,"x":cursor.x,"y":cursor.y,"sourceWidth":cursor.source_width,"sourceHeight":cursor.source_height,"visible":cursor.visible,"shapeId":cursor.shape_id.to_string(),"shape":shape});
+                                let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
+                            }
                             ControlMessage::VideoFrame(frame)=>{
                                 if transport!=vnt_proto::Transport::Tcp {break "混合模式收到 TCP 视频".into();}
                                 if tcp_video_tx.send((packet.stream_id,packet.generation,frame)).await.is_err(){break "视频接收任务已结束".into();}
@@ -1121,6 +1224,7 @@ pub async fn connect_with(
                         continue;
                     }
                     ControlMessage::TransportState(state) => {
+                        if !state.available && (state.kind == 0 || state.kind == 2) {clock.lock().unwrap().reset();}
                         if state.kind == 0 {
                             visibility.lock().unwrap().invalidate();
                             if state.synchronizing {
@@ -1175,6 +1279,11 @@ pub async fn connect_with(
                         frame.generation = playback_generation;
                         let _ = audio_tx.try_send(frame);
                         continue;
+                    }
+                    ControlMessage::ClockSync(p) if p.session_id == info.session_id => {
+                        if let Some(estimate) = clock.lock().unwrap().observe(&p,vnt_proto::transport::now_us()) {
+                            let _ = bridge_tx.send(BridgeMsg::Text(serde_json::json!({"type":"clockEstimate","estimate":estimate}).to_string()));
+                        }
                     }
                     ControlMessage::Pong(p) => {
                         let mut pending = pending_ping.lock().unwrap();
@@ -1274,11 +1383,7 @@ async fn dispatch_clipboard(
 /// 前端已经合并相邻移动；这里必须可靠发送所有事件，否则丢弃点击前的
 /// 最后一次移动会让随后的点击/滚轮作用于旧位置。超时由调用方结束会话。
 pub async fn send_input(tx: &mpsc::Sender<ControlMessage>, ev: InputArg) -> Result<(), String> {
-    let ev = ev.into_proto();
-    if !vnt_proto::validation::valid_input(&ev) {
-        return Err("无效的输入事件".into());
-    }
-    let msg = ControlMessage::InputEvent(ev);
+    let msg = ev.into_message()?;
     tokio::time::timeout(Duration::from_secs(2), tx.send(msg))
         .await
         .map_err(|_| "可靠输入发送超时".to_string())?

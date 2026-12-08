@@ -27,6 +27,9 @@ pub const INPUT_EXTRA_INFO: usize = 0x564e_5444;
 /// 输入注入器。坐标为相对目标显示器的归一化值 (0.0~1.0)。
 pub trait InputInjector: Send {
     fn mouse_move(&self, x_norm: f32, y_norm: f32) -> InputResult<()>;
+    fn mouse_relative(&self, _dx: i32, _dy: i32) -> InputResult<()> {
+        Err(InputError::Os("当前输入后端不支持相对鼠标".into()))
+    }
     fn mouse_button(&self, button: MouseButton, down: bool) -> InputResult<()>;
     /// 滚轮：dy>0 向上，dx>0 向右，单位为行/格。
     fn wheel(&self, dx: f32, dy: f32) -> InputResult<()>;

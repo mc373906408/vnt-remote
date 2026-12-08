@@ -71,7 +71,7 @@ fn identity(password: &str) -> io::Result<(rcgen::KeyPair, Vec<u8>)> {
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(16 * 1024 * 1024));
-    config.datagram_send_buffer_size(2 * 1024 * 1024);
+    config.datagram_send_buffer_size(64 * 1024);
     config.max_concurrent_bidi_streams(16u32.into());
     config.max_concurrent_uni_streams(0u32.into());
     config.keep_alive_interval(Some(Duration::from_secs(2)));
@@ -203,6 +203,10 @@ struct PartialPacket {
     bytes: usize,
 }
 impl Media {
+    pub fn congestion_snapshot(&self) -> (Duration, u64) {
+        let stats = self.connection.borrow().stats();
+        (stats.path.rtt, stats.path.cwnd)
+    }
     fn new(connection: Connection, local: SocketAddr, peer: SocketAddr) -> Arc<Self> {
         Arc::new(Self {
             connection: watch::channel(connection).0,
@@ -253,7 +257,7 @@ impl Media {
             data.extend_from_slice(&(index as u16).to_be_bytes());
             data.extend_from_slice(&(count as u16).to_be_bytes());
             data.extend_from_slice(part);
-            match connection.send_datagram(Bytes::from(data)) {
+            match connection.send_datagram_wait(Bytes::from(data)).await {
                 Ok(()) => {}
                 Err(quinn::SendDatagramError::ConnectionLost(_)) => return Ok(packet.len()),
                 Err(e) => return Err(err(e)),
@@ -504,7 +508,9 @@ impl AsyncUdpSocket for DemuxSocket {
             for offset in (0..metadata.len).step_by(stride) {
                 let packet = state.buffer[offset..(offset + stride).min(metadata.len)].to_vec();
                 let native = vnt_proto::control::decode_udp_bind_frame(&packet)
-                    .is_some_and(|(id, token)| (self.validate)(id, &token, metadata.addr));
+                    .is_some_and(|(id, token)| (self.validate)(id, &token, metadata.addr))
+                    || vnt_proto::input::datagram_identity(&packet)
+                        .is_some_and(|(id, token)| (self.validate)(id, token, metadata.addr));
                 if native {
                     let _ = self.native.try_send((packet, metadata.addr));
                 } else {

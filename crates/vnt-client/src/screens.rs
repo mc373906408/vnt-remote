@@ -91,6 +91,7 @@ mod tests {
         }));
         let event = || {
             Msg::InputEvent(pb::InputEvent {
+                order: None,
                 ev: Some(pb::input_event::Ev::MouseMove(pb::MouseMove {
                     x: 0.5,
                     y: 0.5,

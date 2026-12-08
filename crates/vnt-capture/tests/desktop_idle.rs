@@ -2,6 +2,16 @@
 use std::time::{Duration, Instant};
 use vnt_capture::SharedCapture;
 
+fn primary_monitor_index() -> u32 {
+    let monitors = vnt_capture::list_monitors().expect("enumerate real displays");
+    monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .expect("an attached display")
+        .index
+}
+
 #[test]
 #[ignore = "requires explicit interactive desktop capture"]
 fn portable_capture_keeps_its_subscription_alive_and_reopens_after_desktop_pause() {
@@ -11,8 +21,11 @@ fn portable_capture_keeps_its_subscription_alive_and_reopens_after_desktop_pause
     };
     let desktop = Arc::new(AtomicBool::new(true));
     let available = Arc::new(AtomicBool::new(false));
-    let capture =
-        vnt_capture::SharedCapture::resilient_monitor(0, desktop.clone(), available.clone());
+    let capture = vnt_capture::SharedCapture::resilient_monitor(
+        primary_monitor_index(),
+        desktop.clone(),
+        available.clone(),
+    );
     let mut subscription = capture.subscribe(30).unwrap();
     let cancel = subscription.cancel_handle();
     let (sent, frames) = std::sync::mpsc::channel();
@@ -59,7 +72,7 @@ fn repeated_native_capture_teardown_does_not_unload_live_callback_code() {
 }
 
 fn capture_and_stop() {
-    let capture = SharedCapture::monitor(0);
+    let capture = SharedCapture::monitor(primary_monitor_index());
     let mut subscription = capture.subscribe(30).expect("real desktop capture");
     let cancel = subscription.cancel_handle();
     // Bound this regression even if a future change restores the infinite wait.
@@ -75,7 +88,7 @@ fn capture_and_stop() {
             break;
         };
         assert_eq!(
-            frame.bgra.len(),
+            frame.pixels().unwrap().len(),
             frame.width as usize * frame.height as usize * 4
         );
         timestamps.push(frame.pts_ms);

@@ -1,5 +1,6 @@
 import { watch, type Ref } from 'vue';
-import { api, type ScreenInputTarget } from '../services/api';
+import type { ScreenInputTarget } from '../services/api';
+import { remoteSession } from '../services/remote';
 
 /** Only report the painted stream. Native Rust polling owns timing/minimization. */
 export function useScreenVisibility(sessionId: number, target: Ref<ScreenInputTarget | undefined>) {
@@ -13,7 +14,7 @@ export function useScreenVisibility(sessionId: number, target: Ref<ScreenInputTa
     const current = latest;
     latest = undefined;
     try {
-      await api.clientViewScreen(sessionId, current.streamId, current.generation);
+      await remoteSession.reportVisibleScreen(sessionId, current.streamId, current.generation);
     } catch {
       if (
         target.value?.streamId === current.streamId &&

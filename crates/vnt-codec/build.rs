@@ -11,6 +11,7 @@ fn main() {
         return;
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    build_native(&manifest);
     let kvazaar = manifest.join("../../vendor/kvazaar");
     let dst = cmake::Config::new(&kvazaar)
         .out_dir(PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("kvazaar"))
@@ -49,6 +50,15 @@ fn main() {
     };
 
     let dst = cmake::Config::new(&svt)
+        // Keep this real-time codec optimized like Kvazaar. Debug also enables
+        // NASM's CodeView output, which crashes NASM 3.02 on SVT's Win64 sources.
+        .profile("Release")
+        // Cargo may build feature/profile variants concurrently. SVT otherwise
+        // writes every variant into vendor/svt-av1/Bin and races the linker.
+        .define(
+            "CMAKE_OUTPUT_DIRECTORY",
+            PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("svt-bin"),
+        )
         // Match Rust's dynamic release CRT even in cargo's debug profile.
         .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
         .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL")
@@ -77,6 +87,55 @@ fn main() {
         "cargo:rerun-if-changed={}",
         svt.join("Source").join("Lib").display()
     );
+}
+
+fn build_native(manifest: &std::path::Path) {
+    let sdk = std::env::var_os("VNT_VIDEO_SDK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../../.cache/native-video/windows-x64"));
+    assert!(
+        sdk.join("include/vpl/mfxvideo.h").is_file()
+            && sdk.join("include/amf/core/Factory.h").is_file(),
+        "Run python scripts/build-codec-deps.py before building Windows codecs"
+    );
+    println!("cargo:rerun-if-env-changed=VNT_VIDEO_SDK");
+    println!("cargo:rerun-if-changed=native");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag("/EHsc")
+        .flag("/utf-8")
+        .include(sdk.join("include"))
+        .include(manifest.join("native"))
+        .files(
+            ["bridge.cpp", "qsv.cpp", "nvenc.cpp", "amf.cpp"]
+                .map(|f| manifest.join("native").join(f)),
+        )
+        .compile("vnt_encoder_native");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        sdk.join("lib").display()
+    );
+    for name in ["vpl", "d3d11", "dxgi"] {
+        println!("cargo:rustc-link-lib={name}");
+    }
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let profile = out_dir
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .expect("Cargo profile build directory")
+        .to_path_buf();
+    let source = sdk.join("bin/libvpl.dll");
+    // Cargo also executes tests inside OUT_DIR. Keep that loader directory
+    // populated without assuming how many package/hash components it contains.
+    for dir in [out_dir, profile.clone(), profile.join("deps")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("libvpl.dll");
+        if std::fs::read(&source).ok() != std::fs::read(&destination).ok() {
+            std::fs::copy(&source, destination).unwrap();
+        }
+    }
 }
 
 fn walk(root: &std::path::Path) -> impl Iterator<Item = PathBuf> {

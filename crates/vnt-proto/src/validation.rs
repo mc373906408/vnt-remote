@@ -70,8 +70,26 @@ pub fn valid_video_size(width: u32, height: u32) -> bool {
 }
 
 pub fn valid_input(event: &pb::InputEvent) -> bool {
+    let relative_ok = |m: pb::MouseRelative| {
+        m.total_x.unsigned_abs() <= (1 << 52) && m.total_y.unsigned_abs() <= (1 << 52)
+    };
+    if event.order.is_some_and(|o| {
+        o.relative.is_some_and(|r| !relative_ok(r)) || (o.relative.is_some() && o.pointer.is_some())
+    }) {
+        return false;
+    }
+    if event
+        .order
+        .as_ref()
+        .and_then(|order| order.pointer)
+        .is_some_and(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return false;
+    }
     match &event.ev {
         Some(pb::input_event::Ev::MouseMove(m)) => m.x.is_finite() && m.y.is_finite(),
+        Some(pb::input_event::Ev::MouseRelative(m)) => relative_ok(*m),
+        Some(pb::input_event::Ev::Heartbeat(_)) => true,
         Some(pb::input_event::Ev::Wheel(w)) => w.dx.is_finite() && w.dy.is_finite(),
         Some(pb::input_event::Ev::Key(k)) => (1..=255).contains(&k.scancode),
         Some(pb::input_event::Ev::MouseButton(b)) => matches!(
@@ -171,9 +189,13 @@ mod tests {
                 down: true,
             }),
         ] {
-            assert!(!valid_input(&pb::InputEvent { ev: Some(ev) }));
+            assert!(!valid_input(&pb::InputEvent {
+                order: None,
+                ev: Some(ev)
+            }));
         }
         assert!(valid_input(&pb::InputEvent {
+            order: None,
             ev: Some(Ev::Key(pb::KeyEvent {
                 scancode: 30,
                 extended: false,

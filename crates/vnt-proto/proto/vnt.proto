@@ -34,11 +34,31 @@ message VideoDependencies {
   repeated uint64 references = 3;
   bool independent = 4;
   bool unknown = 5;
+  FrameTiming timing = 6;
+  bool cursor_embedded = 7;
+}
+
+// Monotonic microseconds in the capture host's clock domain. These are stage
+// boundaries, not display scan-out timestamps. Zero means unavailable.
+message FrameTiming {
+  uint64 capture_start_us = 1;
+  uint64 capture_end_us = 2;
+  uint64 encode_start_us = 3;
+  uint64 encode_end_us = 4;
+  uint64 send_queue_us = 5;
+}
+// Request has zero host timestamps; response echoes client_sent_us exactly.
+message ClockSync {
+  uint32 session_id = 1;
+  uint64 client_sent_us = 2;
+  uint64 host_received_us = 3;
+  uint64 host_sent_us = 4;
 }
 
 // Authenticated reliable control message; an empty range list requests a whole
 // frame. Ranges are inclusive, sorted, non-overlapping fragment indices.
 message VideoNack {
+  uint32 remaining_ms = 6; // Receiver's remaining repair deadline at request time.
   uint32 stream_id = 1;
   uint32 generation = 2;
   uint64 epoch = 3;
@@ -49,6 +69,19 @@ message VideoFragmentRange {
   uint32 first = 1;
   uint32 last = 2;
 }
+
+// Connection-level delivery feedback, independent of video stream epochs.
+message PacketArrival { uint64 packet_id = 1; uint64 received_us = 2; }
+message TransportFeedback {
+  uint32 session_id = 1;
+  uint32 path_epoch = 2;
+  uint64 sequence = 3;
+  uint64 reported_us = 4;
+  repeated PacketArrival arrivals = 5;
+  bool truncated = 6;
+}
+// Local broker-to-worker share of the authenticated connection's wire budget.
+message TransportEstimate { uint32 video_kbps = 1; }
 
 // 服务端可用的编码能力（运行时探测：MF 硬件编码器 / 软件编码器）
 message EncoderCap {
@@ -85,6 +118,8 @@ message Hello {
   uint32 color_depth = 14; // Required: 15, 16, 24, 32; zero is invalid
   DesktopEffects desktop_effects = 13; // Required session settings
   uint32 capabilities = 12; // v1: text=1, image=2, files=4, physical resolution=8
+  QualityMode quality_mode = 17;
+  MouseMode mouse_mode = 18;
   uint32 fec_version = 11; // zero disables FEC; version 1 protects UDP media only
   ResolutionMode resolution_mode = 8;
   uint32 target_width = 9;
@@ -97,6 +132,9 @@ message Hello {
   uint32 bitrate_kbps = 6; // Controller requested bitrate
   bool audio_enabled = 7; // 固定于本次连接，不支持运行时切换
 }
+
+enum QualityMode { QUALITY_SMOOTH = 0; QUALITY_CLEAR = 1; }
+enum MouseMode { MOUSE_ABSOLUTE = 0; MOUSE_RELATIVE = 1; }
 
 message DesktopEffects {
   bool show_wallpaper = 1;
@@ -193,6 +231,29 @@ message CursorPosition {
   uint32 monitor_width = 6;
   uint32 monitor_height = 7;
 }
+// Coordinates and hotspot are in the source rectangle's pixels. ScreenPacket
+// supplies stream/generation. Shape is resent on change and after recovery.
+message CursorShape {
+  uint64 id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 hotspot_x = 4;
+  uint32 hotspot_y = 5;
+  bytes rgba = 6;
+  // Optional RGBA-sized bitwise XOR plane (RGB masks, fourth byte zero).
+  // Applied to 8-bit output RGB before alpha blending; supports colored XOR
+  // pointers as well as monochrome inverse/transparent pointer pixels.
+  bytes invert = 7;
+}
+message CursorUpdate {
+  sint32 x = 1;
+  sint32 y = 2;
+  uint32 source_width = 3;
+  uint32 source_height = 4;
+  bool visible = 5;
+  uint64 shape_id = 6;
+  CursorShape shape = 7;
+}
 
 enum ChannelKind { CHANNEL_CONTROL = 0; CHANNEL_FILES = 1; CHANNEL_MEDIA = 2; }
 enum SessionOperation {
@@ -236,7 +297,7 @@ message TransportState {
   uint64 state_revision = 4;
   bool synchronizing = 5;
 }
-message ResetInput {}
+message ResetInput { uint64 sequence = 1; }
 
 // Opus restricted-lowdelay, 48 kHz stereo, 480 samples/channel per packet.
 message AudioFrame {
@@ -291,8 +352,36 @@ message InputEvent {
     MouseButtonEvent mouse_button = 2;
     WheelEvent wheel = 3;
     KeyEvent key = 4;
+    MouseRelative mouse_relative = 6;
+    InputHeartbeat heartbeat = 7;
   }
+  InputOrder order = 5;
 }
+
+// All events share one sequence. Moves may overtake reliable edges, but must
+// wait for their preceding boundary. Edges carry the pointer at that instant.
+message InputOrder {
+  uint64 sequence = 1;
+  uint64 boundary = 2;
+  MouseMove pointer = 3;
+  MouseRelative relative = 4; // Cumulative snapshot at this reliable boundary.
+  uint64 sent_us = 5; // Client monotonic clock, before input-lane scheduling.
+}
+// Host execution acknowledgment. Scoped by ScreenPacket and sampled at 20Hz.
+// This is SendInput/CGEvent submission, not proof of application processing.
+message InputExecution {
+  uint64 sequence = 1;
+  uint64 client_sent_us = 2;
+  uint64 host_received_us = 3;
+  uint64 execute_start_us = 4;
+  uint64 execute_end_us = 5;
+  bool applied = 6;
+}
+
+// Cumulative counts since ResetInput or a stream/ownership change. Never send
+// replaceable raw deltas: any later sample repairs a missing movement packet.
+message MouseRelative { sint64 total_x = 1; sint64 total_y = 2; }
+message InputHeartbeat {}
 
 message MouseMove {
   float x = 1;

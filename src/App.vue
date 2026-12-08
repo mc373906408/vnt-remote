@@ -4,8 +4,10 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import Home from './views/Home.vue';
 import RemoteView from './views/RemoteView.vue';
 import { api, type ClientSessionInfo } from './services/api';
+import { remoteSession } from './services/remote';
 
 const remote = new URLSearchParams(location.search).has('remote');
+if (remote) document.documentElement.classList.add('native-remote');
 const session = ref<ClientSessionInfo | null>(null);
 const error = ref('');
 const connecting = ref(false);
@@ -30,29 +32,7 @@ async function connect() {
     const params = await api.controlWindowParams();
     peer.value = params.host;
     allowFallback.value = params.codecs.length > 1 && params.codecs.includes('h264');
-    session.value = await api.clientConnect(
-      params.host,
-      params.port,
-      params.password,
-      params.codecs,
-      params.fps,
-      params.bitrateKbps,
-      params.transport,
-      params.audioEnabled,
-      params.audioDeviceId,
-      params.resolutionMode,
-      params.targetWidth,
-      params.targetHeight,
-      params.fecEnabled ?? false,
-      params.showWallpaper ?? true,
-      params.dragFullWindows ?? false,
-      params.colorDepth ?? 24,
-      params.hardwareCodecs,
-      params.serverNodeId,
-      params.serverNetworkCode,
-      params.serverConfigId,
-      params.clipboardEnabled,
-    );
+    session.value = await remoteSession.connect(params);
   } catch (e) {
     error.value = String(e);
   } finally {

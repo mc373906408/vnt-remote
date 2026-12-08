@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
-import { api } from '../services/api';
+import { remoteSession } from '../services/remote';
+import { getRemoteWindow } from '../services/remote-window';
 import type {
   ClientSessionInfo,
   ClientStats,
@@ -10,22 +9,42 @@ import type {
   ClientTraffic,
   ClientAudioStatus,
 } from '../services/api';
-import { useRemoteDecoder } from '../composables/useRemoteDecoder';
+import { useNativeDisplay } from '../composables/useNativeDisplay';
 import { useScreenVisibility } from '../composables/useScreenVisibility';
 import ScreenSwitcher from '../components/ScreenSwitcher.vue';
 import { useInput } from '../composables/useInput';
 import { useClipboard } from '../composables/useClipboard';
+import { stageNames } from '../services/video-stats';
 
 const props = defineProps<{ session: ClientSessionInfo; allowFallback?: boolean; peer?: string }>();
 const emit = defineEmits<{ exit: []; connected: [info: ClientSessionInfo] }>();
 
-const canvasRef = ref<HTMLCanvasElement>();
+const canvasRef = ref<HTMLElement>();
 const stageRef = ref<HTMLElement>();
 const closedReason = ref('');
 const statsRtt = ref(0);
 const serverFps = ref<number | null>(null);
 const serverBitrate = ref<number | null>(null);
 const showDetails = ref(false);
+function exportDiagnostics() {
+  const data = {
+    recordedAt: new Date().toISOString(),
+    protocol: 3,
+    stream: decoder.inputTarget.value,
+    renderer: decoder.stats.value,
+    network: adaptiveStats.value,
+    fec: fec.value,
+    audio: audio.value,
+  };
+  const url = URL.createObjectURL(
+    new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }),
+  );
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'vnt-performance.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 const adaptiveStats = ref<ClientStats | null>(null);
 const traffic = ref<ClientTraffic | null>(null);
 const fec = ref<ClientFecStatus | null>(null);
@@ -39,12 +58,7 @@ const audioReason = computed(() =>
 );
 
 // 自绘标题栏的窗口控制（浏览器预览无 Tauri 运行时，保持空引用即可）
-let tauriWin: ReturnType<typeof getCurrentWindow> | null = null;
-try {
-  tauriWin = getCurrentWindow();
-} catch {
-  // 纯浏览器预览：没有可用的窗口句柄
-}
+const tauriWin = getRemoteWindow();
 function winMinimize() {
   tauriWin?.minimize().catch(() => undefined);
 }
@@ -116,7 +130,7 @@ function onCtbDoubleClick(e: MouseEvent) {
   void toggleFullscreen();
 }
 
-const decoder = useRemoteDecoder(canvasRef, props.session, recoverVideo);
+const decoder = useNativeDisplay(canvasRef, props.session, recoverVideo);
 if (tauriWin) onUnmounted(useScreenVisibility(props.session.sessionId, decoder.inputTarget));
 const windowTitle = computed(() =>
   [
@@ -132,6 +146,7 @@ const input = useInput(
   () => canvasRef.value,
   props.session.sessionId,
   () => decoder.inputTarget.value,
+  props.session.mouseMode,
 );
 // 被控端关闭「允许控制」时：键鼠不绑定不转发，剪贴板同步禁用
 const viewOnly = computed(() => props.session.viewOnly);
@@ -147,7 +162,7 @@ async function sendSas() {
   if (!canSendSas.value) return;
   sasError.value = '';
   try {
-    await api.clientSendSas(props.session.sessionId);
+    await remoteSession.sendSecureAttention(props.session.sessionId);
   } catch (error) {
     sasError.value = String(error);
   }
@@ -230,34 +245,14 @@ const uploadSpeed = computed(() =>
   formatTrafficSpeed(closedReason.value ? 0 : (traffic.value?.uploadBytesPerSecond ?? 0)),
 );
 
-const unlisteners: UnlistenFn[] = [];
+const unlisteners: Array<() => void> = [];
 let disposed = false;
-let retryingVideo = false;
 async function recoverVideo(reason: string) {
-  if (
-    props.session.windowStreamId ||
-    props.session.codec === 'h264' ||
-    props.allowFallback === false
-  ) {
-    finish(reason);
-    return;
-  }
-  if (retryingVideo || disposed) return;
-  retryingVideo = true;
-  input.stop();
-  closedReason.value = '当前编码无法解码，正在切换 H264…';
-  try {
-    const info = await api.clientRetryH264(props.session.sessionId);
-    if (disposed) {
-      await api.clientDisconnect(info.sessionId);
-      return;
-    }
-    emit('connected', info);
-  } catch (error) {
-    if (!disposed) finish(`${reason}；H264 重连失败：${error}`);
-  }
+  // Native decoding already retries hardware and falls back to software in
+  // this codec. A fatal failure ends this session without changing encoding.
+  if (!disposed) finish(reason);
 }
-function register(unlisten: UnlistenFn) {
+function register(unlisten: () => void) {
   if (disposed) unlisten();
   else unlisteners.push(unlisten);
 }
@@ -265,7 +260,7 @@ function finish(reason: string) {
   closedReason.value = reason;
   input.stop();
   decoder.close();
-  api.clientDisconnect(props.session.sessionId).catch(() => undefined);
+  remoteSession.disconnect(props.session.sessionId).catch(() => undefined);
 }
 
 // 观看模式：画面区不转发键鼠，右键也不弹本地菜单
@@ -284,50 +279,37 @@ onMounted(() => {
   )
     input.bind(stageRef.value);
   stageRef.value?.focus();
-  decoder.connect(props.session.wsPort, props.session.token, {
-    codec: props.session.codec,
-    width: props.session.width,
-    height: props.session.height,
-    fps: props.session.fps,
-    hardware: props.session.hardware,
-  });
+  void decoder.connect();
   void clipboard.subscribe();
 
-  listen<ClientFecStatus>('client://fec', (ev) => {
-    if (ev.payload.sessionId === props.session.sessionId) fec.value = ev.payload;
-  })
-    .then(register)
-    .catch(() => undefined);
-  listen<ClientAudioStatus>('client://audio', (ev) => {
-    if (ev.payload.sessionId === props.session.sessionId) audio.value = ev.payload;
-  })
-    .then(register)
-    .catch(() => undefined);
-
-  listen<ClientTraffic>('client://traffic', (ev) => {
-    if (
-      ev.payload.sessionId !== props.session.sessionId ||
-      ev.payload.connectionId !== props.session.clipboardConnectionId
-    )
-      return;
-    traffic.value = ev.payload;
-  })
-    .then(register)
-    .catch((error: unknown) => finish(String(error)));
-
-  listen<ClientStats>('client://stats', (ev) => {
-    if (ev.payload.sessionId !== props.session.sessionId) return;
-    statsRtt.value = ev.payload.rttMs;
-    serverFps.value = (decoder.screenStats.value ?? ev.payload).serverFps;
-    serverBitrate.value = (decoder.screenStats.value ?? ev.payload).serverBitrateKbps;
-    adaptiveStats.value = { ...(decoder.screenStats.value ?? ev.payload), rttMs: ev.payload.rttMs };
-  })
-    .then(register)
-    .catch((error: unknown) => finish(String(error)));
-  listen<{ reason: string; sessionId: number }>('client://closed', (ev) => {
-    if (ev.payload.sessionId !== props.session.sessionId) return;
-    if (!retryingVideo) finish(ev.payload.reason || '连接已断开');
-  })
+  remoteSession
+    .subscribe(props.session.sessionId, (event) => {
+      if (disposed) return;
+      switch (event.type) {
+        case 'fec':
+          fec.value = event.value;
+          break;
+        case 'audio':
+          audio.value = event.value;
+          break;
+        case 'traffic':
+          if (event.value.connectionId === props.session.clipboardConnectionId)
+            traffic.value = event.value;
+          break;
+        case 'stats':
+          statsRtt.value = event.value.rttMs;
+          serverFps.value = (decoder.screenStats.value ?? event.value).serverFps;
+          serverBitrate.value = (decoder.screenStats.value ?? event.value).serverBitrateKbps;
+          adaptiveStats.value = {
+            ...(decoder.screenStats.value ?? event.value),
+            rttMs: event.value.rttMs,
+          };
+          break;
+        case 'closed':
+          finish(event.value.reason || '连接已断开');
+          break;
+      }
+    })
     .then(register)
     .catch((error: unknown) => finish(String(error)));
 
@@ -335,8 +317,8 @@ onMounted(() => {
   document.addEventListener('keydown', onKeydown, true);
   window.addEventListener('pointermove', onGlobalPointerMove, true);
   try {
-    getCurrentWindow()
-      .onResized(() => {
+    tauriWin
+      ?.onResized(() => {
         void refreshFullscreen();
       })
       .then(register)
@@ -353,7 +335,7 @@ onUnmounted(() => {
   document.removeEventListener('keydown', onKeydown, true);
   window.removeEventListener('pointermove', onGlobalPointerMove, true);
   decoder.close();
-  api.clientDisconnect(props.session.sessionId).catch(() => undefined);
+  remoteSession.disconnect(props.session.sessionId).catch(() => undefined);
 });
 </script>
 
@@ -492,7 +474,7 @@ onUnmounted(() => {
     </header>
 
     <div ref="stageRef" class="stage" tabindex="0" @contextmenu="onStageContextMenu">
-      <canvas ref="canvasRef"></canvas>
+      <div ref="canvasRef" class="video-surface"></div>
 
       <!-- 全屏浮条：自动隐藏，顶部边缘唤出；指标样式与标题栏一致。
            stop 全部冒泡：stage 上的监听会把点击/滚轮转发给远端 -->
@@ -682,16 +664,49 @@ onUnmounted(() => {
               <dd class="num">{{ session.encoderName }}</dd>
             </div>
             <div>
+              <dt>本机解码器</dt>
+              <dd>
+                {{ decoder.stats.value.decoderName || '初始化中' }} ·
+                {{ decoder.stats.value.hardwareDecode ? '硬解' : '软解' }}
+              </dd>
+            </div>
+            <div v-if="decoder.stats.value.reason">
+              <dt>解码状态</dt>
+              <dd>{{ decoder.stats.value.reason }}</dd>
+            </div>
+            <div>
+              <dt>解码耗时</dt>
+              <dd class="num">{{ decoder.stats.value.decodeMs.toFixed(2) }} ms</dd>
+            </div>
+            <div>
+              <dt>等待提交</dt>
+              <dd class="num">{{ decoder.stats.value.pendingMs.toFixed(2) }} ms</dd>
+            </div>
+            <div>
+              <dt>绘制提交耗时</dt>
+              <dd class="num">{{ decoder.stats.value.submitMs.toFixed(2) }} ms</dd>
+            </div>
+            <div>
+              <dt title="GPU 时间戳测得的转色与缩放耗时，不包含显示扫描">GPU 绘制耗时</dt>
+              <dd class="num">
+                {{
+                  decoder.stats.value.gpuMs == null
+                    ? '不支持计时'
+                    : `${decoder.stats.value.gpuMs.toFixed(2)} ms`
+                }}
+              </dd>
+            </div>
+            <div>
               <dt>分辨率</dt>
               <dd class="num">{{ streamWidth }} × {{ streamHeight }} @ {{ streamFps }} fps</dd>
             </div>
             <div>
-              <dt>画面帧率</dt>
+              <dt>提交帧率</dt>
               <dd
                 class="ok num"
-                :title="`解码输出 ${decoder.stats.value.fps} fps，其中 ${decoder.stats.value.droppedDecoded} 帧未上屏`"
+                :title="`解码输出 ${decoder.stats.value.fps} fps，其中 ${decoder.stats.value.droppedDecoded} 帧在等待显示时被替换；提交不等于实际显示`"
               >
-                {{ decoder.stats.value.displayedFps }} fps <span class="sub">上屏</span>
+                {{ decoder.stats.value.displayedFps }} fps <span class="sub">提交</span>
               </dd>
             </div>
             <div v-if="adaptiveStats?.targetFps != null">
@@ -727,10 +742,50 @@ onUnmounted(() => {
               <dd class="num">{{ decoder.stats.value.lagMs }} ms</dd>
             </div>
             <div>
-              <dt>上屏 P95</dt>
+              <dt title="从本机收包到绘制提交，不含显示器扫描与像素响应">收包至提交 P95</dt>
               <dd class="num">{{ decoder.stats.value.p95Ms }} ms</dd>
             </div>
           </dl>
+          <template v-if="decoder.stats.value.pipeline">
+            <p>分段延迟（ms，最近 600 个样本）</p>
+            <table class="pipeline-table num">
+              <thead>
+                <tr>
+                  <th>阶段</th>
+                  <th>P50</th>
+                  <th>P90</th>
+                  <th>P99</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(q, name) in decoder.stats.value.pipeline.stages" :key="name">
+                  <td>{{ stageNames[name] ?? name }}</td>
+                  <td>{{ q.p50_ms.toFixed(1) }}</td>
+                  <td>{{ q.p90_ms.toFixed(1) }}</td>
+                  <td>{{ q.p99_ms.toFixed(1) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p>
+              时钟误差：{{
+                decoder.stats.value.pipeline.clockErrorUs == null
+                  ? '等待估计'
+                  : `±${(decoder.stats.value.pipeline.clockErrorUs / 1000).toFixed(2)} ms`
+              }}；卡顿 {{ decoder.stats.value.pipeline.stalls }} 次。
+            </p>
+            <p>实际屏幕显示时间：待显示时间戳或高速摄影测量。</p>
+            <p v-for="(count, reason) in decoder.stats.value.pipeline.drops" :key="reason">
+              {{ reason }}：{{ count }}
+            </p>
+          </template>
+          <p v-if="decoder.stats.value.input">
+            输入执行 P99：{{ decoder.stats.value.input.execution.p99_ms.toFixed(2) }} ms；排队
+            P99：{{ decoder.stats.value.input.dispatchQueue.p99_ms.toFixed(2) }} ms；回执 P99：{{
+              decoder.stats.value.input.acknowledgement.p99_ms.toFixed(1)
+            }}
+            ms。
+          </p>
+          <button class="rbtn" type="button" @click="exportDiagnostics">导出性能统计</button>
         </div>
       </div>
 
@@ -791,6 +846,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.pipeline-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.pipeline-table th,
+.pipeline-table td {
+  padding: 3px;
+  text-align: right;
+}
+.pipeline-table th:first-child,
+.pipeline-table td:first-child {
+  text-align: left;
+}
 /* 控制窗口恒定深色玻璃（不随应用主题变化），token 局部定义 */
 .remote {
   width: 100%;
@@ -801,7 +870,7 @@ onUnmounted(() => {
   flex-direction: column;
   position: relative;
   outline: none;
-  background: #0a0d13;
+  background: transparent;
   color: #e9edf6;
   --rw-line: rgba(255, 255, 255, 0.09);
   --rw-text3: #67718a;
@@ -1025,12 +1094,12 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   position: relative;
-  background: #000;
+  background: transparent;
 }
-.stage canvas {
+.stage .video-surface {
   max-width: 100%;
   max-height: 100%;
-  background: #000;
+  background: transparent;
   outline: none;
 }
 

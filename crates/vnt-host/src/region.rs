@@ -1,6 +1,46 @@
 //! Session-local crop and normalized input mapping. Shared frames stay immutable.
 use vnt_capture::{CapturedFrame, ScreenRegion};
 
+/// Geometry only. Native frames keep their source texture until the encoder's
+/// single GPU crop/scale/color pass; CPU fallback evaluates the same rectangle.
+pub struct FramePlan {
+    pub crop: [u32; 4],
+    pub width: u32,
+    pub height: u32,
+    pub pts_ms: u64,
+    pub capture_ms: u32,
+}
+impl FramePlan {
+    pub fn new(
+        frame: &CapturedFrame,
+        region: Option<&ScreenRegion>,
+        target: Option<(u32, u32)>,
+    ) -> Option<Self> {
+        let crop = if let Some(r) = region {
+            if frame.source_monitor.as_ref().is_none_or(|m| !r.matches(m))
+                || frame.width != r.screen_width
+                || frame.height != r.screen_height
+                || r.validate().is_err()
+            {
+                return None;
+            }
+            [r.x, r.y, r.width, r.height]
+        } else {
+            [0, 0, frame.width, frame.height]
+        };
+        let (width, height) = target
+            .map(|t| crate::resolution::dimensions(crop[2], crop[3], t))
+            .unwrap_or((crop[2], crop[3]));
+        Some(Self {
+            crop,
+            width,
+            height,
+            pts_ms: frame.pts_ms,
+            capture_ms: frame.capture_ms,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Cropper {
     output: Option<CapturedFrame>,
@@ -22,8 +62,11 @@ impl Cropper {
             return None;
         }
         let out = self.output.get_or_insert_with(|| CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: 0,
+            cursor_embedded: frame.cursor_embedded,
             captured_at: frame.captured_at,
             width: r.width,
             height: r.height,
@@ -36,12 +79,13 @@ impl Cropper {
         out.bgra.resize(r.width as usize * r.height as usize * 4, 0);
         let stride = frame.width as usize * 4;
         let row = r.width as usize * 4;
-        if frame.bgra.len() < stride * frame.height as usize {
+        let pixels = frame.pixels().ok()?;
+        if pixels.len() < stride * frame.height as usize {
             return None;
         }
         for y in 0..r.height as usize {
             let start = (r.y as usize + y) * stride + r.x as usize * 4;
-            out.bgra[y * row..(y + 1) * row].copy_from_slice(&frame.bgra[start..start + row]);
+            out.bgra[y * row..(y + 1) * row].copy_from_slice(&pixels[start..start + row]);
         }
         out.source_monitor = frame.source_monitor.clone();
         out.desktop_generation = frame.desktop_generation;
@@ -60,6 +104,9 @@ pub fn map_axis(value: f32, start: u32, length: u32, screen: u32) -> f32 {
     (start as f32 + value.clamp(0.0, 1.0) * (length - 1) as f32) / (screen - 1) as f32
 }
 impl vnt_input::InputInjector for RegionInjector {
+    fn mouse_relative(&self, dx: i32, dy: i32) -> vnt_input::InputResult<()> {
+        self.inner.mouse_relative(dx, dy)
+    }
     fn mouse_move(&self, x: f32, y: f32) -> vnt_input::InputResult<()> {
         if !x.is_finite() || !y.is_finite() {
             return Err(vnt_input::InputError::Os("无效的鼠标坐标".into()));
@@ -103,6 +150,8 @@ mod tests {
             height: 64,
         };
         let frame = CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: Some(vnt_capture::MonitorInfo {
                 index: 0,
                 width: 100,
@@ -115,6 +164,7 @@ mod tests {
             width: 100,
             height: 100,
             bgra: (0..10000u32).flat_map(u32::to_le_bytes).collect(),
+            cursor_embedded: false,
             captured_at: std::time::Instant::now(),
             pts_ms: 17,
             capture_ms: 3,

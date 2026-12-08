@@ -10,6 +10,11 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 use vnt_proto::{control::ControlMessage, pb};
+use windows::core::w;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -32,6 +37,37 @@ struct Capture {
     failed: bool,
 }
 
+// Raw mouse registration is process-wide. Only the active relative view owns
+// it; a background capture may neither steal nor remove another view's target.
+static RAW_OWNER: Mutex<usize> = Mutex::new(0);
+unsafe fn own_raw_mouse(window: HWND, enabled: bool) -> windows::core::Result<()> {
+    let mut owner = RAW_OWNER.lock().unwrap();
+    if enabled && *owner != window.0 as usize {
+        RegisterRawInputDevices(
+            &[RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: window,
+            }],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        )?;
+        *owner = window.0 as usize;
+    } else if !enabled && *owner == window.0 as usize {
+        RegisterRawInputDevices(
+            &[RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            }],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        )?;
+        *owner = 0;
+    }
+    Ok(())
+}
+
 impl Capture {
     fn pointer_window(&self) -> usize {
         #[cfg(test)]
@@ -39,6 +75,13 @@ impl Capture {
             return window;
         }
         unsafe {
+            if self.area.lock().unwrap().relative {
+                return if GetForegroundWindow().0 as usize == self.hwnd {
+                    self.hwnd
+                } else {
+                    usize::MAX
+                };
+            }
             let mut point = POINT::default();
             if self.hwnd == 0 || GetCursorPos(&mut point).is_err() {
                 return usize::MAX;
@@ -67,12 +110,20 @@ impl Capture {
             return;
         }
         let event = pb::InputEvent {
+            order: None,
             ev: Some(pb::input_event::Ev::Key(pb::KeyEvent {
                 scancode,
                 extended,
                 down,
             })),
         };
+        self.send_event(event);
+    }
+
+    fn send_event(&mut self, event: pb::InputEvent) {
+        if !self.connected.load(Ordering::Acquire) {
+            return;
+        }
         // Never block the low-level hook. Losing reliable input terminates the
         // session so the server releases all held keys.
         let message = if let Some(screens) = &self.screens {
@@ -112,6 +163,25 @@ impl Capture {
         for (scancode, extended) in std::mem::take(&mut self.pressed) {
             self.send(scancode, extended, false);
         }
+    }
+    fn reset(&mut self) {
+        self.release();
+        if let Some(screens) = &self.screens {
+            if let Some(reset) = crate::client::screens::input(
+                screens,
+                ControlMessage::ResetInput(Default::default()),
+                self.target.map(|t| (t.stream_id, t.generation, t.revision)),
+            ) {
+                if self.tx.try_send(reset).is_err() {
+                    self.failed = true;
+                    self.active.store(false, Ordering::Release);
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
+            }
+        }
+        RELATIVE.with_borrow_mut(|v| *v = ((0, 0, 0), Default::default()));
     }
 
     fn route(&mut self, key: &KBDLLHOOKSTRUCT, down: bool, pointer_window: usize) -> bool {
@@ -161,6 +231,72 @@ impl Capture {
 
 thread_local! {
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    static RELATIVE: RefCell<((u32,u32,u64),pb::MouseRelative)> = RefCell::new(((0,0,0),pb::MouseRelative::default()));
+}
+
+unsafe extern "system" fn raw_mouse_window(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if message == WM_INPUT {
+        let mut raw = RAWINPUT::default();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let count = GetRawInputData(
+            HRAWINPUT(lp.0 as *mut _),
+            RID_INPUT,
+            Some((&mut raw as *mut RAWINPUT).cast()),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if count != u32::MAX
+            && count >= std::mem::size_of::<RAWINPUTHEADER>() as u32
+            && raw.header.dwType == RIM_TYPEMOUSE.0
+        {
+            let mouse = raw.data.mouse;
+            if mouse.usFlags.0 & 1 == 0
+                && mouse.ulExtraInformation as usize != vnt_input::INPUT_EXTRA_INFO
+                && (mouse.lLastX != 0 || mouse.lLastY != 0)
+            {
+                CAPTURE.with_borrow_mut(|slot| {
+                    let Some(capture) = slot else { return };
+                    if !capture.active.load(Ordering::Acquire)
+                        || !capture.area.lock().unwrap().relative
+                        || capture.pointer_window() != capture.hwnd
+                        || GetForegroundWindow().0 as usize != capture.hwnd
+                    {
+                        return;
+                    }
+                    let route = capture
+                        .screens
+                        .as_ref()
+                        .and_then(|s| {
+                            let s = s.lock().unwrap();
+                            s.screens
+                                .iter()
+                                .find(|v| v.stream_id == s.active_stream_id && v.available)
+                                .map(|v| (v.stream_id, v.generation, s.revision))
+                        })
+                        .unwrap_or_default();
+                    let total = RELATIVE.with_borrow_mut(|(previous, total)| {
+                        if *previous != route {
+                            *previous = route;
+                            *total = Default::default();
+                        }
+                        total.total_x = total.total_x.saturating_add(i64::from(mouse.lLastX));
+                        total.total_y = total.total_y.saturating_add(i64::from(mouse.lLastY));
+                        *total
+                    });
+                    capture.send_event(pb::InputEvent {
+                        order: None,
+                        ev: Some(pb::input_event::Ev::MouseRelative(total)),
+                    });
+                });
+            }
+        }
+    }
+    DefWindowProcW(hwnd, message, wp, lp)
 }
 
 // F11 stays in the webview as the local fullscreen shortcut. Pause uses an E1
@@ -191,6 +327,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let swallowed = CAPTURE.with_borrow_mut(|capture| {
             let Some(capture) = capture else { return false };
             if !capturable(key) {
+                return false;
+            }
+            // Escape must reach WebView's pointer-lock release path.
+            if key.vkCode == 0x1b && capture.area.lock().unwrap().relative {
                 return false;
             }
             let down = match wparam.0 as u32 {
@@ -270,6 +410,41 @@ impl KeyboardCapture {
                 // Release remote modifiers even if the webview is suspended
                 // and no further keyboard event arrives after the cursor exits.
                 let timer = SetTimer(None, 0, 20, None);
+                let mut heartbeat = std::time::Instant::now();
+                let module = GetModuleHandleW(None).unwrap();
+                let class = w!("VntRawMouseInput");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(raw_mouse_window),
+                    hInstance: HINSTANCE(module.0),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                let raw_window = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!(""),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(HINSTANCE(module.0)),
+                    None,
+                );
+                let raw_window = match raw_window {
+                    Ok(window) => window,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("Raw Input 初始化失败: {error}")));
+                        let _ = UnhookWindowsHookEx(hook);
+                        let _ = KillTimer(None, timer);
+                        CAPTURE.with_borrow_mut(|slot| slot.take());
+                        return;
+                    }
+                };
+                let mut was_active = false;
                 let _ = ready_tx.send(Ok(GetCurrentThreadId()));
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_TIMER {
@@ -278,9 +453,35 @@ impl KeyboardCapture {
                                 if !capture.connected.load(Ordering::Acquire) {
                                     capture.pressed.clear();
                                 }
-                                if capture.pointer_window() != capture.hwnd {
+                                let active = capture.pointer_window() == capture.hwnd
+                                    && GetForegroundWindow().0 as usize == capture.hwnd
+                                    && capture.active.load(Ordering::Acquire);
+                                let relative = active && capture.area.lock().unwrap().relative;
+                                if let Err(error) = own_raw_mouse(raw_window, relative) {
+                                    tracing::error!(%error,"Raw Input 注册失败");
                                     capture.release();
+                                    capture.failed = true;
+                                    capture.active.store(false, Ordering::Release);
+                                    PostQuitMessage(0);
                                 }
+                                if !active {
+                                    capture.release();
+                                    if was_active {
+                                        capture.reset();
+                                    }
+                                } else if capture.active.load(Ordering::Acquire)
+                                    && heartbeat.elapsed().as_millis()
+                                        >= u128::from(vnt_proto::input::HEARTBEAT_MS)
+                                {
+                                    heartbeat = std::time::Instant::now();
+                                    capture.send_event(pb::InputEvent {
+                                        order: None,
+                                        ev: Some(pb::input_event::Ev::Heartbeat(
+                                            pb::InputHeartbeat {},
+                                        )),
+                                    });
+                                }
+                                was_active = active;
                             }
                         });
                         continue;
@@ -292,10 +493,12 @@ impl KeyboardCapture {
                     let _ = KillTimer(None, timer);
                 }
                 let _ = UnhookWindowsHookEx(hook);
+                let _ = own_raw_mouse(raw_window, false);
+                let _ = DestroyWindow(raw_window);
 
                 let failed = CAPTURE.with_borrow_mut(|slot| {
                     let mut capture = slot.take().unwrap();
-                    capture.release();
+                    capture.reset();
                     capture.failed
                 });
                 if failed {
@@ -336,6 +539,7 @@ mod tests {
 
     fn test_area() -> KeyboardCaptureArea {
         KeyboardCaptureArea {
+            relative: false,
             left: i32::MIN,
             top: i32::MIN,
             right: i32::MAX,
@@ -488,6 +692,7 @@ mod tests {
             for down in [true, false] {
                 assert!(capture.route(&key, down, 42));
                 let ControlMessage::InputEvent(pb::InputEvent {
+                    order: None,
                     ev: Some(pb::input_event::Ev::Key(received)),
                 }) = rx.try_recv().unwrap()
                 else {
@@ -553,6 +758,7 @@ mod tests {
         assert!(!capture.route(&alt, false, 42));
         for down in [true, false] {
             let ControlMessage::InputEvent(pb::InputEvent {
+                order: None,
                 ev: Some(pb::input_event::Ev::Key(key)),
             }) = rx.try_recv().unwrap()
             else {
@@ -599,6 +805,7 @@ mod tests {
             // Nonzero prevents this same key from producing a DOM event.
             assert_eq!(result.0, 1);
             let ControlMessage::InputEvent(pb::InputEvent {
+                order: None,
                 ev: Some(pb::input_event::Ev::Key(key)),
             }) = rx.try_recv().unwrap()
             else {
@@ -643,6 +850,7 @@ mod tests {
         assert!(!capture.route(&tab, true, 99));
         let mut received = Vec::new();
         while let Ok(ControlMessage::InputEvent(pb::InputEvent {
+            order: None,
             ev: Some(pb::input_event::Ev::Key(key)),
         })) = rx.try_recv()
         {
@@ -713,6 +921,7 @@ mod tests {
             assert!(matches!(
                 rx.try_recv().unwrap(),
                 ControlMessage::InputEvent(pb::InputEvent {
+                    order: None,
                     ev: Some(pb::input_event::Ev::Key(pb::KeyEvent { down: false, .. }))
                 })
             ));

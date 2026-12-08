@@ -292,6 +292,7 @@ impl Worker {
 }
 
 pub struct Transport {
+    pub moves: Option<tokio::sync::watch::Receiver<Option<pb::ScreenPacket>>>,
     pub session_id: u32,
     pub udp: Option<Arc<UdpSocket>>,
     pub peer: Arc<RwLock<Option<std::net::SocketAddr>>>,
@@ -444,18 +445,18 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             if let (Some(udp), Msg::ScreenPacket(packet)) = (&udp, &msg) {
                 if let Some(target) = *peer.read().await {
                     // Each screen owns its own pacing debt and wire sequence.
-                    if sender
+                    if let Err(error) = sender
                         .send_screen_frame(
                             udp,
                             target,
                             session_id,
                             seq.take(),
                             packet,
-                            bitrate.load(Ordering::Acquire).saturating_mul(2),
+                            bitrate.load(Ordering::Acquire),
                         )
                         .await
-                        .is_err()
                     {
+                        tracing::warn!(%error, "屏幕数据报发送失败");
                         failed.store(true, Ordering::Release);
                         break;
                     }
@@ -484,6 +485,9 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     mut transport: Transport,
 ) -> Result<(), String> {
     let fec = vnt_net::fec::Sender::negotiated(hello.fec_version, hello.transport != 2);
+    let _wire_budget = transport.udp.as_ref().and_then(|socket| {
+        vnt_net::transport::SessionBudget::new(socket, transport.session_id).ok()
+    });
     let (video_repair, _repair_task) =
         if let Some(socket) = transport.udp.as_ref().filter(|_| hello.transport != 2) {
             let (repair, task) =
@@ -651,13 +655,49 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     let mut last_peer = None;
     let mut last_heartbeat = tokio::time::Instant::now();
     let established_at = last_heartbeat;
+    let mut input_order = vnt_proto::input::Receiver::default();
+    let mut input_route = (
+        active,
+        workers
+            .iter()
+            .find(|w| w.target.info.stream_id == active)
+            .map_or(0, |w| w.target.info.generation),
+        revision,
+    );
     loop {
+        let route = (
+            active,
+            workers
+                .iter()
+                .find(|w| w.target.info.stream_id == active)
+                .map_or(0, |w| w.target.info.generation),
+            revision,
+        );
+        if input_route != route {
+            input_route = route;
+            input_order = Default::default();
+        }
         tokio::select! {
             biased;
             _=transport.cancel.cancelled()=>break,
             msg=reader.recv()=>{
                 let msg=msg.map_err(|e|e.to_string())?.ok_or("主控已断开")?;
                 match msg {
+                    Msg::ClockSync(p)=>{
+                        if let Some(reply)=vnt_proto::timing::reply(&p,transport.session_id){
+                            writer.send_owned(Msg::ClockSync(reply)).await.map_err(|e|e.to_string())?;
+                        }
+                    }
+                    Msg::TransportFeedback(report)=>{
+                        if report.session_id==transport.session_id {
+                            if let (Some(socket),Some(target))=(&transport.udp,*transport.peer.read().await) {
+                                if let Some(budget)=vnt_net::transport::feedback(socket,target,&report){
+                                    let count=workers.iter().filter(|w|w.open&&!w.closing).count().max(1) as u32;
+                                    for w in workers.iter().filter(|w|w.open&&!w.closing){w.send(Msg::TransportEstimate(pb::TransportEstimate{video_kbps:(budget/count).max(100)}));}
+                                }
+                            }
+                        }
+                    }
                     Msg::SessionEnd(_)=>break,
                     Msg::Ping(p)=>{last_heartbeat=tokio::time::Instant::now(); for w in &workers {w.send(Msg::Ping(p));} writer.send_owned(Msg::Pong(pb::Pong{timestamp_ms:p.timestamp_ms})).await.map_err(|e|e.to_string())?;}
                     Msg::ScreenCommand(command)=>{
@@ -665,7 +705,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         let Some(i)=workers.iter().position(|w|w.open && !w.closing && w.target.info.stream_id==command.stream_id) else {continue;};
                         if command.action==pb::screen_command::Action::Select as i32 {
                             if command.stream_id!=active {
-                                for w in &workers {w.send(Msg::ResetInput(pb::ResetInput{}));}
+                                for w in &workers {w.send(Msg::ResetInput(pb::ResetInput::default()));}
                                 active=command.stream_id; revision+=1;
                                 let geometry=geometry(&workers); cursor.baseline(observed_cursor,active,&geometry);
                             }
@@ -674,7 +714,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                             if let Some(task)=workers[i].opening.take(){task.abort();}
                             if let Some(task)=workers[i].video_task.take() {task.abort(); let _=task.await;}
                             workers[i].video_tx=None;
-                            workers[i].send(Msg::ResetInput(pb::ResetInput{}));
+                            workers[i].send(Msg::ResetInput(pb::ResetInput::default()));
                             if workers[i].backend.is_some() {workers[i].send(Msg::StopVideo(pb::StopVideo{acknowledged:false}));}
                             else {finish_close(&mut workers,i,&mut active,&mut revision);}
                         }
@@ -687,7 +727,16 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                                 if let Msg::LinkFeedback(report)=&inner {if let Some(fec)=&fec {fec.feedback(report);}}
                                 if matches!(inner,Msg::InputEvent(_)|Msg::ResetInput(_)|Msg::ClipboardPaste(_)) && (packet.stream_id!=active || packet.revision!=revision) {continue;}
                                 if matches!(inner,Msg::ClipboardPaste(_)) {workers[owner].send(inner);continue;}
-                                if matches!(inner,Msg::InputEvent(_)|Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)) {w.send(inner);}
+                                if let Msg::InputEvent(input)=inner {
+                                    for input in input_order.accept(input) {w.send(Msg::InputEvent(input));}
+                                } else if matches!(inner,Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)) {
+                                    if let Msg::ResetInput(reset)=inner {
+                                        if let Some(ready)=input_order.reset(reset.sequence) {
+                                            w.send(Msg::ResetInput(reset));
+                                            for input in ready {w.send(Msg::InputEvent(input));}
+                                        }
+                                    } else {w.send(inner);}
+                                }
                             }
                         }
                     }
@@ -701,6 +750,19 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     Msg::InputEvent(_)|Msg::ClipboardPaste(_)=>{} // Inputs must name the viewed stream.
                     Msg::LinkFeedback(report)=>{if let Some(fec)=&fec{fec.feedback(&report);}}
                     other=>{workers[owner].send(other);}
+                }
+            }
+            packet=async { match &mut transport.moves {
+                Some(rx)=>{if rx.changed().await.is_ok(){rx.borrow_and_update().clone()}else{std::future::pending().await}},
+                None=>std::future::pending().await,
+            }}=>{
+                if let Some(packet)=packet {
+                    if packet.stream_id!=active || packet.revision!=revision {continue;}
+                    if let Some(w)=workers.iter().find(|w|w.open && !w.closing && w.target.info.stream_id==active && w.target.info.generation==packet.generation) {
+                        if let Some(Msg::InputEvent(input))=screen::unwrap(&packet) {
+                            for input in input_order.accept(input) {w.send(Msg::InputEvent(input));}
+                        }
+                    }
                 }
             }
             update=transport.updates.recv()=>{if let Some(update)=update {writer.send_owned(update).await.map_err(|e|e.to_string())?;}}
@@ -722,7 +784,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     continue;
                 }
                 let w=&mut workers[i];
-                if matches!(msg,Msg::VideoFrame(_)|Msg::StreamReset(_)|Msg::DesktopState(_)|Msg::StatsReport(_)) {
+                if matches!(msg,Msg::VideoFrame(_)|Msg::StreamReset(_)|Msg::DesktopState(_)|Msg::StatsReport(_)|Msg::CursorUpdate(_)|Msg::InputExecution(_)) {
                     if !w.open || w.closing {continue;}
                     if let Msg::StatsReport(stats)=&msg {if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}}
                     if let Msg::StreamReset(reset)=&msg {w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
@@ -784,7 +846,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 if let Some(position)=observed_cursor {
                     let geometry=geometry(&workers);
                     if let Some(id)=cursor.observe(position,active,&geometry) {
-                        for w in &workers {w.send(Msg::ResetInput(pb::ResetInput{}));}
+                        for w in &workers {w.send(Msg::ResetInput(pb::ResetInput::default()));}
                         active=id;revision+=1;writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;
                     }
                 }
@@ -861,6 +923,7 @@ mod tests {
             targets,
             open,
             Transport {
+                moves: None,
                 session_id: 1,
                 udp: None,
                 peer: Arc::new(RwLock::new(None)),

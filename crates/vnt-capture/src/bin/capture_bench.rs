@@ -38,7 +38,7 @@ fn main() -> Result<(), CaptureError> {
     while count < frames {
         let f = subscription.recv().ok_or(CaptureError::Stopped)?;
         total_ms += f.capture_ms as u64;
-        total_bytes += f.bgra.len();
+        total_bytes += f.pixels()?.len();
         last_dim = (f.width, f.height);
         count += 1;
         if count.is_multiple_of(30) {

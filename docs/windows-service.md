@@ -62,7 +62,7 @@ npm run build:installed
 npm run build:portable
 ```
 
-默认 Cargo 应用检查使用免安装模式，不需要服务 sidecar。安装版构建入口会自动生成 sidecar。发布安装包位于 `target/release/bundle/nsis/`，免安装产物为 `target/release/bundle/portable/*-portable.exe`，直接运行，无需解压。
+默认 Cargo 应用检查使用免安装模式，不需要服务 sidecar。先按 [原生视频构建说明](native-video.md) 构建解码 SDK。安装版构建入口会自动生成 sidecar。发布安装包位于 `target/release/bundle/nsis/`，免安装产物为 `target/release/bundle/portable/*-portable.zip`。完整解压并保留 DLL 与 licenses，再运行目录内的 EXE。
 
 以下项目必须使用两台 Windows 机器和实际安装包人工验收，自动测试不能视为已通过这些场景：
 

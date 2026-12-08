@@ -132,6 +132,8 @@ pub fn frame_fragments(
 /// 重组输出的一帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReassembledFrame {
+    pub dependencies: Option<crate::pb::VideoDependencies>,
+    pub trace: crate::timing::FrameTrace,
     pub keyframe: bool,
     pub pts_ms: u32,
     pub frame_seq: u16,
@@ -184,6 +186,8 @@ impl Slot {
         let mut data = self.data;
         data.truncate(self.bytes);
         ReassembledFrame {
+            dependencies: None,
+            trace: Default::default(),
             keyframe: self.keyframe,
             pts_ms: self.pts_ms,
             frame_seq: self.seq,

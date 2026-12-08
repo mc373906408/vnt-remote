@@ -88,6 +88,11 @@ body,
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
 }
+html.native-remote,
+html.native-remote body,
+html.native-remote #app {
+  background: transparent;
+}
 button,
 input,
 select {

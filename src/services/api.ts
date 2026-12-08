@@ -129,6 +129,8 @@ export interface ServerSessionInfo {
 export type OperatingSystem = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'other';
 
 export interface ClientSessionInfo {
+  mouseMode?: 'absolute' | 'relative';
+  qualityMode?: 'smooth' | 'clear';
   localSystem: OperatingSystem;
   remoteSystem: OperatingSystem;
   capabilities?: number;
@@ -214,6 +216,9 @@ export interface ScreenInputTarget {
 }
 
 export type InputEventArg =
+  | { type: 'reset' }
+  | { type: 'heartbeat' }
+  | { type: 'mouseRelative'; total_x: number; total_y: number }
   | { type: 'mouseMove'; x: number; y: number }
   | { type: 'mouseButton'; button: number; down: boolean }
   | { type: 'wheel'; dx: number; dy: number }
@@ -242,6 +247,8 @@ export interface ClipboardTransfer {
 }
 
 export interface ConnectionParams {
+  qualityMode?: 'smooth' | 'clear';
+  mouseMode?: 'absolute' | 'relative';
   clipboardEnabled?: boolean;
   serverConfigId?: string;
   serverNodeId?: string;
@@ -329,8 +336,12 @@ export const api = {
     serverNetworkCode?: string,
     serverConfigId?: string,
     clipboardEnabled = loadClipboardSyncPref(),
+    qualityMode: 'smooth' | 'clear' = 'smooth',
+    mouseMode: 'absolute' | 'relative' = 'absolute',
   ) => {
     const params = {
+      qualityMode,
+      mouseMode,
       clipboardEnabled,
       colorDepth,
       showWallpaper,
@@ -392,7 +403,7 @@ export const api = {
   clientSetKeyboardCapture: (
     sessionId: number,
     enabled: boolean,
-    area?: { left: number; top: number; right: number; bottom: number },
+    area?: { left: number; top: number; right: number; bottom: number; relative?: boolean },
     target?: ScreenInputTarget,
   ) =>
     invoke<boolean>('client_set_keyboard_capture', {

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let submitted = Instant::now();
             let measured = i >= 30;
             pending.insert(frame.pts_ms, (frame.captured_at, measured));
-            encoder.encode(&frame.bgra, frame.pts_ms, &mut packets)?;
+            encoder.encode(frame.pixels()?, frame.pts_ms, &mut packets)?;
             if i >= 30 {
                 times.push(submitted.elapsed().as_secs_f64() * 1000.0);
             }

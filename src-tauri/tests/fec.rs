@@ -68,10 +68,11 @@ async fn negotiated_fec_repairs_udp_capture_and_tcp_forces_it_off() {
                 };
                 // Drop one original from every protected block. Recovery must
                 // preserve its raw loss signal even though no video frame is lost.
-                if len > vnt_net::fec::HEADER
-                    && buf[10] == vnt_net::fec::FLAG
-                    && buf[35] > 0
-                    && buf[33] == 0
+                let (_, media) = vnt_proto::transport::Header::decode(&buf[..len]).unwrap();
+                if media.len() > vnt_net::fec::HEADER
+                    && media[10] == vnt_net::fec::FLAG
+                    && media[35] > 0
+                    && media[33] == 0
                 {
                     continue;
                 }
@@ -96,6 +97,8 @@ async fn negotiated_fec_repairs_udp_capture_and_tcp_forces_it_off() {
         let (connection, info) = client::connect_split(
             events.clone(),
             client::ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,

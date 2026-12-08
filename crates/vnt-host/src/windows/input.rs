@@ -32,6 +32,7 @@ impl Drop for DesktopBinding {
 #[derive(Clone, Copy)]
 enum Event {
     Move(f32, f32),
+    Relative(i32, i32),
     Wheel(f32, f32),
     Button(MouseButton, bool),
     Key(u16, bool, bool),
@@ -208,6 +209,7 @@ impl DesktopInjector {
                     } else if let Some(input) = &injector {
                         match request.event {
                             Event::Move(x, y) => input.mouse_move(x, y),
+                            Event::Relative(x, y) => input.mouse_relative(x, y),
                             Event::Wheel(x, y) => input.wheel(x, y),
                             Event::Button(b, d) => input.mouse_button(b, d),
                             Event::Key(k, e, d) => input.key(k, e, d),
@@ -287,6 +289,7 @@ impl DesktopInjector {
                     }
                     let result = match request.event {
                         Event::Move(x, y) => injector.mouse_move(x, y),
+                        Event::Relative(x, y) => injector.mouse_relative(x, y),
                         Event::Wheel(x, y) => injector.wheel(x, y),
                         Event::Button(button, down) => injector.mouse_button(button, down),
                         Event::Key(scan, extended, down) => injector.key(scan, extended, down),
@@ -342,6 +345,9 @@ impl DesktopInjector {
     }
 }
 impl InputInjector for DesktopInjector {
+    fn mouse_relative(&self, dx: i32, dy: i32) -> InputResult<()> {
+        self.inject(Event::Relative(dx, dy))
+    }
     fn mouse_move(&self, x: f32, y: f32) -> InputResult<()> {
         self.inject(Event::Move(x, y))
     }

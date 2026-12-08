@@ -45,7 +45,7 @@ async fn wait_stats(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn actual_udp_loss_reduces_bitrate_then_fps_and_recovers_without_reconnecting() {
+async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_ansi(false)
@@ -100,7 +100,8 @@ async fn actual_udp_loss_reduces_bitrate_then_fps_and_recovers_without_reconnect
             if from == backend {
                 let Some(client) = client else { continue };
                 if mode.load(Ordering::Relaxed) {
-                    if let Some((header, _)) = vnt_proto::udp::FragHeader::decode(&bytes[..len]) {
+                    let (_, media) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
+                    if let Some((header, _)) = vnt_proto::udp::FragHeader::decode(media) {
                         // Lose every fourth whole frame, including all its fragments.
                         if header.frame_seq % 4 == 2 {
                             continue;
@@ -139,6 +140,8 @@ async fn actual_udp_loss_reduces_bitrate_then_fps_and_recovers_without_reconnect
     let (client, info) = client::connect_split(
         stats.clone(),
         client::ConnectParams {
+            quality_mode: "clear".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,
@@ -188,13 +191,12 @@ async fn actual_udp_loss_reduces_bitrate_then_fps_and_recovers_without_reconnect
     let during_loss = reduced["appliedBitrateKbps"].as_u64().unwrap();
 
     lossy.store(false, Ordering::Relaxed);
-    // The current controller restores responsiveness to 20 FPS, then bitrate,
-    // and finally the remaining FPS. Exercise that policy through screen routing.
+    // Clear mode restores payload bitrate under the shared wire budget before
+    // recovering frame rate, in steps after each five-second healthy interval.
     let recovered = wait_stats(
         &stats,
         |s| {
-            s["appliedFps"].as_u64().is_some_and(|fps| fps >= 20)
-                && s["lossPermille"] == 0
+            s["lossPermille"] == 0
                 && s["appliedBitrateKbps"]
                     .as_u64()
                     .is_some_and(|kbps| kbps > during_loss)
@@ -209,8 +211,8 @@ async fn actual_udp_loss_reduces_bitrate_then_fps_and_recovers_without_reconnect
     );
     wait_stats(
         &stats,
-        |s| s["appliedFps"] == 30 && s["appliedBitrateKbps"] == 4000,
-        Duration::from_secs(90),
+        |s| s["appliedFps"] == 30 && s["appliedBitrateKbps"] == (4000 - 192) * 1000 / 1300,
+        Duration::from_secs(180),
     )
     .await;
     assert_eq!(server.active_sessions().len(), 1);

@@ -107,22 +107,23 @@ async fn measure(loss: Loss, enabled: bool) -> Outcome {
                     s.packets += 1;
                     s.dropped += u64::from(drop);
                     s.bytes += len as u64 + 28;
-                    let packet = &bytes[..len];
-                    let original =
-                        if len > vnt_net::fec::HEADER + 2 && packet[10] == vnt_net::fec::FLAG {
-                            if packet[33] < packet[34] {
-                                let n = u16::from_be_bytes(
-                                    packet[vnt_net::fec::HEADER..vnt_net::fec::HEADER + 2]
-                                        .try_into()
-                                        .unwrap(),
-                                ) as usize;
-                                packet.get(vnt_net::fec::HEADER + 2..vnt_net::fec::HEADER + 2 + n)
-                            } else {
-                                None
-                            }
+                    let (_, packet) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
+                    let original = if packet.len() > vnt_net::fec::HEADER + 2
+                        && packet[10] == vnt_net::fec::FLAG
+                    {
+                        if packet[33] < packet[34] {
+                            let n = u16::from_be_bytes(
+                                packet[vnt_net::fec::HEADER..vnt_net::fec::HEADER + 2]
+                                    .try_into()
+                                    .unwrap(),
+                            ) as usize;
+                            packet.get(vnt_net::fec::HEADER + 2..vnt_net::fec::HEADER + 2 + n)
                         } else {
-                            Some(packet)
-                        };
+                            None
+                        }
+                    } else {
+                        Some(packet)
+                    };
                     if drop {
                         if let Some(frame) =
                             original.and_then(|p| vnt_proto::audio::decode_datagram(p, 7))

@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick, ref } from 'vue';
 import { api, type ScreenInputTarget } from '../services/api';
 import { useScreenVisibility } from './useScreenVisibility';
+import { configureRemoteAdapters } from '../services/remote';
+import { desktopSession, desktopDisplay } from '../services/remote-desktop';
+configureRemoteAdapters(desktopSession, desktopDisplay);
 
 vi.mock('../services/api', () => ({ api: { clientViewScreen: vi.fn() } }));
 const target = (streamId: number, generation = 1): ScreenInputTarget => ({

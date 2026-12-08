@@ -46,6 +46,7 @@ struct Worker {
 }
 #[derive(Clone)]
 struct Binding {
+    input_moves: Option<tokio::sync::watch::Sender<Option<pb::ScreenPacket>>>,
     native: bool,
     token: Vec<u8>,
     ip: std::net::IpAddr,
@@ -134,6 +135,20 @@ impl Broker {
             loop {
                 let received = tokio::select! {_=udp_cancel.cancelled()=>break,v=udp_socket.recv_from(&mut buf)=>v};
                 let Ok((n, peer)) = received else { continue };
+                if let Some((id, token, packet)) = vnt_proto::input::decode_datagram(&buf[..n]) {
+                    let binding = map.lock().unwrap().get(&id).cloned();
+                    if let Some(b) = binding {
+                        if b.token == token
+                            && b.ip == peer.ip()
+                            && *b.target.read().await == Some(peer)
+                        {
+                            if let Some(moves) = b.input_moves {
+                                vnt_net::input::publish(&moves, packet);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some((id, token)) = vnt_proto::control::decode_udp_bind_frame(&buf[..n]) else {
                     continue;
                 };
@@ -1125,6 +1140,7 @@ async fn session(
             let id = u32::from_le_bytes(b).max(1);
             if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(id) {
                 entry.insert(Binding {
+                    input_moves: None,
                     native: hello.transport == 1,
                     token: token.clone(),
                     ip: peer.ip(),
@@ -1140,6 +1156,7 @@ async fn session(
         bindings,
     };
     welcome.session_id = id;
+    let _wire_budget = vnt_net::transport::SessionBudget::new(&udp, id)?;
     welcome.bind_token = if transport != vnt_proto::Transport::Tcp {
         token
     } else {
@@ -1255,6 +1272,11 @@ async fn session(
                 let Some(msg) = msg? else { break };
                 last_activity = std::time::Instant::now();
                 match msg {
+                    ControlMessage::ClockSync(p) => {
+                        if let Some(reply)=vnt_proto::timing::reply(&p,id){
+                            send(&mut remote,&ControlMessage::ClockSync(reply)).await?;
+                        }
+                    }
                     ControlMessage::Ping(p) => {
                         send(
                             &mut remote,
@@ -1288,7 +1310,7 @@ async fn session(
                         }
                         if state.kind == 0 && !state.available {
                             if let Some(w) = media.as_mut() {
-                                send(&mut w.channel, &ControlMessage::ResetInput(pb::ResetInput {})).await?;
+                                send(&mut w.channel, &ControlMessage::ResetInput(pb::ResetInput::default())).await?;
                             }
                         }
                         if state.kind == 0 || state.kind == 1 {
@@ -1365,8 +1387,17 @@ async fn session(
                     ControlMessage::VideoNack(nack) => {
                         if nack.stream_id == 0 { if let Some(repair) = &video_repair { repair.request(nack); } }
                     }
+                    ControlMessage::TransportFeedback(report) => {
+                        if report.session_id==id {
+                            if let Some(addr)=*target.read().await {
+                                if let Some(budget)=vnt_net::transport::feedback(&udp,addr,&report){
+                                    if let Some(w)=media.as_mut(){send(&mut w.channel,&ControlMessage::TransportEstimate(pb::TransportEstimate{video_kbps:budget})).await?;}
+                                }
+                            }
+                        }
+                    }
                     ControlMessage::ResetInput(reset) => {
-                        if let Some(u)=user.as_mut(){let _=send(&mut u.channel,&ControlMessage::ResetInput(reset.clone())).await;}
+                        if let Some(u)=user.as_mut(){let _=send(&mut u.channel,&ControlMessage::ResetInput(reset)).await;}
                         if let Some(w)=media.as_mut(){send(&mut w.channel,&ControlMessage::ResetInput(reset)).await?;}
                     }
                     ControlMessage::ScreenThrottle(state) => {
@@ -1516,7 +1547,7 @@ async fn session(
                             let frame_seq = seq;
                             seq = seq.wrapping_add(1);
                             if !udp_video.as_ref().unwrap().try_send(
-                                frame, addr, frame_seq, video_bitrate_kbps.saturating_mul(2),
+                                frame, addr, frame_seq, video_bitrate_kbps,
                             ) {
                                 video_recovery.dropped();
                                 video_send_drops += 1;
@@ -1527,6 +1558,8 @@ async fn session(
                             }
                         }
                     }
+                    Ok(Some(ControlMessage::CursorUpdate(cursor))) => {send(&mut remote,&ControlMessage::CursorUpdate(cursor)).await?;}
+                    Ok(Some(ControlMessage::InputExecution(ack))) => {send(&mut remote,&ControlMessage::InputExecution(ack)).await?;}
                     Ok(Some(ControlMessage::CursorPosition(cursor))) => {send(&mut remote,&ControlMessage::CursorPosition(cursor)).await?;}
                     Ok(Some(ControlMessage::StopVideo(stop))) => {
                         send(&mut remote,&ControlMessage::StopVideo(stop)).await?;
@@ -1897,6 +1930,7 @@ fn serve_screens(
         ));
         let mut token = vec![0; 16];
         getrandom::fill(&mut token).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (input_moves, moves) = tokio::sync::watch::channel(None);
         let id = {
             let mut map = bindings.lock().unwrap();
             loop {
@@ -1905,6 +1939,7 @@ fn serve_screens(
                 let id = u32::from_be_bytes(b).max(1);
                 if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
                     e.insert(Binding {
+                        input_moves: Some(input_moves.clone()),
                         native: hello.transport == 1,
                         token: token.clone(),
                         ip: peer.ip(),
@@ -1922,11 +1957,23 @@ fn serve_screens(
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.send(ControlMessage::Welcome(pb::Welcome {
             system: vnt_proto::system::local() as i32,
-            bind_token: token,
+            bind_token: token.clone(),
             ..Default::default()
         }))
         .await?;
         let open_udp = udp.clone();
+        let _pointer_task = if matches!(hello.transport, 3 | 4) {
+            Some(crate::server::AbortTask(vnt_net::input::receive(
+                udp.clone(),
+                id,
+                token,
+                peer,
+                cancel.clone(),
+                input_moves,
+            )))
+        } else {
+            None
+        };
         let open_cancel = cancel.clone();
         let open: crate::screens::Open = Arc::new(move |cfg, hello| {
             let udp = open_udp.clone();
@@ -1973,6 +2020,7 @@ fn serve_screens(
                 });
         });
         let transport = crate::screens::Transport {
+            moves: Some(moves),
             session_id: id,
             udp: (hello.transport != 2).then_some(udp),
             peer: target,

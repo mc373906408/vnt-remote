@@ -212,6 +212,7 @@ impl MediaSink for Sink {
                 keyframe,
                 pts_ms,
                 data,
+                ..
             } => {
                 if !s.visible
                     || s.window.is_none()

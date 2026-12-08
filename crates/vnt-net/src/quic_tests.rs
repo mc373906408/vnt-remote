@@ -136,6 +136,78 @@ fn deterministic_password_keys_and_public_key_pinning() {
 }
 
 #[tokio::test]
+async fn pointer_datagrams_and_reliable_edges_preserve_order_over_quic_and_native_udp() {
+    let mut h = harness("input-order-test").await;
+    let (mut client, media, mut server) = pair(&mut h, 7).await;
+    let mut sender = vnt_proto::input::Sender::default();
+    let mut receiver = vnt_proto::input::Receiver::default();
+    let mut wrap = |ev| {
+        let Msg::ScreenPacket(mut p) = vnt_proto::screen::wrap(
+            1,
+            2,
+            Msg::InputEvent(pb::InputEvent {
+                ev: Some(ev),
+                order: None,
+            }),
+        ) else {
+            unreachable!()
+        };
+        p.revision = 3;
+        let mut message = Msg::ScreenPacket(p);
+        sender.stamp(&mut message);
+        message
+    };
+    let movement = |x| pb::input_event::Ev::MouseMove(pb::MouseMove { x, y: 0.5 });
+    // Lose the first move. The reliable button still carries its location.
+    let _lost = wrap(movement(0.1));
+    let press = wrap(pb::input_event::Ev::MouseButton(pb::MouseButtonEvent {
+        button: 1,
+        down: true,
+    }));
+    let future = wrap(movement(0.9));
+    let Msg::ScreenPacket(p) = &future else {
+        unreachable!()
+    };
+    let data = vnt_proto::input::encode_datagram(7, &[1; 16], p).unwrap();
+    media.send_to(&data, h.address).await.unwrap();
+    let mut bytes = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.media.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, _, p) = vnt_proto::input::decode_datagram(&bytes[..n]).unwrap();
+    assert!(receiver
+        .accept(vnt_proto::input::event(&Msg::ScreenPacket(p)).unwrap())
+        .is_empty());
+    client.send(&press).await.unwrap();
+    let received = next(&mut server.channel, |m| matches!(m, Msg::ScreenPacket(_))).await;
+    let ready = receiver.accept(vnt_proto::input::event(&received).unwrap());
+    assert_eq!(ready.len(), 3);
+    assert_eq!(ready[0].ev, Some(movement(0.1)));
+    assert!(matches!(
+        ready[1].ev,
+        Some(pb::input_event::Ev::MouseButton(pb::MouseButtonEvent {
+            down: true,
+            ..
+        }))
+    ));
+    assert_eq!(ready[2].ev, Some(movement(0.9)));
+    // The shared UDP/QUIC listener must identify type 101 as authenticated
+    // native traffic instead of feeding it into the QUIC handshake parser.
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.send_to(&data, h.address).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), h.native.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..n], data.as_slice());
+    let (_, _, p) = vnt_proto::input::decode_datagram(&bytes[..n]).unwrap();
+    assert!(receiver
+        .accept(vnt_proto::input::event(&Msg::ScreenPacket(p)).unwrap())
+        .is_empty());
+}
+
+#[tokio::test]
 async fn native_udp_quic_and_multiple_same_ip_sessions_share_the_port() {
     let mut h = harness("test").await;
     let tcp = tokio::net::TcpListener::bind(h.address).await.unwrap();
@@ -463,6 +535,19 @@ async fn fec_recovers_a_missing_video_fragment_over_quic_datagrams() {
     let mut packets = fec.video(7, Default::default(), packets);
     assert!(packets.len() > originals, "test requires parity");
     packets.remove(3);
+    let packets: Vec<_> = packets
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            vnt_proto::transport::Header {
+                session: 7,
+                epoch: 1,
+                id: i as u64 + 1,
+                sent_us: 0,
+            }
+            .wrap(&p)
+        })
+        .collect();
     // Reverse arrival order, duplicate one packet, and retain a missing original.
     server
         .media
@@ -496,6 +581,7 @@ async fn existing_input_clipboard_and_file_messages_use_reliable_lanes() {
     let (mut client, _media, mut server) = pair(&mut h, 7).await;
     for message in [
         Msg::InputEvent(pb::InputEvent {
+            order: None,
             ev: Some(pb::input_event::Ev::Key(pb::KeyEvent {
                 scancode: 30,
                 extended: false,
@@ -503,6 +589,7 @@ async fn existing_input_clipboard_and_file_messages_use_reliable_lanes() {
             })),
         }),
         Msg::InputEvent(pb::InputEvent {
+            order: None,
             ev: Some(pb::input_event::Ev::MouseMove(pb::MouseMove {
                 x: 0.2,
                 y: 0.7,

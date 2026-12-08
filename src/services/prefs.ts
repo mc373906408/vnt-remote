@@ -1,4 +1,32 @@
 import { validResolution, SCREEN_RESOLUTION } from './resolution';
+export function loadQualityModePref(): 'smooth' | 'clear' {
+  try {
+    return localStorage.getItem('vnt.qualityMode') === 'clear' ? 'clear' : 'smooth';
+  } catch {
+    return 'smooth';
+  }
+}
+export function saveQualityModePref(mode: 'smooth' | 'clear') {
+  try {
+    localStorage.setItem('vnt.qualityMode', mode);
+  } catch {
+    /* 本次生效 */
+  }
+}
+export function loadMouseModePref(): 'absolute' | 'relative' {
+  try {
+    return localStorage.getItem('vnt.mouseMode') === 'relative' ? 'relative' : 'absolute';
+  } catch {
+    return 'absolute';
+  }
+}
+export function saveMouseModePref(mode: 'absolute' | 'relative') {
+  try {
+    localStorage.setItem('vnt.mouseMode', mode);
+  } catch {
+    /* 本次生效 */
+  }
+}
 // 主控端全局偏好：主窗口（Home）写 localStorage，控制窗口（同源）
 // 建立会话时读取，与 services/codec.ts 的硬件解码偏好同一套路。
 

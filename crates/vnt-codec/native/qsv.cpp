@@ -1,0 +1,146 @@
+#include "encoder.hpp"
+#include <vpl/mfxdispatcher.h>
+#include <vpl/mfxvideo.h>
+namespace {
+void check(mfxStatus status,const char *operation) {if(status<0)throw std::runtime_error(std::string(operation)+": "+std::to_string(status));}
+struct Surface {
+    ComPtr<ID3D11Texture2D> texture,staging;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D11_MAPPED_SUBRESOURCE mapped={};
+};
+struct Allocator {
+    ComPtr<ID3D11Device> device;
+    mfxFrameAllocator callbacks={};
+    explicit Allocator(ID3D11Device *d):device(d) {
+        callbacks.pthis=this;callbacks.Alloc=alloc;callbacks.Free=release;callbacks.Lock=lock;callbacks.Unlock=unlock;callbacks.GetHDL=handle;
+    }
+    static mfxStatus MFX_CDECL alloc(mfxHDL opaque,mfxFrameAllocRequest *request,mfxFrameAllocResponse *response) {
+        auto self=static_cast<Allocator *>(opaque);
+        if(request->Info.FourCC!=MFX_FOURCC_NV12 || request->NumFrameSuggested>128)return MFX_ERR_UNSUPPORTED;
+        *response={};
+        try {
+            response->mids=new mfxMemId[request->NumFrameSuggested]{};
+            response->AllocId=request->AllocId;
+            for(unsigned i=0;i<request->NumFrameSuggested;++i) {
+                auto surface=std::make_unique<Surface>();
+                D3D11_TEXTURE2D_DESC desc={};desc.Width=request->Info.Width;desc.Height=request->Info.Height;desc.MipLevels=1;desc.ArraySize=1;desc.Format=DXGI_FORMAT_NV12;desc.SampleDesc.Count=1;
+                desc.BindFlags=D3D11_BIND_DECODER;
+                hr(self->device->CreateTexture2D(&desc,nullptr,&surface->texture));
+                self->device->GetImmediateContext(&surface->context);
+                response->mids[i]=surface.release(); ++response->NumFrameActual;
+            }
+            return MFX_ERR_NONE;
+        }catch(...){release(opaque,response);return MFX_ERR_MEMORY_ALLOC;}
+    }
+    static mfxStatus MFX_CDECL release(mfxHDL,mfxFrameAllocResponse *r) {
+        if(r){for(unsigned i=0;i<r->NumFrameActual;++i)delete static_cast<Surface *>(r->mids[i]);delete[] r->mids;*r={};}return MFX_ERR_NONE;
+    }
+    static mfxStatus MFX_CDECL handle(mfxHDL,mfxMemId mid,mfxHDL *out) {
+        if(!mid||!out)return MFX_ERR_NULL_PTR;
+        auto pair=reinterpret_cast<mfxHDLPair *>(out);
+        pair->first=static_cast<Surface *>(mid)->texture.Get();pair->second=nullptr;
+        return MFX_ERR_NONE;
+    }
+    static mfxStatus MFX_CDECL lock(mfxHDL,mfxMemId mid,mfxFrameData *out) {
+        if(!mid||!out)return MFX_ERR_NULL_PTR;
+        auto s=static_cast<Surface *>(mid);
+        try {
+            D3D11_TEXTURE2D_DESC d={};s->texture->GetDesc(&d);
+            if(!s->staging){ComPtr<ID3D11Device> device;s->texture->GetDevice(&device);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.MiscFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ|D3D11_CPU_ACCESS_WRITE;hr(device->CreateTexture2D(&d,nullptr,&s->staging));}
+            s->context->CopyResource(s->staging.Get(),s->texture.Get());
+            hr(s->context->Map(s->staging.Get(),0,D3D11_MAP_READ_WRITE,0,&s->mapped));
+            out->PitchLow=mfxU16(s->mapped.RowPitch);out->PitchHigh=mfxU16(s->mapped.RowPitch>>16);
+            out->Y=static_cast<mfxU8 *>(s->mapped.pData);out->UV=out->Y+s->mapped.RowPitch*d.Height;
+            return MFX_ERR_NONE;
+        }catch(...){return MFX_ERR_LOCK_MEMORY;}
+    }
+    static mfxStatus MFX_CDECL unlock(mfxHDL,mfxMemId mid,mfxFrameData *out) {
+        if(!mid)return MFX_ERR_NULL_PTR;auto s=static_cast<Surface *>(mid);
+        if(s->mapped.pData){s->context->Unmap(s->staging.Get(),0);s->context->CopyResource(s->texture.Get(),s->staging.Get());s->mapped={};}
+        if(out){out->Y=nullptr;out->UV=nullptr;out->Pitch=0;}return MFX_ERR_NONE;
+    }
+};
+struct Qsv:Backend {
+    mfxLoader loader=nullptr;mfxSession session=nullptr;
+    Allocator allocator;
+    mfxVideoParam params={};mfxExtCodingOption option={};mfxExtCodingOption2 option2={};mfxExtVideoSignalInfo signal={};
+    mfxExtBuffer *extensions[3]={};
+    std::vector<uint8_t> output;
+    explicit Qsv(ID3D11Device *device,const Params &p,int codec):allocator(device),output(8*1024*1024) {
+        try {
+            loader=MFXLoad();if(!loader)throw std::runtime_error("VPL dispatcher unavailable");
+            auto filter=[&](const char *key,mfxU32 value){auto c=MFXCreateConfig(loader);mfxVariant v={};v.Type=MFX_VARIANT_TYPE_U32;v.Data.U32=value;check(MFXSetConfigFilterProperty(c,reinterpret_cast<const mfxU8 *>(key),v),key);};
+            filter("mfxImplDescription.Impl",MFX_IMPL_TYPE_HARDWARE);
+            filter("mfxImplDescription.AccelerationMode",MFX_ACCEL_MODE_VIA_D3D11);
+            ComPtr<IDXGIDevice> dxgi;hr(device->QueryInterface(IID_PPV_ARGS(&dxgi)));
+            ComPtr<IDXGIAdapter> selected;hr(dxgi->GetAdapter(&selected));DXGI_ADAPTER_DESC selected_desc={};hr(selected->GetDesc(&selected_desc));
+            ComPtr<IDXGIFactory1> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+            bool matched=false;
+            for(UINT index=0;;++index) {
+                ComPtr<IDXGIAdapter1> adapter;if(factory->EnumAdapters1(index,&adapter)==DXGI_ERROR_NOT_FOUND)break;
+                DXGI_ADAPTER_DESC1 desc={};hr(adapter->GetDesc1(&desc));
+                if(desc.AdapterLuid.HighPart==selected_desc.AdapterLuid.HighPart && desc.AdapterLuid.LowPart==selected_desc.AdapterLuid.LowPart) {
+                    filter("DXGIAdapterIndex",index);matched=true;break;
+                }
+            }
+            if(!matched)throw std::runtime_error("Capture adapter is absent from DXGI enumeration");
+            // No API 2.x minimum: UHD 630 uses the Media SDK runtime via VPL.
+            check(MFXCreateSession(loader,0,&session),"VPL create hardware session");
+            check(MFXVideoCORE_SetHandle(session,MFX_HANDLE_D3D11_DEVICE,device),"QSV D3D11 device");
+            check(MFXVideoCORE_SetFrameAllocator(session,&allocator.callbacks),"QSV allocator");
+            params.AsyncDepth=1;params.IOPattern=MFX_IOPATTERN_IN_VIDEO_MEMORY;
+            params.mfx.CodecId=codec==1?MFX_CODEC_AVC:codec==2?MFX_CODEC_HEVC:MFX_CODEC_AV1;
+            params.mfx.TargetUsage=p.quality==0?MFX_TARGETUSAGE_BEST_SPEED:MFX_TARGETUSAGE_BALANCED;
+            params.mfx.RateControlMethod=MFX_RATECONTROL_CBR;
+            if(p.kbps>65535)throw std::runtime_error("QSV bitrate requires BRC multiplier; use another backend");
+            params.mfx.TargetKbps=mfxU16(p.kbps);params.mfx.MaxKbps=params.mfx.TargetKbps;
+            params.mfx.BufferSizeInKB=mfxU16(std::max(1u,p.kbps/(8*p.fps)));
+            params.mfx.InitialDelayInKB=params.mfx.BufferSizeInKB;
+            params.mfx.GopPicSize=mfxU16(p.gop);params.mfx.GopRefDist=1;params.mfx.NumRefFrame=1;params.mfx.IdrInterval=0;
+            auto &f=params.mfx.FrameInfo;f.FourCC=MFX_FOURCC_NV12;f.ChromaFormat=MFX_CHROMAFORMAT_YUV420;f.PicStruct=MFX_PICSTRUCT_PROGRESSIVE;
+            f.Width=mfxU16((p.width+15)&~15);f.Height=mfxU16((p.height+15)&~15);f.CropW=mfxU16(p.width);f.CropH=mfxU16(p.height);f.FrameRateExtN=p.fps;f.FrameRateExtD=1;
+            option.Header={MFX_EXTBUFF_CODING_OPTION,sizeof(option)};option.CAVLC=MFX_CODINGOPTION_OFF;option.MaxDecFrameBuffering=1;
+            option2.Header={MFX_EXTBUFF_CODING_OPTION2,sizeof(option2)};option2.LookAheadDepth=0;option2.ExtBRC=MFX_CODINGOPTION_OFF;
+            signal.Header={MFX_EXTBUFF_VIDEO_SIGNAL_INFO,sizeof(signal)};signal.ColourDescriptionPresent=1;signal.ColourPrimaries=1;signal.TransferCharacteristics=1;signal.MatrixCoefficients=1;signal.VideoFullRange=0;
+            extensions[0]=&option.Header;extensions[1]=&option2.Header;extensions[2]=&signal.Header;params.ExtParam=extensions;params.NumExtParam=3;
+            check(MFXVideoENCODE_Init(session,&params),"QSV encoder init");
+            check(MFXVideoENCODE_GetVideoParam(session,&params),"QSV effective parameters");
+            if(params.mfx.GopRefDist!=1 || params.AsyncDepth!=1 || params.mfx.RateControlMethod!=MFX_RATECONTROL_CBR)throw std::runtime_error("QSV rejected low-latency parameters");
+        }catch(...){close();throw;}
+    }
+    void close(){if(session){MFXVideoENCODE_Close(session);MFXClose(session);session=nullptr;}if(loader){MFXUnload(loader);loader=nullptr;}}
+    ~Qsv(){close();}
+    bool bitrate(uint32_t kbps) override {
+        if(kbps>65535)return false;
+        auto next=params;next.mfx.TargetKbps=mfxU16(kbps);next.mfx.MaxKbps=mfxU16(kbps);
+        next.mfx.BufferSizeInKB=mfxU16(std::max(1u,kbps/(8*params.mfx.FrameInfo.FrameRateExtN)));next.mfx.InitialDelayInKB=next.mfx.BufferSizeInKB;
+        auto status=MFXVideoENCODE_Reset(session,&next);
+        if(status!=MFX_ERR_NONE){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after rejected reset");return false;}
+        auto actual=next;check(MFXVideoENCODE_GetVideoParam(session,&actual),"QSV reconfigure readback");
+        if(actual.mfx.TargetKbps!=kbps){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after readback mismatch");return false;}
+        params=actual;return true;
+    }
+    Packet encode(ID3D11Texture2D *texture,uint64_t pts,bool key) override {
+        Surface input;input.texture=texture;
+        ComPtr<ID3D11Device> device;texture->GetDevice(&device);device->GetImmediateContext(&input.context);
+        mfxFrameSurface1 surface={};surface.Info=params.mfx.FrameInfo;surface.Data.MemId=&input;surface.Data.TimeStamp=pts*90;
+        mfxBitstream stream={};stream.Data=output.data();stream.MaxLength=mfxU32(output.size());
+        mfxEncodeCtrl ctrl={};if(key)ctrl.FrameType=MFX_FRAMETYPE_I|MFX_FRAMETYPE_IDR|MFX_FRAMETYPE_REF;
+        mfxSyncPoint sync=nullptr;auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+        try {
+        mfxStatus status;
+        do {status=MFXVideoENCODE_EncodeFrameAsync(session,&ctrl,&surface,&stream,&sync);if(status==MFX_WRN_DEVICE_BUSY)std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+        while(status==MFX_WRN_DEVICE_BUSY && std::chrono::steady_clock::now()<deadline);
+        check(status,"QSV submit");if(!sync)throw std::runtime_error("QSV buffered a frame in zero-delay mode");
+        status=MFXVideoCORE_SyncOperation(session,sync,1000);check(status,"QSV completion");if(status!=MFX_ERR_NONE)throw std::runtime_error("QSV completion timed out");
+        Packet packet;packet.pts=stream.TimeStamp/90;packet.key=(stream.FrameType & (MFX_FRAMETYPE_IDR|MFX_FRAMETYPE_I))!=0;
+        packet.bytes.assign(stream.Data+stream.DataOffset,stream.Data+stream.DataOffset+stream.DataLength);return packet;
+        }catch(...){
+            // The SDK may retain the submitted surface even after a timeout or
+            // MORE_DATA. Quiesce the session before stack storage is released.
+            close();throw;
+        }
+    }
+};
+}
+std::unique_ptr<Backend> qsv(ID3D11Device *device,const Params &p,int codec){return std::make_unique<Qsv>(device,p,codec);}

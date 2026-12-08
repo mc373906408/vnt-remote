@@ -19,7 +19,7 @@ use vnt_proto::udp::{
 /// 单次 recv 缓冲：协议内数据报不会超过 `FRAG_HEADER_LEN + DEFAULT_MTU`
 /// （发送侧按 DEFAULT_MTU 分片，音频/绑定帧更小）。不按 64KB 巨帧预留：
 /// 超限的杂包被截断后解析失败即忽略，不影响协议路径。
-const MAX_PACKET: usize = FRAG_HEADER_LEN + DEFAULT_MTU + 8;
+const MAX_PACKET: usize = FRAG_HEADER_LEN + DEFAULT_MTU + 8 + vnt_proto::transport::HEADER;
 // Routed video follows the base header with u32 stream_id + u32 generation.
 // Bit one belongs to audio; bit two identifies this eight-byte extension.
 const FLAG_SCREEN: u8 = 0x04;
@@ -45,12 +45,11 @@ pub fn configure_video_send_socket(socket: &UdpSocket) -> io::Result<()> {
 /// Bounded packet bursts, with a byte-rate deadline carried across frame boundaries.
 /// This is a peak-rate limiter; link feedback still controls the encoder bitrate.
 pub struct UdpFrameSender {
+    connection: Option<Arc<crate::transport::Connection>>,
     _timer: crate::timing::TimerResolution,
     packet: Vec<u8>,
     repair: Option<crate::repair::VideoRepair>,
     fec: Option<crate::fec::Sender>,
-    next_batch: tokio::time::Instant,
-    batch_bytes: usize,
 }
 
 /// Allocate only when a frame starts sending. A partial/failed send consumes a
@@ -77,12 +76,11 @@ fn send_burst_budget(peak_kbps: u32) -> usize {
 impl Default for UdpFrameSender {
     fn default() -> Self {
         Self {
+            connection: None,
             _timer: crate::timing::TimerResolution::acquire(),
             fec: None,
             repair: None,
             packet: Vec::with_capacity(FRAG_HEADER_LEN + DEFAULT_MTU),
-            next_batch: tokio::time::Instant::now(),
-            batch_bytes: 0,
         }
     }
 }
@@ -217,14 +215,21 @@ impl UdpFrameSender {
         // Keep inter-burst gaps below the receiver's 20 ms quiet deadline, even
         // at low adaptive bitrates. Shrink fragments when one MTU takes >4 ms.
         let peak_kbps = peak_kbps.max(100);
+        self.connection = Some(crate::transport::connection(
+            socket, target, session_id, peak_kbps,
+        )?);
         let wire_budget = (peak_kbps as usize / 2).max(127); // four ms of link bytes
         let minimum_mtu = data.len().div_ceil(vnt_proto::udp::MAX_FRAGS).max(64);
         let mtu = mtu
-            .min(socket.packet_limit().saturating_sub(FRAG_HEADER_LEN + 8))
+            .min(
+                socket
+                    .packet_limit()
+                    .saturating_sub(FRAG_HEADER_LEN + 8 + vnt_proto::transport::HEADER),
+            )
             .clamp(64, DEFAULT_MTU)
             .min(
                 wire_budget
-                    .saturating_sub(FRAG_HEADER_LEN + 48)
+                    .saturating_sub(FRAG_HEADER_LEN + 48 + vnt_proto::transport::HEADER)
                     .max(minimum_mtu),
             );
         let burst_bytes = send_burst_budget(peak_kbps);
@@ -233,6 +238,11 @@ impl UdpFrameSender {
         } else {
             mtu
         };
+        let mut timed_metadata = metadata.cloned();
+        if let Some(t) = timed_metadata.as_mut().and_then(|d| d.timing.as_mut()) {
+            t.send_queue_us = vnt_proto::transport::now_us();
+        }
+        let metadata = timed_metadata.as_ref();
         let metadata_bytes = if let Some(d) = metadata {
             if !vnt_proto::recovery::valid_dependencies(d) {
                 return Err(io::Error::new(
@@ -318,24 +328,17 @@ impl UdpFrameSender {
         &mut self,
         socket: &UdpSocket,
         target: SocketAddr,
-        peak_kbps: u32,
-        burst_bytes: usize,
+        _peak_kbps: u32,
+        _burst_bytes: usize,
     ) -> io::Result<()> {
-        let now = tokio::time::Instant::now();
-        let credit =
-            Duration::from_secs_f64(burst_bytes as f64 * 8.0 / (peak_kbps as f64 * 1000.0));
-        self.next_batch = self.next_batch.max(now - credit);
-        let wire_bytes = self.packet.len() + 48;
-        if self.batch_bytes + wire_bytes > burst_bytes {
-            if let Some(repair) = &self.repair {
-                repair.pace(self.batch_bytes, peak_kbps).await;
-            }
-            tokio::time::sleep_until(self.next_batch).await;
-            self.batch_bytes = 0;
-        }
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| io::Error::other("media budget not initialized"))?;
+        let class = crate::transport::packet_class(&self.packet, false);
         match tokio::time::timeout(
             Duration::from_millis(100),
-            socket.send_to(&self.packet, target),
+            connection.send(socket, target, &self.packet, class),
         )
         .await
         {
@@ -353,9 +356,6 @@ impl UdpFrameSender {
                 };
             }
         }
-        self.next_batch +=
-            Duration::from_secs_f64(wire_bytes as f64 * 8.0 / (peak_kbps as f64 * 1000.0));
-        self.batch_bytes += wire_bytes;
         Ok(())
     }
 }
@@ -379,8 +379,10 @@ pub async fn send_audio(
     } else {
         vec![packet]
     };
+    let connection = crate::transport::connection(socket, target, session, 0)?;
     for packet in packets {
-        socket.send_to(&packet, target).await?;
+        let class = crate::transport::packet_class(&packet, true);
+        connection.send(socket, target, &packet, class).await?;
     }
     Ok(())
 }
@@ -443,13 +445,16 @@ impl UdpVideoSender {
     }
 }
 
+type TimedPacket = (Vec<u8>, Option<(u64, u64)>);
+
 /// 客户端视频接收器。
 pub struct UdpVideoReceiver {
+    arrivals: crate::transport::Arrivals,
     _timer: crate::timing::TimerResolution,
     recovery: vnt_proto::recovery::Receiver,
     recovery_tx: Option<tokio::sync::mpsc::Sender<vnt_proto::control::ControlMessage>>,
     fec: Option<crate::fec::Decoder>,
-    fec_ready: std::collections::VecDeque<Vec<u8>>,
+    fec_ready: std::collections::VecDeque<TimedPacket>,
     socket: Arc<UdpSocket>,
     traffic: TrafficCounters,
     reassembler: Reassembler,
@@ -462,6 +467,9 @@ pub struct UdpVideoReceiver {
 }
 
 impl UdpVideoReceiver {
+    pub fn input_socket(&self) -> (Arc<UdpSocket>, SocketAddr) {
+        (self.socket.clone(), self.server_addr)
+    }
     pub fn set_recovery_sender(
         &mut self,
         tx: tokio::sync::mpsc::Sender<vnt_proto::control::ControlMessage>,
@@ -483,6 +491,11 @@ impl UdpVideoReceiver {
         let now = std::time::Instant::now();
         self.recovery.advance(now);
         if let Some(tx) = &self.recovery_tx {
+            if let Some(report) = self.arrivals.report(now) {
+                let _ = tx.try_send(vnt_proto::control::ControlMessage::TransportFeedback(
+                    report,
+                ));
+            }
             for nack in self.recovery.nacks(now) {
                 let _ = tx.try_send(vnt_proto::control::ControlMessage::VideoNack(nack));
             }
@@ -514,6 +527,9 @@ impl UdpVideoReceiver {
         self.fec_ready.clear();
     }
     pub fn fec_reports(&mut self, stream: Option<u32>) -> Vec<vnt_proto::pb::FecFeedback> {
+        if let Some(fec) = &mut self.fec {
+            fec.expire(std::time::Instant::now());
+        }
         self.fec
             .as_mut()
             .map_or_else(Vec::new, |f| f.take_reports(stream))
@@ -536,6 +552,7 @@ impl UdpVideoReceiver {
     pub fn from_socket(socket: UdpSocket, server_addr: SocketAddr) -> io::Result<Self> {
         socket.configure_recv_buffer(VIDEO_SOCKET_BUFFER)?;
         Ok(Self {
+            arrivals: Default::default(),
             _timer: crate::timing::TimerResolution::acquire(),
             recovery: Default::default(),
             recovery_tx: None,
@@ -569,6 +586,7 @@ impl UdpVideoReceiver {
 
     /// Welcome 收到后设定会话 id。
     pub fn set_session(&mut self, session_id: u32) {
+        self.arrivals.reset(session_id);
         self.screens.clear();
         self.recovery.clear();
         if let Some(fec) = &mut self.fec {
@@ -677,9 +695,9 @@ impl UdpVideoReceiver {
             if let Some(fec) = &mut self.fec {
                 fec.expire(std::time::Instant::now());
             }
-            let len = if let Some(packet) = self.fec_ready.pop_front() {
+            let (len, packet_timing) = if let Some((packet, timing)) = self.fec_ready.pop_front() {
                 self.buf[..packet.len()].copy_from_slice(&packet);
-                packet.len()
+                (packet.len(), timing)
             } else {
                 let recv =
                     tokio::time::timeout(RECV_POLL, self.socket.recv_from(&mut self.buf)).await;
@@ -691,13 +709,41 @@ impl UdpVideoReceiver {
                     continue;
                 }
                 self.traffic.received(len);
+                let Some((header, _)) = vnt_proto::transport::Header::decode(&self.buf[..len])
+                else {
+                    continue;
+                };
+                if !self.arrivals.observe(header) {
+                    continue;
+                }
+                let packet_timing = Some((header.sent_us, vnt_proto::transport::now_us()));
+                self.buf.copy_within(vnt_proto::transport::HEADER..len, 0);
+                let len = len - vnt_proto::transport::HEADER;
                 if len > 10 && self.buf[10] & crate::fec::FLAG != 0 {
                     if let Some(fec) = &mut self.fec {
-                        self.fec_ready.extend(fec.push(
+                        let decoded = fec.push(
                             &self.buf[..len],
                             self.reassembler.session_id(),
                             std::time::Instant::now(),
-                        ));
+                        );
+                        // Only the systematic shard was sent at this stamp.
+                        // Parity recovery must not fabricate a network latency.
+                        let original = if len >= crate::fec::HEADER + 2
+                            && self.buf[33] < self.buf[34]
+                        {
+                            let start = crate::fec::HEADER;
+                            let size =
+                                u16::from_be_bytes([self.buf[start], self.buf[start + 1]]) as usize;
+                            self.buf.get(start + 2..start + 2 + size)
+                        } else {
+                            None
+                        };
+                        self.fec_ready.extend(decoded.into_iter().map(|packet| {
+                            let timing = (original == Some(packet.as_slice()))
+                                .then_some(packet_timing)
+                                .flatten();
+                            (packet, timing)
+                        }));
                     }
                     continue;
                 }
@@ -709,7 +755,7 @@ impl UdpVideoReceiver {
                 {
                     continue;
                 }
-                len
+                (len, packet_timing)
             };
             if self.buf[..len]
                 .get(10)
@@ -761,8 +807,14 @@ impl UdpVideoReceiver {
                         vnt_proto::recovery::Route::default()
                     };
                     if let Some((meta, data)) = vnt_proto::recovery::decode_dependencies(payload) {
-                        self.recovery
-                            .push(route, h, meta, data, std::time::Instant::now());
+                        self.recovery.push_timed(
+                            route,
+                            h,
+                            meta,
+                            data,
+                            std::time::Instant::now(),
+                            packet_timing,
+                        );
                     }
                 }
                 continue;
@@ -855,6 +907,13 @@ mod tests {
             )
             .unwrap();
             for packet in packets {
+                let packet = vnt_proto::transport::Header {
+                    session: 9,
+                    epoch: 1,
+                    id: sequence as u64 + 1,
+                    sent_us: 0,
+                }
+                .wrap(&packet);
                 server.send_to(&packet, peer).await.unwrap();
             }
             assert_eq!(receiver.recv_frame().await.unwrap().unwrap().data, data);
@@ -965,9 +1024,8 @@ mod tests {
             )
             .await
             .unwrap();
-        // Ten packets at 1463 wire bytes each: exactly 29.26 ms of debt,
-        // irrespective of the millisecond rounding of each Tokio sleep.
-        assert_eq!(sender.next_batch - started, Duration::from_micros(29_260));
+        // Includes the envelope and IP overhead, with only four ms credit.
+        assert!(tokio::time::Instant::now() - started >= Duration::from_millis(25));
         tokio::time::advance(Duration::from_secs(1)).await;
         let resumed = tokio::time::Instant::now();
         sender
@@ -984,8 +1042,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(sender.next_batch >= resumed + Duration::from_millis(25));
-        assert!(tokio::time::Instant::now() >= resumed + Duration::from_millis(20));
+        assert!(tokio::time::Instant::now() >= resumed + Duration::from_millis(25));
     }
 
     #[tokio::test]
@@ -1113,10 +1170,24 @@ mod tests {
             data: vec![42; 80],
         };
         let datagram = vnt_proto::audio::encode_datagram(7, &audio).unwrap();
-        tx.send_to(&datagram, target).await.unwrap();
+        let audio_wire = vnt_proto::transport::Header {
+            session: 7,
+            epoch: 1,
+            id: 1,
+            sent_us: 0,
+        }
+        .wrap(&datagram);
+        tx.send_to(&audio_wire, target).await.unwrap();
         let mut packets = Vec::new();
         fragment_frame(7, 0, true, 0, &[1; 30], 1400, &mut packets).unwrap();
-        tx.send_to(&packets[0], target).await.unwrap();
+        let video_wire = vnt_proto::transport::Header {
+            session: 7,
+            epoch: 1,
+            id: 2,
+            sent_us: 0,
+        }
+        .wrap(&packets[0]);
+        tx.send_to(&video_wire, target).await.unwrap();
         let video = tokio::time::timeout(Duration::from_secs(1), rx.recv_frame())
             .await
             .unwrap()
@@ -1127,7 +1198,7 @@ mod tests {
         assert_eq!(rx.stats.lost_frames, 0);
         assert_eq!(
             traffic.snapshot().1,
-            (datagram.len() + packets[0].len()) as u64
+            (audio_wire.len() + video_wire.len()) as u64
         );
     }
 
@@ -1207,7 +1278,8 @@ mod tests {
         let mut expected_received = 0;
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
         let packets = sender.send_frame(9, true, 111, &data).await.unwrap();
-        expected_received += (data.len() + packets * FRAG_HEADER_LEN) as u64;
+        expected_received +=
+            (data.len() + packets * (FRAG_HEADER_LEN + vnt_proto::transport::HEADER)) as u64;
         let frame = rx.recv_frame().await.unwrap().expect("应收到完整帧");
         assert!(frame.keyframe);
         assert_eq!(frame.pts_ms, 111);
@@ -1221,7 +1293,8 @@ mod tests {
                 .send_frame(9, false, 200 + k as u32, &d)
                 .await
                 .unwrap();
-            expected_received += (d.len() + packets * FRAG_HEADER_LEN) as u64;
+            expected_received +=
+                (d.len() + packets * (FRAG_HEADER_LEN + vnt_proto::transport::HEADER)) as u64;
             let f = rx.recv_frame().await.unwrap().expect("帧丢失");
             assert_eq!(f.data, d);
             assert_eq!(traffic.snapshot().1, expected_received);

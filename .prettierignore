@@ -6,3 +6,5 @@ src-tauri/gen
 package-lock.json
 Cargo.lock
 vendor
+.cache
+src-tauri/native-runtime

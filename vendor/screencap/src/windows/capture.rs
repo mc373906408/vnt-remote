@@ -24,16 +24,27 @@ pub struct ScreenGrabber {
 }
 
 impl ScreenGrabber {
-    fn from_monitor(monitor: &Monitor) -> io::Result<Self> {
-        if let Ok(grabber) = graphics_capture::ScreenGrabber::new(monitor) {
-            return Ok(Self {
-                backend: CaptureBackend::Graphics(grabber),
-            });
+    pub fn cursor_embedded(&self)->bool {
+        match &self.backend {CaptureBackend::Graphics(g)=>g.cursor_embedded(),CaptureBackend::Dxgi(g)=>g.cursor_embedded(),CaptureBackend::Gdi(_)=>false}
+    }
+    /// GPU-capable backends return an immutable texture; GDI requests CPU fallback.
+    pub fn next_native_frame(&mut self) -> io::Result<Option<std::sync::Arc<super::NativeFrame>>> {
+        match &mut self.backend {
+            CaptureBackend::Graphics(g) => g.next_native_frame().map(Some),
+            CaptureBackend::Dxgi(g) => g.next_native_frame().map(Some),
+            CaptureBackend::Gdi(_) => Ok(None),
         }
-
+    }
+    fn from_monitor(monitor: &Monitor) -> io::Result<Self> {
         if let Ok(grabber) = dxgi::ScreenGrabber::new(monitor) {
             return Ok(Self {
                 backend: CaptureBackend::Dxgi(grabber),
+            });
+        }
+
+        if let Ok(grabber) = graphics_capture::ScreenGrabber::new(monitor) {
+            return Ok(Self {
+                backend: CaptureBackend::Graphics(grabber),
             });
         }
 

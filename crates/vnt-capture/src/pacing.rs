@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct FramePacer {
     fps: u32,
     deadline: Option<Instant>,
+    #[cfg(windows)]
+    timer: Timer,
 }
 impl FramePacer {
     fn advance(&mut self, fps: u32, started: Instant, now: Instant) -> Instant {
@@ -34,8 +36,83 @@ impl FramePacer {
         let next = self.advance(fps, started, Instant::now());
         let wait = next.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
+            #[cfg(windows)]
+            if tx.source().wait_precise(wait, &self.timer) {
+                return;
+            }
             tx.source().wait(wait);
         }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct Event(isize);
+#[cfg(windows)]
+impl Event {
+    pub fn new() -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        unsafe {
+            CreateEventW(None, true, false, None)
+                .ok()
+                .map(|h| Self(h.0 as isize))
+        }
+    }
+    pub fn handle(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut _)
+    }
+    pub fn signal(&self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(self.handle());
+        }
+    }
+    pub fn reset(&self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ResetEvent(self.handle());
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct Timer(Option<Event>);
+#[cfg(windows)]
+impl Default for Timer {
+    fn default() -> Self {
+        use windows::Win32::System::Threading::*;
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .or_else(|_| CreateWaitableTimerExW(None, None, Default::default(), TIMER_ALL_ACCESS.0))
+        };
+        Self(timer.ok().map(|h| Event(h.0 as isize)))
+    }
+}
+#[cfg(windows)]
+impl Timer {
+    pub fn wait(&self, event: &Event, duration: Duration) -> bool {
+        use windows::Win32::System::Threading::*;
+        let Some(timer) = &self.0 else {
+            return false;
+        };
+        let due = -(duration.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64).max(1);
+        unsafe {
+            if SetWaitableTimerEx(timer.handle(), &due, 0, None, None, None, 0).is_err() {
+                return false;
+            }
+            WaitForMultipleObjects(&[event.handle(), timer.handle()], false, INFINITE);
+        }
+        true
     }
 }
 

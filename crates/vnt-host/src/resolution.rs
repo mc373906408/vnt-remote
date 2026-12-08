@@ -44,16 +44,19 @@ impl Scaler {
             ..Default::default()
         }
     }
-    pub fn process<'a>(&'a mut self, frame: &'a CapturedFrame) -> &'a CapturedFrame {
+    pub fn process<'a>(
+        &'a mut self,
+        frame: &'a CapturedFrame,
+    ) -> Result<&'a CapturedFrame, vnt_capture::CaptureError> {
         let Some(target) = self.target else {
-            return frame;
+            return Ok(frame);
         };
         let (width, height) = dimensions(frame.width, frame.height, target);
         if (width, height) == (frame.width, frame.height) {
             self.output = None;
             self.xs.clear();
             self.ys.clear();
-            return frame;
+            return Ok(frame);
         }
         if self.source != (frame.width, frame.height)
             || self.output.as_ref().map(|f| (f.width, f.height)) != Some((width, height))
@@ -62,8 +65,11 @@ impl Scaler {
             self.xs = axis(frame.width, width);
             self.ys = axis(frame.height, height);
             let output = self.output.get_or_insert_with(|| CapturedFrame {
+                #[cfg(any(windows, target_os = "macos"))]
+                native: None,
                 source_monitor: None,
                 desktop_generation: 0,
+                cursor_embedded: frame.cursor_embedded,
                 captured_at: frame.captured_at,
                 width,
                 height,
@@ -80,14 +86,15 @@ impl Scaler {
             output.bgra.resize(width as usize * height as usize * 4, 0);
         }
         let out = self.output.as_mut().unwrap();
+        let pixels = frame.pixels()?;
         let stride = frame.width as usize * 4;
         for (y, &(y0, y1, wy)) in self.ys.iter().enumerate() {
             for (x, &(x0, x1, wx)) in self.xs.iter().enumerate() {
                 for c in 0..4 {
-                    let a = frame.bgra[y0 * stride + x0 * 4 + c] as u32;
-                    let b = frame.bgra[y0 * stride + x1 * 4 + c] as u32;
-                    let d = frame.bgra[y1 * stride + x0 * 4 + c] as u32;
-                    let e = frame.bgra[y1 * stride + x1 * 4 + c] as u32;
+                    let a = pixels[y0 * stride + x0 * 4 + c] as u32;
+                    let b = pixels[y0 * stride + x1 * 4 + c] as u32;
+                    let d = pixels[y1 * stride + x0 * 4 + c] as u32;
+                    let e = pixels[y1 * stride + x1 * 4 + c] as u32;
                     out.bgra[(y * width as usize + x) * 4 + c] =
                         (((a * (256 - wx) + b * wx) * (256 - wy)
                             + (d * (256 - wx) + e * wx) * wy
@@ -101,7 +108,7 @@ impl Scaler {
         out.pts_ms = frame.pts_ms;
         out.captured_at = frame.captured_at;
         out.capture_ms = frame.capture_ms;
-        out
+        Ok(out)
     }
 }
 
@@ -121,8 +128,11 @@ mod tests {
     #[test]
     fn bilinear_scaling_preserves_source_and_reuses_storage() {
         let frame = CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: 0,
+            cursor_embedded: false,
             captured_at: std::time::Instant::now(),
             width: 4,
             height: 2,
@@ -135,14 +145,14 @@ mod tests {
             target: Some((2, 2)),
             ..Default::default()
         };
-        let out = scaler.process(&frame);
+        let out = scaler.process(&frame).unwrap();
         assert_eq!((out.width, out.height), (2, 2));
         assert_eq!(&out.bgra[..4], &[10, 10, 10, 255]);
         assert_eq!(out.pts_ms, 99);
         let address = out.bgra.as_ptr();
-        assert_eq!(address, scaler.process(&frame).bgra.as_ptr());
+        assert_eq!(address, scaler.process(&frame).unwrap().bgra.as_ptr());
         assert_eq!(frame.bgra, original);
         let mut untouched = Scaler::default();
-        assert!(std::ptr::eq(untouched.process(&frame), &frame));
+        assert!(std::ptr::eq(untouched.process(&frame).unwrap(), &frame));
     }
 }

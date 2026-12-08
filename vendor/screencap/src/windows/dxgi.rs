@@ -15,6 +15,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 pub struct ScreenGrabber {
+    cursor_embedded:bool,
+    native: super::native::NativePool,
     duplication: IDXGIOutputDuplication,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -70,10 +72,12 @@ impl ScreenGrabber {
 
             let duplication = output.DuplicateOutput(&device)?;
             Ok(Self {
+                cursor_embedded:true,
                 duplication,
                 device,
                 context,
                 staging: None,
+                native: Default::default(),
                 staging_key: (0, 0, 0),
             })
         }
@@ -93,6 +97,9 @@ impl ScreenGrabber {
                 return Err(error.into());
             }
             let guard = DxgiFrameGuard(self.duplication.clone());
+            // DXGI reports whether the pointer is supplied separately. When it
+            // is part of the desktop bitmap the controller must not draw it twice.
+            if frame_info.LastMouseUpdateTime != 0 {self.cursor_embedded=!frame_info.PointerPosition.Visible.as_bool();}
 
             let desktop_resource = desktop_resource
                 .ok_or_else(|| io::Error::other("Failed to acquire desktop resource"))?;
@@ -101,6 +108,16 @@ impl ScreenGrabber {
             Ok(Some((desktop_texture, guard)))
         }
     }
+    pub fn next_native_frame(&mut self) -> io::Result<std::sync::Arc<super::NativeFrame>> {
+        self.native.retire();
+        if let Some((texture, _guard)) = self.next_texture()? {
+            self.native
+                .copy(&self.device, &self.context, &texture, None)
+        } else {
+            self.native.latest()
+        }
+    }
+    pub fn cursor_embedded(&self)->bool{self.cursor_embedded}
 }
 impl Grabber for ScreenGrabber {
     fn get_device(&self) -> &ID3D11Device {

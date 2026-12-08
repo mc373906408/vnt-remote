@@ -32,6 +32,8 @@ pub fn kind(packet: &pb::ScreenPacket) -> Option<crate::control::MessageType> {
     if !matches!(
         kind,
         T::VideoFrame
+            | T::CursorUpdate
+            | T::InputExecution
             | T::StreamReset
             | T::DesktopState
             | T::StatsReport

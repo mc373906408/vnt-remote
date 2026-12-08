@@ -108,6 +108,8 @@ async fn measure(
         let (client, info) = client::connect_split(
             samples.clone(),
             client::ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -503,6 +505,8 @@ async fn bench_config_with_fec(
     let (client, info) = client::connect_split(
         samples.clone(),
         client::ConnectParams {
+            quality_mode: "smooth".into(),
+            mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
             server_node_id: None,

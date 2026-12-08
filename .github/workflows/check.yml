@@ -1,5 +1,5 @@
 name: Checks
-on: [pull_request]
+on: [pull_request, workflow_dispatch]
 jobs:
   checks:
     runs-on: windows-latest
@@ -15,6 +15,20 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          install: make nasm pkgconf diffutils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate MSYS2 build tools
+        shell: msys2 {0}
+        run: |
+          echo "VNT_MSYS2=$(cygpath -m /)" >> "$GITHUB_ENV"
+          echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
+      - name: Build MSVC native decoder SDK
+        run: python scripts/build-video-deps.py
+      - run: python -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
@@ -23,7 +37,9 @@ jobs:
       - run: node scripts/build-service.mjs --debug
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude vnt-remote --locked
+      - run: cargo test --workspace --exclude vnt-remote --locked -- --skip server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput
+      - name: Isolated keyframe throughput regression
+        run: cargo test -p vnt-host --lib --locked server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput -- --exact --nocapture --test-threads=1
       - run: cargo test -p vnt-remote --lib --locked
 
   macos:
@@ -40,6 +56,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: test "$(uname -m)" = arm64
+      - run: brew install nasm pkg-config
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 scripts/build-video-deps.py
+      - run: python3 -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
+      - name: Native macOS session-state regression
+        run: bash scripts/test-macos-native.sh
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
@@ -47,7 +71,9 @@ jobs:
       - run: npm run build
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude vnt-remote --locked
+      - run: cargo test --workspace --exclude vnt-remote --locked -- --skip server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput
+      - name: Isolated keyframe throughput regression
+        run: cargo test -p vnt-host --lib --locked server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput -- --exact --nocapture --test-threads=1
       - run: cargo test -p vnt-remote --lib --locked
       - run: npm run build:portable
       - uses: actions/upload-artifact@v4

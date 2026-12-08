@@ -16,6 +16,8 @@ static CAPTURE_BORDER: AtomicBool = AtomicBool::new(false);
 pub fn set_capture_border(enabled: bool) {
     CAPTURE_BORDER.store(enabled, Ordering::Release);
 }
+static CAPTURE_CURSOR:AtomicBool=AtomicBool::new(true);
+pub fn set_capture_cursor(enabled:bool){CAPTURE_CURSOR.store(enabled,Ordering::Release);}
 
 fn configure_border(session: &GraphicsCaptureSession, enabled: bool) -> io::Result<()> {
     if !enabled {
@@ -55,12 +57,16 @@ use windows::{
 };
 
 pub struct ScreenGrabber {
+    native: super::native::NativePool,
     id: i64,
     device: ID3D11Device,
     receiver: Receiver<()>,
 
     session: GraphicsCaptureSession,
     border: bool,
+    cursor:bool,
+    cursor_frame:bool,
+    cursor_after:i64,
     frame_pool: Direct3D11CaptureFramePool,
     context: ID3D11DeviceContext,
     size: SizeInt32,
@@ -188,9 +194,13 @@ impl ScreenGrabber {
                 receiver: rx,
                 session,
                 border,
+                cursor:true,
+                cursor_frame:true,
+                cursor_after:0,
                 frame_pool,
                 size,
                 staging: None,
+                native: Default::default(),
                 staging_key: (0, 0, 0),
                 _runtime: runtime,
             })
@@ -200,6 +210,11 @@ impl ScreenGrabber {
         &mut self,
     ) -> io::Result<Option<(ID3D11Texture2D, OwnedDirect3D11CaptureFrame)>> {
         let border = CAPTURE_BORDER.load(Ordering::Acquire);
+        let cursor=CAPTURE_CURSOR.load(Ordering::Acquire);
+        if cursor!=self.cursor && self.session.SetIsCursorCaptureEnabled(cursor).is_ok(){
+            self.cursor=cursor;
+            self.cursor_after=system_relative_ticks();
+        }
         if border != self.border {
             // A system-policy failure must not interrupt an established capture.
             if let Err(error) = configure_border(&self.session, border) {
@@ -226,6 +241,10 @@ impl ScreenGrabber {
                         }
                     }
                     let content_size = frame.ContentSize()?;
+                    // Frames already queued when the capture policy changed
+                    // still contain the old cursor. Never relabel cached pixels.
+                    if frame.SystemRelativeTime()?.Duration<self.cursor_after {continue;}
+                    self.cursor_frame=self.cursor;
 
                     if content_size != self.size {
                         let d3d_device = create_direct3d_device(&self.device)?;
@@ -258,6 +277,19 @@ impl ScreenGrabber {
                     }
                 }
             }
+        }
+    }
+    pub fn cursor_embedded(&self)->bool{self.cursor_frame}
+    pub fn next_native_frame(&mut self) -> io::Result<std::sync::Arc<super::NativeFrame>> {
+        self.native.retire();
+        if let Some((texture, guard)) = self.next_texture()? {
+            let guard = std::mem::ManuallyDrop::new(guard);
+            // Transfer the unique Close obligation into the copy slot.
+            let frame = unsafe { std::ptr::read(&guard.0) };
+            self.native
+                .copy(&self.device, &self.context, &texture, Some(frame))
+        } else {
+            self.native.latest()
         }
     }
 }
@@ -299,6 +331,13 @@ impl Grabber for ScreenGrabber {
     }
 }
 struct OwnedDirect3D11CaptureFrame(Direct3D11CaptureFrame);
+fn system_relative_ticks()->i64 {
+    #[link(name="kernel32")] unsafe extern "system" {fn QueryPerformanceCounter(value:*mut i64)->i32;fn QueryPerformanceFrequency(value:*mut i64)->i32;}
+    static FREQUENCY:std::sync::OnceLock<i64>=std::sync::OnceLock::new();
+    let frequency=*FREQUENCY.get_or_init(||{let mut f=0;unsafe{QueryPerformanceFrequency(&mut f)};f.max(1)});
+    let mut now=0;unsafe{QueryPerformanceCounter(&mut now)};
+    (i128::from(now)*10_000_000/i128::from(frequency)) as i64
+}
 impl Drop for OwnedDirect3D11CaptureFrame {
     fn drop(&mut self) {
         _ = self.0.Close();

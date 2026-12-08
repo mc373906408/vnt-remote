@@ -624,7 +624,11 @@ fn message_whitelist_separates_lanes_and_rejects_local_events() {
     assert!(allowed(&frame, MEDIA, true));
     assert!(!allowed(&frame, CONTROL, true));
     assert!(!allowed(&frame, MEDIA, false));
-    assert!(!allowed(&Msg::ResetInput(pb::ResetInput {}), CONTROL, true));
+    assert!(!allowed(
+        &Msg::ResetInput(pb::ResetInput::default()),
+        CONTROL,
+        true
+    ));
     assert!(!allowed(
         &Msg::TransportState(pb::TransportState::default()),
         CONTROL,

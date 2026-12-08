@@ -136,6 +136,19 @@ impl OverlayDatagrams {
     }
 }
 impl Datagram {
+    /// QUIC's path state is authoritative. Native UDP has no transport CC.
+    pub async fn congestion_snapshot(&self, target: SocketAddr) -> Option<(Duration, u64)> {
+        match self {
+            Self::Quic(media) => Some(media.congestion_snapshot()),
+            Self::Overlay(hub) | Self::Peer { hub, .. } => {
+                hub.connections.read().await.get(&target.ip()).map(|c| {
+                    let s = c.stats();
+                    (s.path.rtt, s.path.cwnd)
+                })
+            }
+            _ => None,
+        }
+    }
     /// Leave room for the application QUIC headers and VNT encryption envelope.
     pub fn packet_limit(&self) -> usize {
         if let Self::Quic(media) = self {
@@ -242,7 +255,8 @@ impl Datagram {
                     data.extend((count as u16).to_be_bytes());
                     data.extend(part);
                     connection
-                        .send_datagram(Bytes::from(data))
+                        .send_datagram_wait(Bytes::from(data))
+                        .await
                         .map_err(io::Error::other)?;
                 }
                 Ok(packet.len())

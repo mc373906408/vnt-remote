@@ -18,6 +18,8 @@ pub mod kvazaar;
 
 #[cfg(windows)]
 pub mod mf;
+#[cfg(windows)]
+pub mod native;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod openh264_enc;
@@ -31,13 +33,18 @@ pub mod svt_av1_ffi;
 
 use vnt_proto::negotiate::EncoderCap;
 
+#[cfg(windows)]
+pub use screencap::NativeFrame;
+#[cfg(target_os = "macos")]
+pub use vnt_macos::NativeFrame;
+
 /// 编码参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeParams {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// 目标码率 kbps；具体码控模式由编码后端决定（MF 使用平均目标码率 VBR）。
+    /// 目标码率 kbps；具体码控模式由编码后端决定（MF 请求低延迟 CBR）。
     pub bitrate_kbps: u32,
     /// 关键帧间隔（帧数），另支持运行中 force_keyframe。
     pub gop: u32,
@@ -78,6 +85,34 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QualityTier {
+    #[default]
+    Speed = 0,
+    Balanced = 1,
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RuntimeCapabilities {
+    pub gpu_transform: bool,
+    pub bitrate_reconfigure: bool,
+    pub quality_tiers: bool,
+}
+/// CPU-observed stage durations. GPU work may finish during codec synchronization;
+/// these boundaries do not claim to be hardware execution timestamps.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct EncodeStages {
+    pub transfer_us: u64,
+    pub transform_us: u64,
+    pub codec_us: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconfigureResult {
+    Unchanged,
+    Applied,
+    Rebuilt { quality_applied: bool },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {
     #[error("不支持的能力组合")]
@@ -95,6 +130,43 @@ pub enum EncodeError {
 
 /// 视频编码器。实现方保证 `Send`；调用方应固定在单线程使用（COM 线程模型）。
 pub trait VideoEncoder: Send {
+    fn last_stages(&self) -> Option<EncodeStages> {
+        None
+    }
+    fn runtime_capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::default()
+    }
+    fn reconfigure(
+        &mut self,
+        params: &EncodeParams,
+        _quality: QualityTier,
+    ) -> Result<ReconfigureResult, EncodeError> {
+        self.configure(params)?;
+        Ok(ReconfigureResult::Rebuilt {
+            quality_applied: false,
+        })
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn encode_native_region(
+        &mut self,
+        _frame: &NativeFrame,
+        _crop: [u32; 4],
+        _pts_ms: u64,
+        _out: &mut Vec<EncodedPacket>,
+    ) -> Result<bool, EncodeError> {
+        Ok(false)
+    }
+    /// Returns false when this encoder needs the CPU fallback. Native resources
+    /// stay inside the desktop pipeline and never enter the wire protocol.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn encode_native(
+        &mut self,
+        _frame: &NativeFrame,
+        _pts_ms: u64,
+        _out: &mut Vec<EncodedPacket>,
+    ) -> Result<bool, EncodeError> {
+        Ok(false)
+    }
     fn codec(&self) -> vnt_proto::Codec;
     fn is_hardware(&self) -> bool;
     fn name(&self) -> &str;
@@ -124,21 +196,28 @@ pub fn probe_caps() -> Vec<EncoderCap> {
     let mut caps = Vec::new();
     #[cfg(windows)]
     {
+        caps.extend(native::probe_caps());
         for cap in mf::probe_caps() {
             match mf::MfEncoder::new(cap.codec) {
-                Ok(_) => caps.push(cap),
+                Ok(mut encoder) => {
+                    if sample_support(&mut encoder) {
+                        caps.push(cap)
+                    } else {
+                        log::warn!("MF 编码器样本验证失败，不上报: {cap:?}")
+                    }
+                }
                 Err(e) => log::warn!("MF 编码器枚举到但创建失败，不上报: {cap:?}（{e}）"),
             }
         }
         // openh264 兜底：确认可用后才上报（会做一次真实构建）
-        if openh264_enc::OpenH264Encoder::new().is_ok() {
+        if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
                 codec: vnt_proto::Codec::H264,
                 hardware: false,
                 name: "openh264".into(),
             });
         }
-        if kvazaar::KvazaarEncoder::new().is_ok() {
+        if kvazaar::KvazaarEncoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
                 codec: vnt_proto::Codec::Hevc,
                 hardware: false,
@@ -146,7 +225,7 @@ pub fn probe_caps() -> Vec<EncoderCap> {
             });
         }
         // svt-av1 兜底：无硬件 AV1 时仍可协商 AV1（软编实时档位）
-        if svt_av1::SvtAv1Encoder::new().is_ok() {
+        if svt_av1::SvtAv1Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
                 codec: vnt_proto::Codec::Av1,
                 hardware: false,
@@ -157,7 +236,7 @@ pub fn probe_caps() -> Vec<EncoderCap> {
     #[cfg(target_os = "macos")]
     {
         for codec in [vnt_proto::Codec::Hevc, vnt_proto::Codec::H264] {
-            if videotoolbox::VtEncoder::new(codec).is_ok() {
+            if videotoolbox::VtEncoder::new(codec).is_ok_and(|mut e| sample_support(&mut e)) {
                 caps.push(EncoderCap {
                     codec,
                     hardware: true,
@@ -165,7 +244,7 @@ pub fn probe_caps() -> Vec<EncoderCap> {
                 });
             }
         }
-        if openh264_enc::OpenH264Encoder::new().is_ok() {
+        if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
                 codec: vnt_proto::Codec::H264,
                 hardware: false,
@@ -174,6 +253,24 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         }
     }
     caps
+}
+
+fn sample_support(encoder: &mut dyn VideoEncoder) -> bool {
+    let p = EncodeParams::new(160, 96, 30, 500);
+    if encoder.configure(&p).is_err() {
+        return false;
+    }
+    let pixels = vec![128; p.width as usize * p.height as usize * 4];
+    let mut packets = Vec::new();
+    for frame in 0..12 {
+        if encoder.encode(&pixels, frame * 33, &mut packets).is_err() {
+            return false;
+        }
+        if packets.iter().any(|p| p.keyframe && !p.data.is_empty()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 创建编码器：`hardware` 为被控端"硬件编码"开关。
@@ -190,9 +287,7 @@ pub fn create_encoder(
     #[cfg(windows)]
     {
         if hardware {
-            if let Ok(e) = mf::MfEncoder::new(codec) {
-                return Ok(Box::new(e));
-            }
+            return Ok(Box::new(native::WindowsEncoder::new(codec)?));
         }
         match codec {
             vnt_proto::Codec::H264 => {

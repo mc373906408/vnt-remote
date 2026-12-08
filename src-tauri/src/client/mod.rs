@@ -75,9 +75,19 @@ pub async fn connect_prepared(
     clipboard: Arc<crate::clipboard::ClipboardService>,
     prepared: Option<vnt_net::overlay::Prepared>,
 ) -> Result<(ClientHandle, ClientSessionInfo), String> {
+    connect_with_media(sink, params, clipboard, prepared, None).await
+}
+
+pub async fn connect_with_media(
+    sink: Arc<dyn EventSink>,
+    params: ConnectParams,
+    clipboard: Arc<crate::clipboard::ClipboardService>,
+    prepared: Option<vnt_net::overlay::Prepared>,
+    media: Option<Arc<dyn vnt_client::bridge::MediaSink>>,
+) -> Result<(ClientHandle, ClientSessionInfo), String> {
     let outputs = vnt_client::platform::Outputs {
-        client_name: "vnt-remote webview".into(),
-        media: None,
+        client_name: "vnt-remote native".into(),
+        media,
         audio: Arc::new(DesktopAudio),
     };
     let (handle, info) = vnt_client::connect_with(
@@ -465,6 +475,7 @@ mod tests {
             let deadline = tokio::time::sleep(Duration::from_millis(2300));
             tokio::pin!(deadline);
             let mut reports = 0;
+            let mut reports_with_rtt = 0;
             let mut sas_received = false;
             loop {
                 tokio::select! {
@@ -476,7 +487,10 @@ mod tests {
                             assert_eq!(report.received_frames, 0);
                             assert_eq!(report.lost_frames, 0);
                             assert_eq!(report.frame_gap_ms, None);
-                            assert!(report.rtt_ms.is_some());
+                            // Feedback and the initial Ping/Pong run on separate
+                            // workers. A report may arrive before the first echo;
+                            // unknown RTT is valid and must not be fabricated.
+                            reports_with_rtt += usize::from(report.rtt_ms.is_some());
                             reports += 1;
                         }
                         ControlMessage::SendSas => sas_received = true,
@@ -485,6 +499,7 @@ mod tests {
                 }
             }
             assert!(reports > 0);
+            assert!(reports_with_rtt > 0, "no feedback included a measured RTT");
             assert_eq!(sas_received, sas_allowed);
             channel
                 .send(&ControlMessage::SessionEnd(pb::SessionEnd {
@@ -496,6 +511,8 @@ mod tests {
         let (client, info) = connect_split(
             Arc::new(crate::NoopEventSink),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,
@@ -771,6 +788,8 @@ mod tests {
         let (client, info) = connect_split(
             sink.clone(),
             ConnectParams {
+                quality_mode: "smooth".into(),
+                mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
                 server_node_id: None,

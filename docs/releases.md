@@ -39,4 +39,4 @@
 
 ## macOS 免安装发布
 
-发布流程先创建统一草稿 Release，Windows 与 macOS 作业随后上传各自产物。macOS 使用 `macos-15` Apple Silicon runner，运行 `npm run build:portable`，仅上传 `*-macos-arm64-portable.app.zip`，不参与 Windows 的 `latest.json` 自动更新产物。macOS 不要求 Tauri updater 签名密钥，默认 ad-hoc 本地签名；首次运行、安全限制及双机验收见 [macOS 文档](macos.md)。主控与被控须使用相同的协议 v1。
+发布流程先创建统一草稿 Release，Windows 与 macOS 作业随后上传各自产物。macOS 使用 `macos-15` Apple Silicon runner，运行 `npm run build:portable`，仅上传 `*-macos-arm64-portable.app.zip`，不参与 Windows 的 `latest.json` 自动更新产物。macOS 不要求 Tauri updater 签名密钥，默认 ad-hoc 本地签名；首次运行、安全限制及双机验收见 [macOS 文档](macos.md)。主控与被控须使用兼容的当前协议。

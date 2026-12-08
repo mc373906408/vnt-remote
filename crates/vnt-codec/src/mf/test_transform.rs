@@ -280,6 +280,10 @@ fn encoder(rejections: usize, asynchronous: bool) -> (MfEncoder, Arc<Mutex<Scrip
     };
     (
         MfEncoder {
+            configuration_serial: 0,
+            wait_timer: WaitTimer::default(),
+            gpu: None,
+            gpu_disabled: false,
             codec: vnt_proto::Codec::H264,
             hardware: asynchronous,
             name: "scripted MFT".into(),

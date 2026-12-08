@@ -307,12 +307,15 @@ pub(crate) fn spawn(
                         orientation: 0,
                     };
                     let frame = CapturedFrame {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        native: None,
                         source_monitor: Some(crate::synthetic_monitor(
                             desktop.configured_monitor,
                             width,
                             height,
                         )),
                         desktop_generation: generation,
+                        cursor_embedded: false,
                         captured_at: Instant::now(),
                         width,
                         height,
@@ -451,21 +454,45 @@ fn capture(
             }
         }
         let captured_at = Instant::now();
-        let mut bgra = buffer.pixels(w as usize * h as usize * 4);
-        let (len, width, height) =
-            match grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA) {
-                Ok(value) => value,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(CaptureError::Grab(e.to_string())),
-            };
+        #[cfg(any(windows, target_os = "macos"))]
+        let native = match grabber.next_native_frame() {
+            Ok(native) => native,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                pace(tx, &mut pacer, captured_at);
+                continue;
+            }
+            Err(e) => return Err(CaptureError::Grab(e.to_string())),
+        };
+        let need = w as usize * h as usize * 4;
+        #[cfg(any(windows, target_os = "macos"))]
+        let need = if native.is_some() { 0 } else { need };
+        let mut bgra = buffer.pixels(need);
+        #[cfg(any(windows, target_os = "macos"))]
+        let grabbed = if let Some(native) = &native {
+            Ok((0, native.width, native.height))
+        } else {
+            grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA)
+        };
+        let (len, width, height) = match grabbed {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(CaptureError::Grab(e.to_string())),
+        };
         if input_name().as_ref() != target.desktop.as_ref() {
             return Ok(());
         }
         bgra.truncate(len);
+        #[cfg(target_os = "macos")]
+        let source_captured_at = native.as_ref().map_or(captured_at, |f| f.captured_at);
+        #[cfg(windows)]
+        let source_captured_at = captured_at;
         let frame = buffer.share(CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native,
             source_monitor: Some(live_monitor(&selected)?),
             desktop_generation: target.generation,
-            captured_at,
+            cursor_embedded: grabber.cursor_embedded(),
+            captured_at: source_captured_at,
             width,
             height,
             bgra,
@@ -576,8 +603,11 @@ mod tests {
         d.failed(failed.generation, "retry");
         assert_eq!(d.snapshot().changed_at, failed.changed_at);
         assert!(!p.publish(Arc::new(CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: None,
             desktop_generation: old,
+            cursor_embedded: false,
             captured_at: Instant::now(),
             width: 1,
             height: 1,
@@ -707,8 +737,11 @@ mod region_view_tests {
         };
         let view = DesktopCapture::region_view(base.clone(), region);
         let mut frame = CapturedFrame {
+            #[cfg(any(windows, target_os = "macos"))]
+            native: None,
             source_monitor: Some(monitor),
             desktop_generation: base.snapshot().generation,
+            cursor_embedded: false,
             captured_at: Instant::now(),
             width: 1280,
             height: 720,

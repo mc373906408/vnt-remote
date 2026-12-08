@@ -14,13 +14,15 @@ memchr = "2"
 yuv = "0.8.19"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
 windows-core = { workspace = true }
 openh264 = { workspace = true }
+screencap = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Com_StructuredStorage"] }
 vnt-capture = { workspace = true }
+serde_json = { workspace = true }
 
 [[bin]]
 name = "codec-probe"
