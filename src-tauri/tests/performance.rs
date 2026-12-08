@@ -25,6 +25,18 @@ mod motion;
 #[derive(Default)]
 struct Samples(Mutex<Vec<serde_json::Value>>, Mutex<Vec<f64>>);
 
+struct ProbeMedia {
+    tx: tokio::sync::mpsc::Sender<vnt_client::bridge::BridgeMsg>,
+    overflow: Arc<AtomicBool>,
+}
+impl vnt_client::bridge::MediaSink for ProbeMedia {
+    fn send(&self, message: vnt_client::bridge::BridgeMsg) {
+        if self.tx.try_send(message).is_err() {
+            self.overflow.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn private_mib() -> f64 {
     #[repr(C)]
@@ -108,7 +120,11 @@ async fn measure(
         let (client, info) = client::connect_split(
             samples.clone(),
             client::ConnectParams {
-                quality_mode: "smooth".into(),
+                chroma_sampling: "420".into(),
+                hdr: false,
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
@@ -502,10 +518,23 @@ async fn bench_config_with_fec(
 
     let samples = Arc::new(Samples::default());
     let sampler = MemSampler::start();
-    let (client, info) = client::connect_split(
+    let native = std::env::var("LOCAL_FPS_RECEIVER").is_ok_and(|v| v == "native");
+    let (native_tx, mut native_rx) = tokio::sync::mpsc::channel(16);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let media = native.then(|| {
+        Arc::new(ProbeMedia {
+            tx: native_tx,
+            overflow: overflow.clone(),
+        }) as Arc<dyn vnt_client::bridge::MediaSink>
+    });
+    let (client, info) = client::connect_with_media(
         samples.clone(),
         client::ConnectParams {
-            quality_mode: "smooth".into(),
+            chroma_sampling: "420".into(),
+            hdr: false,
+            hevc_hdr: false,
+            hevc_hdr444: false,
+            hevc444: false,
             mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
@@ -530,16 +559,24 @@ async fn bench_config_with_fec(
             audio_enabled: false,
         },
         clipboard.clone(),
+        None,
+        media,
     )
     .await
     .unwrap();
-    let mut ws = tokio_tungstenite::connect_async(format!(
-        "ws://127.0.0.1:{}/?t={}",
-        info.ws_port, info.token
-    ))
-    .await
-    .unwrap()
-    .0;
+    let mut ws = if native {
+        None
+    } else {
+        Some(
+            tokio_tungstenite::connect_async(format!(
+                "ws://127.0.0.1:{}/?t={}",
+                info.ws_port, info.token
+            ))
+            .await
+            .unwrap()
+            .0,
+        )
+    };
     client
         .control_tx
         .send(ControlMessage::RequestKeyframe)
@@ -564,7 +601,17 @@ async fn bench_config_with_fec(
     let mut dimensions = (info.width, info.height);
     let cpu_start = cpu_seconds();
     while window_start.elapsed() < warmup + window {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+        let next = async {
+            if let Some(ws) = ws.as_mut() {
+                ws.next().await
+            } else {
+                native_rx
+                    .recv()
+                    .await
+                    .map(|message| Ok(message.into_ws_message()))
+            }
+        };
+        match tokio::time::timeout(Duration::from_millis(500), next).await {
             Ok(Some(Ok(Message::Binary(bin)))) => {
                 let header = 8;
                 assert!(bin.len() > header + 9, "video frame too short");
@@ -606,15 +653,18 @@ async fn bench_config_with_fec(
             }
             Ok(Some(Ok(_))) => {}
             Ok(None) | Ok(Some(Err(_))) => {
+                assert!(!native, "native media receiver closed");
                 reconnects += 1;
                 assert!(reconnects <= 5, "video bridge never recovered");
-                ws = tokio_tungstenite::connect_async(format!(
-                    "ws://127.0.0.1:{}/?t={}",
-                    info.ws_port, info.token
-                ))
-                .await
-                .expect("live remote session must retain its video bridge")
-                .0;
+                ws = Some(
+                    tokio_tungstenite::connect_async(format!(
+                        "ws://127.0.0.1:{}/?t={}",
+                        info.ws_port, info.token
+                    ))
+                    .await
+                    .expect("live remote session must retain its video bridge")
+                    .0,
+                );
                 client
                     .control_tx
                     .send(ControlMessage::RequestKeyframe)
@@ -630,6 +680,10 @@ async fn bench_config_with_fec(
             }
         }
     }
+    assert!(
+        !overflow.load(Ordering::Relaxed),
+        "native benchmark receiver overflowed"
+    );
     let measured = window_start.elapsed();
     let cpu_percent = (cpu_seconds() - cpu_start) / measured.as_secs_f64() * 100.0;
     let wire_samples = samples.1.lock().unwrap().clone();
@@ -677,6 +731,10 @@ async fn bench_config_with_fec(
             .cloned()
             .unwrap_or_default()
     });
+    if std::env::var_os("LOCAL_FPS_SOURCE").is_some() {
+        eprintln!("LOCAL_FPS_LAST_STATS {last_stats}");
+        eprintln!("LOCAL_FPS_BUCKETS {buckets:?}");
+    }
     server.stop().await;
     gaps.sort_by(f64::total_cmp);
     offsets.sort_by(f64::total_cmp);
@@ -743,6 +801,76 @@ fn bench_line(o: &BenchOutcome) -> String {
         o.idle_private_mib,
         o.gap_p95_ms, o.gap_max_ms, o.jitter_p95_ms, o.minimum_fps, o.fps_stddev,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit local high-fps measurement; desktop source requires continuous motion"]
+async fn local_high_fps_measurement() {
+    use std::io::Write;
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .try_init();
+    let source = std::env::var("LOCAL_FPS_SOURCE").unwrap_or_else(|_| "1920x1080".into());
+    let synthetic = if source == "desktop" {
+        None
+    } else {
+        let (width, height) = source
+            .split_once('x')
+            .expect("source must be desktop or WxH");
+        Some((width.parse().unwrap(), height.parse().unwrap()))
+    };
+    let frames: Vec<u32> = std::env::var("LOCAL_FPS_TARGETS")
+        .unwrap_or_else(|_| "60,90,144".into())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let codec = std::env::var("LOCAL_FPS_CODEC").unwrap_or_else(|_| "hevc".into());
+    let transport = match std::env::var("LOCAL_FPS_TRANSPORT").as_deref() {
+        Ok("udp") => Transport::Hybrid,
+        Ok("tcp") | Err(_) => Transport::Tcp,
+        Ok(_) => panic!("LOCAL_FPS_TRANSPORT must be tcp or udp"),
+    };
+    let receiver = std::env::var("LOCAL_FPS_RECEIVER").unwrap_or_else(|_| "ws".into());
+    assert!(matches!(receiver.as_str(), "ws" | "native"));
+    let kbps: u32 = std::env::var("LOCAL_FPS_KBPS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(30_000);
+    let seconds = std::env::var("LOCAL_FPS_SECONDS")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(10u64);
+    assert!((1..=120).contains(&seconds));
+    assert!(frames.iter().all(|fps| (1..=144).contains(fps)));
+    assert!((1000..=500_000).contains(&kbps) && kbps.is_multiple_of(1000));
+    let path = std::env::var("BENCH_OUT").unwrap_or_else(|_| "target/local-high-fps.txt".into());
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(output, "\n=== source={source}; SDR 420; hardware {codec}; {transport:?} loopback; receiver={receiver}; 3 s warmup / {seconds} s measurement; decode and display excluded ===").unwrap();
+    for fps in frames {
+        let outcome = bench_config(
+            vec![codec.clone()],
+            true,
+            transport,
+            fps,
+            kbps,
+            synthetic,
+            3,
+            seconds,
+        )
+        .await;
+        assert_eq!(outcome.codec, codec);
+        assert!(outcome.hardware, "measurement requires hardware encoding");
+        let line = bench_line(&outcome);
+        eprintln!("LOCAL_FPS {line}");
+        writeln!(output, "{line}").unwrap();
+        output.flush().unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

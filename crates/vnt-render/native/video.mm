@@ -3,6 +3,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <objc/runtime.h>
 #include <memory>
 #include <stdexcept>
 extern "C" {
@@ -40,9 +41,11 @@ struct PlatformDecoder {
         @autoreleasepool {
         auto pixel = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
         const auto format = CVPixelBufferGetPixelFormatType(pixel);
-        const bool ten = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+        const bool full_ten = format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange || format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+        const bool full = full_ten || format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_444YpCbCr8BiPlanarFullRange;
+        const bool ten = full_ten || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                          format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
-        if (!ten && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        if (!ten && !full && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
             format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
             throw std::runtime_error("Unsupported VideoToolbox pixel format");
         // Slots remain leased by the copy command and by the displayed frame.
@@ -62,7 +65,7 @@ struct PlatformDecoder {
             CVPixelBufferGetWidthOfPlane(pixel, 1), CVPixelBufferGetHeightOfPlane(pixel, 1), 1, &source->uv) != kCVReturnSuccess)
             throw std::runtime_error("Cannot map VideoToolbox output into Metal textures");
         auto y=CVMetalTextureGetTexture(source->y),uv=CVMetalTextureGetTexture(source->uv);
-        if(!slot->y || slot->y.width!=w || slot->y.height!=h || slot->y.pixelFormat!=y.pixelFormat) {
+        if(!slot->y || slot->y.width!=w || slot->y.height!=h || slot->y.pixelFormat!=y.pixelFormat || slot->uv.width!=uv.width || slot->uv.height!=uv.height) {
             slot->y=metal_texture(gpu->device,y.pixelFormat,w,h,MTLStorageModePrivate);
             slot->uv=metal_texture(gpu->device,uv.pixelFormat,uv.width,uv.height,MTLStorageModePrivate);
         }
@@ -78,7 +81,7 @@ struct PlatformDecoder {
          [command commit];}
         auto result=std::make_shared<PlatformFrame>();result->slot=slot;
         info.texture_width = static_cast<uint32_t>(w); info.texture_height = static_cast<uint32_t>(h);
-        info.format = ten ? 2 : 1;
+        info.format = full_ten ? 7 : full ? 4 : ten ? 2 : 1;
         info.textures[0] = (__bridge void *)slot->y;
         info.textures[1] = (__bridge void *)slot->uv;
         // The completion closure owns the mapped planes until the copy ends;
@@ -90,6 +93,14 @@ struct PlatformDecoder {
 };
 #include "common.hpp"
 
+static char hdr_key, observer_key;
+extern "C" bool vnt_video_layer_hdr_supported(void *raw) {
+    return [objc_getAssociatedObject((__bridge id)raw,&hdr_key) boolValue];
+}
+static void update_hdr(NSView *view) {
+    NSScreen *screen=view.window.screen ?: NSScreen.mainScreen;
+    objc_setAssociatedObject(view.layer,&hdr_key,@(screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1),OBJC_ASSOCIATION_RETAIN);
+}
 // Only called on the AppKit main thread. The returned retained view is owned by Rust.
 extern "C" void *vnt_video_view_create(void *parent) {
     NSView *root = (__bridge NSView *)parent;
@@ -98,12 +109,19 @@ extern "C" void *vnt_video_view_create(void *parent) {
     view.layer = [CAMetalLayer layer];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [root addSubview:view positioned:NSWindowBelow relativeTo:nil];
+    update_hdr(view);
+    __weak NSView *weakView=view;
+    id observer=[[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeScreenNotification object:view.window queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){(void)note;NSView *strong=weakView;if(strong)update_hdr(strong);}];
+    objc_setAssociatedObject(view,&observer_key,observer,OBJC_ASSOCIATION_RETAIN);
     return (__bridge_retained void *)view;
 }
 extern "C" void *vnt_video_view_layer(void *raw) {
-    return (__bridge void *)((__bridge NSView *)raw).layer;
+    NSView *view=(__bridge NSView *)raw;update_hdr(view);
+    return (__bridge void *)view.layer;
 }
 extern "C" void vnt_video_view_destroy(void *raw) {
     NSView *view = (__bridge_transfer NSView *)raw;
+    id observer=objc_getAssociatedObject(view,&observer_key);
+    if(observer)[[NSNotificationCenter defaultCenter] removeObserver:observer];
     [view removeFromSuperview];
 }

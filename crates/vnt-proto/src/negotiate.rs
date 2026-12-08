@@ -1,7 +1,7 @@
 //! 编解码协商。
 //!
 //! 服务端上报运行时探测到的编码能力 [`EncoderCap`](crate::pb::EncoderCap)，
-//! 客户端上报可解码列表（前端 WebCodecs 探测结果）。
+//! 客户端上报经原生解码和 GPU 导入探测的可解码列表。
 //! 综合服务端硬件编码与客户端硬件解码能力，按固定的九档优先级选择。
 
 use crate::{pb, Codec};
@@ -9,6 +9,9 @@ use crate::{pb, Codec};
 /// 编码器能力（Rust 侧形式，避免在协商逻辑里反复转 proto）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderCap {
+    pub hevc_hdr: bool,
+    pub hevc_hdr444: bool,
+    pub hevc444: bool,
     pub codec: Codec,
     pub hardware: bool,
     pub name: String,
@@ -17,6 +20,9 @@ pub struct EncoderCap {
 impl EncoderCap {
     pub fn to_proto(&self) -> pb::EncoderCap {
         pb::EncoderCap {
+            hevc_hdr: self.hevc_hdr,
+            hevc_hdr444: self.hevc_hdr444,
+            hevc444: self.hevc444,
             codec: self.codec.to_proto().into(),
             hardware: self.hardware,
             name: self.name.clone(),
@@ -25,6 +31,9 @@ impl EncoderCap {
 
     pub fn from_proto(c: &pb::EncoderCap) -> Option<Self> {
         Some(EncoderCap {
+            hevc_hdr: c.hevc_hdr,
+            hevc_hdr444: c.hevc_hdr444,
+            hevc444: c.hevc444,
             codec: Codec::from_proto(c.codec())?,
             hardware: c.hardware,
             name: c.name.clone(),
@@ -69,12 +78,90 @@ pub fn negotiate_with_decoder_hardware(
         .cloned()
 }
 
+/// Chroma and dynamic range are independent requests; capabilities describe
+/// complete formats. HDR may fall back to 4:2:0 without changing the preference.
+#[allow(clippy::too_many_arguments)]
+pub fn negotiate_format(
+    server: &[EncoderCap],
+    codecs: &[Codec],
+    hardware: &[Codec],
+    chroma: pb::ChromaSampling,
+    hdr: bool,
+    hevc_hdr: bool,
+    hevc_hdr444: bool,
+    hevc444: bool,
+) -> Option<(EncoderCap, pb::VideoFormat)> {
+    if hdr
+        && chroma == pb::ChromaSampling::Chroma444
+        && hevc_hdr444
+        && hardware.contains(&Codec::Hevc)
+        && (codecs.is_empty() || codecs.contains(&Codec::Hevc))
+    {
+        if let Some(cap) = server
+            .iter()
+            .find(|c| c.codec == Codec::Hevc && c.hardware && c.hevc_hdr444)
+        {
+            return Some((cap.clone(), pb::VideoFormat::VideoHdr44410));
+        }
+    }
+    if hdr
+        && hevc_hdr
+        && hardware.contains(&Codec::Hevc)
+        && (codecs.is_empty() || codecs.contains(&Codec::Hevc))
+    {
+        if let Some(cap) = server
+            .iter()
+            .find(|c| c.codec == Codec::Hevc && c.hardware && c.hevc_hdr)
+        {
+            return Some((cap.clone(), pb::VideoFormat::VideoHdr42010));
+        }
+    }
+    if chroma == pb::ChromaSampling::Chroma444
+        && hevc444
+        && hardware.contains(&Codec::Hevc)
+        && (codecs.is_empty() || codecs.contains(&Codec::Hevc))
+    {
+        if let Some(cap) = server
+            .iter()
+            .find(|c| c.codec == Codec::Hevc && c.hardware && c.hevc444)
+        {
+            return Some((cap.clone(), pb::VideoFormat::VideoYuv4448));
+        }
+    }
+    negotiate_with_decoder_hardware(server, codecs, hardware)
+        .map(|cap| (cap, pb::VideoFormat::VideoYuv4208))
+}
+
+pub fn format_reason(chroma: pb::ChromaSampling, hdr: bool, actual: pb::VideoFormat) -> String {
+    let mut reasons = Vec::new();
+    if hdr
+        && !matches!(
+            actual,
+            pb::VideoFormat::VideoHdr42010 | pb::VideoFormat::VideoHdr44410
+        )
+    {
+        reasons.push("HDR 链路不可用，使用 SDR");
+    }
+    if chroma == pb::ChromaSampling::Chroma444
+        && !matches!(
+            actual,
+            pb::VideoFormat::VideoYuv4448 | pb::VideoFormat::VideoHdr44410
+        )
+    {
+        reasons.push("所选组合不支持 4:4:4，使用 4:2:0");
+    }
+    reasons.join("；")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cap(codec: Codec, hw: bool) -> EncoderCap {
         EncoderCap {
+            hevc_hdr: false,
+            hevc_hdr444: false,
+            hevc444: false,
             codec,
             hardware: hw,
             name: format!("{codec:?}-{hw}"),
@@ -83,6 +170,194 @@ mod tests {
 
     fn all() -> [Codec; 3] {
         [Codec::Av1, Codec::Hevc, Codec::H264]
+    }
+
+    #[test]
+    fn chroma_requires_both_hardware_probes_and_respects_explicit_codec() {
+        let mut hevc = cap(Codec::Hevc, true);
+        hevc.hevc444 = true;
+        let caps = [cap(Codec::Av1, true), hevc.clone()];
+        assert_eq!(
+            negotiate_format(
+                &caps,
+                &all(),
+                &all(),
+                pb::ChromaSampling::Chroma444,
+                false,
+                false,
+                false,
+                true
+            ),
+            Some((hevc.clone(), pb::VideoFormat::VideoYuv4448))
+        );
+        for (full, verified, hardware, codecs) in [
+            (false, true, all().to_vec(), all().to_vec()),
+            (true, false, all().to_vec(), all().to_vec()),
+            (true, true, vec![], all().to_vec()),
+            (true, true, all().to_vec(), vec![Codec::Av1]),
+        ] {
+            assert_eq!(
+                negotiate_format(
+                    &caps,
+                    &codecs,
+                    &hardware,
+                    if full {
+                        pb::ChromaSampling::Chroma444
+                    } else {
+                        pb::ChromaSampling::Chroma420
+                    },
+                    false,
+                    false,
+                    false,
+                    verified
+                )
+                .unwrap()
+                .1,
+                pb::VideoFormat::VideoYuv4208
+            );
+        }
+        hevc.hardware = false;
+        assert_eq!(
+            negotiate_format(
+                &[hevc],
+                &all(),
+                &all(),
+                pb::ChromaSampling::Chroma444,
+                false,
+                false,
+                false,
+                true
+            )
+            .unwrap()
+            .1,
+            pb::VideoFormat::VideoYuv4208
+        );
+    }
+
+    #[test]
+    fn independent_chroma_hdr_matrix_and_verified_fallbacks() {
+        for chroma in [pb::ChromaSampling::Chroma420, pb::ChromaSampling::Chroma444] {
+            for hdr in [false, true] {
+                for server_hdr in [false, true] {
+                    for client_hdr in [false, true] {
+                        let mut hevc = cap(Codec::Hevc, true);
+                        hevc.hevc444 = true;
+                        hevc.hevc_hdr = server_hdr;
+                        let (_, actual) = negotiate_format(
+                            &[hevc],
+                            &all(),
+                            &all(),
+                            chroma,
+                            hdr,
+                            client_hdr,
+                            false,
+                            true,
+                        )
+                        .unwrap();
+                        let want_hdr = hdr && server_hdr && client_hdr;
+                        let expected = if want_hdr {
+                            pb::VideoFormat::VideoHdr42010
+                        } else if chroma == pb::ChromaSampling::Chroma444 {
+                            pb::VideoFormat::VideoYuv4448
+                        } else {
+                            pb::VideoFormat::VideoYuv4208
+                        };
+                        assert_eq!(actual, expected);
+                        let reason = format_reason(chroma, hdr, actual);
+                        assert_eq!(reason.contains("HDR 链路不可用"), hdr && !want_hdr);
+                        assert_eq!(
+                            reason.contains("4:4:4"),
+                            chroma == pb::ChromaSampling::Chroma444 && want_hdr
+                        );
+                    }
+                }
+            }
+        }
+        let mut hevc = cap(Codec::Hevc, true);
+        hevc.hevc_hdr = true;
+        for (codecs, hardware) in [
+            (vec![Codec::H264], all().to_vec()),
+            (all().to_vec(), vec![]),
+        ] {
+            let (_, actual) = negotiate_format(
+                &[hevc.clone(), cap(Codec::H264, true)],
+                &codecs,
+                &hardware,
+                pb::ChromaSampling::Chroma420,
+                true,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+            assert_eq!(actual, pb::VideoFormat::VideoYuv4208);
+        }
+    }
+
+    #[test]
+    fn hdr444_requires_its_own_capabilities_and_respects_preferences() {
+        for server444 in [false, true] {
+            for client444 in [false, true] {
+                for want_hdr in [false, true] {
+                    for chroma in [pb::ChromaSampling::Chroma420, pb::ChromaSampling::Chroma444] {
+                        for allowed in [false, true] {
+                            let mut hevc = cap(Codec::Hevc, true);
+                            hevc.hevc_hdr = true;
+                            hevc.hevc444 = true;
+                            hevc.hevc_hdr444 = server444;
+                            let hardware = if allowed { all().to_vec() } else { vec![] };
+                            let (_, format) = negotiate_format(
+                                &[hevc],
+                                &[Codec::Hevc],
+                                &hardware,
+                                chroma,
+                                want_hdr,
+                                true,
+                                client444,
+                                true,
+                            )
+                            .unwrap();
+                            let expected = if !allowed {
+                                pb::VideoFormat::VideoYuv4208
+                            } else if want_hdr
+                                && chroma == pb::ChromaSampling::Chroma444
+                                && server444
+                                && client444
+                            {
+                                pb::VideoFormat::VideoHdr44410
+                            } else if want_hdr {
+                                pb::VideoFormat::VideoHdr42010
+                            } else if chroma == pb::ChromaSampling::Chroma444 {
+                                pb::VideoFormat::VideoYuv4448
+                            } else {
+                                pb::VideoFormat::VideoYuv4208
+                            };
+                            assert_eq!(format, expected);
+                            if format == pb::VideoFormat::VideoHdr44410 {
+                                assert!(format_reason(chroma, want_hdr, format).is_empty());
+                            }
+                            let wire = cap(Codec::Hevc, true).to_proto();
+                            assert!(!EncoderCap::from_proto(&wire).unwrap().hevc_hdr444);
+                        }
+                    }
+                }
+            }
+        }
+        let mut hevc = cap(Codec::Hevc, true);
+        hevc.hevc_hdr444 = true;
+        assert_eq!(EncoderCap::from_proto(&hevc.to_proto()), Some(hevc.clone()));
+        let (_, format) = negotiate_format(
+            &[hevc, cap(Codec::H264, true)],
+            &[Codec::H264],
+            &all(),
+            pb::ChromaSampling::Chroma444,
+            true,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(format, pb::VideoFormat::VideoYuv4208);
     }
 
     #[test]

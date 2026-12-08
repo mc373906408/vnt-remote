@@ -56,6 +56,9 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), EncodeError> {
+        if p.full_chroma || p.hdr {
+            return Err(EncodeError::Unsupported);
+        }
         p.validate()?;
         // 当前封装用重建应用参数变化。OpenH264 底层 SetOption 支持运行时
         // 调参，此处尚未接入；不能只修改 params 而不更新实际编码器。
@@ -123,6 +126,7 @@ impl VideoEncoder for OpenH264Encoder {
             return Ok(()); // Rate control may skip a frame; this is not a video packet.
         }
         out.push(EncodedPacket {
+            encode_end_us: None,
             keyframe,
             pts_ms,
             data,

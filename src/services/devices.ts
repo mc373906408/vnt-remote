@@ -5,7 +5,8 @@ import type { ResolutionMode, Transport } from './api';
 import type { ColorDepth } from './prefs';
 
 export interface DeviceAdvanced {
-  qualityMode?: 'smooth' | 'clear';
+  chromaSampling?: '420' | '444';
+  hdr?: boolean;
   mouseMode?: 'absolute' | 'relative';
   colorDepth: ColorDepth;
   resolutionMode: ResolutionMode;
@@ -58,19 +59,21 @@ function validDevice(d: unknown): d is SavedDevice {
     [15, 16, 24, 32].includes(Number(value.colorDepth)) &&
     typeof value.colorDepth === 'number' &&
     ['none', 'scale', 'change'].includes(String(value.resolutionMode)) &&
-    (value.qualityMode === undefined || ['smooth', 'clear'].includes(String(value.qualityMode))) &&
+    (value.chromaSampling === undefined || ['420', '444'].includes(String(value.chromaSampling))) &&
+    (value.hdr === undefined || typeof value.hdr === 'boolean') &&
     (value.mouseMode === undefined || ['absolute', 'relative'].includes(String(value.mouseMode))) &&
     (value.targetResolution === undefined || validResolution(value.targetResolution)) &&
     ['fecEnabled', 'showWallpaper', 'dragFullWindows', 'hwDecode', 'clipboardSync'].every(
       (key) => typeof value[key] === 'boolean',
     ) &&
     (value.audioPlaybackDevice === null || typeof value.audioPlaybackDevice === 'string') &&
-    [30, 60].includes(Number(value.fps)) &&
+    [30, 60, 90, 144].includes(Number(value.fps)) &&
     typeof value.fps === 'number' &&
     typeof value.bitrateKbps === 'number' &&
-    Number.isFinite(value.bitrateKbps) &&
-    value.bitrateKbps >= 100 &&
-    value.bitrateKbps <= 200000 &&
+    Number.isInteger(value.bitrateKbps) &&
+    value.bitrateKbps >= 1000 &&
+    value.bitrateKbps <= 500000 &&
+    value.bitrateKbps % 1000 === 0 &&
     typeof value.lastUsed === 'number' &&
     Number.isFinite(value.lastUsed) &&
     value.lastUsed >= 0 &&

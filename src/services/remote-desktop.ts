@@ -38,8 +38,9 @@ export const desktopSession: RemoteSessionAdapter = {
       params.serverNetworkCode,
       params.serverConfigId,
       params.clipboardEnabled,
-      params.qualityMode,
       params.mouseMode,
+      params.chromaSampling,
+      params.hdr,
     ),
   async subscribe(sessionId, receive) {
     const registrations = await Promise.allSettled(

@@ -196,6 +196,7 @@ impl SvtAv1Encoder {
                 let keyframe = header.pic_type == EbAv1PictureType::EB_AV1_KEY_PICTURE;
                 let pts_ms = (header.pts.max(0) as u64) / 1_000; // 输入侧用 μs，这里换算回 ms
                 out.push(EncodedPacket {
+                    encode_end_us: None,
                     keyframe,
                     pts_ms,
                     data,
@@ -225,6 +226,9 @@ impl VideoEncoder for SvtAv1Encoder {
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), EncodeError> {
+        if p.full_chroma || p.hdr {
+            return Err(EncodeError::Unsupported);
+        }
         p.validate()?;
         if p.width < 64 || p.height < 64 {
             // SVT-AV1 的硬性下限；真实显示器不会小于它

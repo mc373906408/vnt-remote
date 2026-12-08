@@ -8,7 +8,7 @@
 
 import { onUnmounted, ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { api, type ClipboardTransfer } from '../services/api';
+import { api, type ClipboardFileOffer, type ClipboardTransfer } from '../services/api';
 import { loadClipboardSyncPref } from '../services/prefs';
 
 /** 传输结束后在面板中停留的时长。 */
@@ -25,6 +25,34 @@ export function useClipboard(
   shared = false,
 ) {
   const transfers = ref<ClipboardTransfer[]>([]);
+  const fileOffer = ref<ClipboardFileOffer | null>(null);
+  const saving = ref(false);
+  const saveError = ref('');
+  const canSave = ref(false);
+  let offerRequest = 0;
+  async function refreshOffer() {
+    const request = ++offerRequest;
+    try {
+      const offer = await api.clipboardFileOffer(connectionId);
+      if (!disposed && request === offerRequest) fileOffer.value = offer;
+    } catch {
+      if (!disposed && request === offerRequest) fileOffer.value = null;
+    }
+  }
+  async function saveFiles() {
+    if (!fileOffer.value || saving.value) return;
+    const id = fileOffer.value.offerId;
+    saving.value = true;
+    saveError.value = '';
+    try {
+      await api.clipboardSaveFiles(connectionId, id);
+    } catch (error) {
+      saveError.value = String(error);
+    } finally {
+      saving.value = false;
+      await refreshOffer();
+    }
+  }
   // 会话初始同步状态取主控「高级选项」的剪贴板同步偏好
   const enabled = ref(initialEnabled ?? loadClipboardSyncPref());
   const unlisteners: UnlistenFn[] = [];
@@ -68,6 +96,23 @@ export function useClipboard(
   }
 
   function subscribe(): Promise<void> {
+    void api
+      .platformInfo()
+      .then((info) => {
+        if (!disposed) canSave.value = info.platform === 'macos';
+      })
+      .catch(() => undefined);
+    void listen<{ connectionId: string }>('clipboard://offer', (event) => {
+      if (event.payload.connectionId === connectionId) void refreshOffer();
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else {
+          unlisteners.push(unlisten);
+          void refreshOffer();
+        }
+      })
+      .catch(() => undefined);
     void listen<{ connectionId: string; enabled: boolean }>('clipboard://enabled', (event) => {
       if (!disposed && event.payload.connectionId === connectionId)
         enabled.value = event.payload.enabled;
@@ -115,5 +160,16 @@ export function useClipboard(
     unlisteners.forEach((fn) => fn());
   });
 
-  return { transfers, enabled, subscribe, cancel, setEnabled };
+  return {
+    transfers,
+    enabled,
+    subscribe,
+    cancel,
+    setEnabled,
+    fileOffer,
+    canSave,
+    saving,
+    saveError,
+    saveFiles,
+  };
 }

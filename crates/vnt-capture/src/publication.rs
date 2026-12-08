@@ -13,6 +13,7 @@ struct MailboxState {
     dropped: u64,
     closed: bool,
     cancelled: bool,
+    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -25,6 +26,8 @@ struct Subscriber {
     mailbox: Arc<Mailbox>,
     fps: u32,
     next_due_us: Option<u64>,
+    full_chroma: bool,
+    hdr: bool,
 }
 
 impl Subscriber {
@@ -56,6 +59,8 @@ pub(crate) struct Publication {
     changed: Condvar,
     stopped: AtomicBool,
     pub(crate) target_fps: Arc<AtomicU32>,
+    pub(crate) full_chroma: AtomicBool,
+    pub(crate) hdr: AtomicBool,
 }
 
 impl Publication {
@@ -68,6 +73,8 @@ impl Publication {
             changed: Condvar::new(),
             stopped: AtomicBool::new(false),
             target_fps: Arc::new(AtomicU32::new(1)),
+            full_chroma: AtomicBool::new(false),
+            hdr: AtomicBool::new(false),
         })
     }
 
@@ -104,6 +111,8 @@ impl Publication {
                 mailbox: mailbox.clone(),
                 fps,
                 next_due_us: None,
+                full_chroma: false,
+                hdr: false,
             },
         );
         self.update_rate(&subscribers);
@@ -115,6 +124,12 @@ impl Publication {
     }
 
     fn update_rate(&self, subscribers: &HashMap<u64, Subscriber>) {
+        self.hdr
+            .store(subscribers.values().any(|s| s.hdr), Ordering::Release);
+        self.full_chroma.store(
+            subscribers.values().any(|s| s.full_chroma),
+            Ordering::Release,
+        );
         let changed = if let Some(fps) = subscribers.values().map(|s| s.fps).max() {
             self.target_fps.swap(fps, Ordering::Relaxed) != fps
         } else {
@@ -302,9 +317,58 @@ impl CaptureCancelHandle {
         }
     }
 
+    /// Wake an encoder on output completion without consuming its newest capture.
+    pub fn wake(&self) {
+        self.mailbox.state.lock().unwrap().interrupted = true;
+        self.mailbox.ready.notify_one();
+    }
+    /// After producer EOF, outstanding encoder callbacks still wake this mailbox.
+    pub(crate) fn wait_output(&self, timeout: Duration) -> crate::CaptureEvent {
+        let state = self.mailbox.state.lock().unwrap();
+        let (mut state, _) = self
+            .mailbox
+            .ready
+            .wait_timeout_while(state, timeout, |s| !s.cancelled && !s.interrupted)
+            .unwrap();
+        if state.cancelled {
+            return crate::CaptureEvent::Closed;
+        }
+        state.interrupted = false;
+        crate::CaptureEvent::Wake
+    }
+    pub(crate) fn recv_event(
+        &self,
+        take_frame: bool,
+        timeout: Option<Duration>,
+    ) -> crate::CaptureEvent {
+        let mut state = self.mailbox.state.lock().unwrap();
+        loop {
+            if state.cancelled {
+                return crate::CaptureEvent::Closed;
+            }
+            if state.interrupted {
+                state.interrupted = false;
+                return crate::CaptureEvent::Wake;
+            }
+            if take_frame {
+                if let Some(frame) = state.frame.take() {
+                    return crate::CaptureEvent::Frame(frame);
+                }
+            }
+            if state.closed {
+                return crate::CaptureEvent::Closed;
+            }
+            if let Some(timeout) = timeout {
+                let (next, _) = self.mailbox.ready.wait_timeout(state, timeout).unwrap();
+                drop(next);
+                return crate::CaptureEvent::Wake;
+            }
+            state = self.mailbox.ready.wait(state).unwrap();
+        }
+    }
     pub(crate) fn set_fps(&self, fps: u32) -> Result<(), CaptureError> {
-        if !(1..=120).contains(&fps) {
-            return Err(CaptureError::Create("共享抓屏帧率须为 1–120".into()));
+        if !(1..=144).contains(&fps) {
+            return Err(CaptureError::Create("共享抓屏帧率须为 1–144".into()));
         }
         let mut subscribers = self.source.subscribers.lock().unwrap();
         if self.source.is_stopped() {
@@ -319,6 +383,20 @@ impl CaptureCancelHandle {
         Ok(())
     }
 
+    pub fn set_hdr(&self, enabled: bool) {
+        let mut subscribers = self.source.subscribers.lock().unwrap();
+        if let Some(subscriber) = subscribers.get_mut(&self.id) {
+            subscriber.hdr = enabled;
+        }
+        self.source.update_rate(&subscribers);
+    }
+    pub fn set_full_chroma(&self, enabled: bool) {
+        let mut subscribers = self.source.subscribers.lock().unwrap();
+        if let Some(subscriber) = subscribers.get_mut(&self.id) {
+            subscriber.full_chroma = enabled;
+        }
+        self.source.update_rate(&subscribers);
+    }
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.mailbox.state.lock().unwrap().dropped
     }
@@ -344,6 +422,83 @@ mod tests {
             capture_ms: 0,
             pts_ms,
         })
+    }
+
+    #[test]
+    fn encoder_wake_preserves_latest_frame_and_cancel_wins() {
+        let source = Publication::new();
+        let subscriber = source.subscribe(0, 60).unwrap();
+        source.publish(frame(0));
+        subscriber.wake();
+        assert!(matches!(
+            subscriber.recv_event(true, None),
+            crate::CaptureEvent::Wake
+        ));
+        source.publish(frame(17));
+        assert!(
+            matches!(subscriber.recv_event(true,None),crate::CaptureEvent::Frame(f) if f.pts_ms==17)
+        );
+        subscriber.wake();
+        subscriber.cancel();
+        assert!(matches!(
+            subscriber.recv_event(true, None),
+            crate::CaptureEvent::Closed
+        ));
+    }
+
+    #[test]
+    fn encoder_completion_after_eof_preserves_final_capture_and_cancel_wakes() {
+        let source = Publication::new();
+        let subscriber = source.subscribe(0, 60).unwrap();
+        source.publish(frame(17));
+        source.finish();
+        assert!(matches!(
+            subscriber.recv_event(false, None),
+            crate::CaptureEvent::Closed
+        ));
+        let receiver = subscriber.clone();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(receiver.wait_output(Duration::from_secs(2)))
+                .unwrap();
+        });
+        // Producer EOF must not masquerade as completion of a pending encode.
+        assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+        subscriber.wake();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+            crate::CaptureEvent::Wake
+        ));
+        worker.join().unwrap();
+        assert!(matches!(
+            subscriber.recv_event(true, None),
+            crate::CaptureEvent::Frame(f) if f.pts_ms == 17
+        ));
+        let receiver = subscriber.clone();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(receiver.wait_output(Duration::from_secs(2)))
+                .unwrap();
+        });
+        subscriber.cancel();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+            crate::CaptureEvent::Closed
+        ));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn full_chroma_tracks_subscriber_lifetime() {
+        let source = Publication::new();
+        let a = source.subscribe(0, 60).unwrap();
+        let b = source.subscribe(1, 60).unwrap();
+        a.set_full_chroma(true);
+        assert!(source.full_chroma.load(Ordering::Acquire));
+        b.set_full_chroma(false);
+        assert!(source.full_chroma.load(Ordering::Acquire));
+        a.cancel();
+        assert!(!source.full_chroma.load(Ordering::Acquire));
     }
 
     #[test]
@@ -424,7 +579,7 @@ mod tests {
         assert!(!source.is_stopped());
         assert!(fast.set_fps(30).is_err());
         assert!(slow.set_fps(0).is_err());
-        assert!(slow.set_fps(121).is_err());
+        assert!(slow.set_fps(145).is_err());
         slow.cancel();
         assert!(source.is_stopped());
         assert!(!source.publish(frame(2)));

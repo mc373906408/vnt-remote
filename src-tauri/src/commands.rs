@@ -205,6 +205,53 @@ pub async fn server_link_remove(
 
 // ---------- 剪贴板 ----------
 
+#[tauri::command]
+pub fn clipboard_host_file_offers(state: tauri::State<'_, AppState>) -> Vec<(String, u32)> {
+    state.host_clipboard.file_offer_connections()
+}
+
+#[tauri::command]
+pub fn clipboard_file_offer(
+    state: tauri::State<'_, AppState>,
+    connection_id: String,
+) -> Result<Option<vnt_host::clipboard::FileOfferInfo>, String> {
+    let key = connection_id.parse().map_err(|_| "连接标识无效")?;
+    Ok(state
+        .clipboard
+        .file_offer(key)
+        .or_else(|| state.host_clipboard.file_offer(key)))
+}
+#[tauri::command]
+pub async fn clipboard_save_files(
+    state: tauri::State<'_, AppState>,
+    connection_id: String,
+    offer_id: u32,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let key = connection_id.parse().map_err(|_| "连接标识无效")?;
+        let service = if state.clipboard.file_offer(key).is_some() {
+            state.clipboard.clone()
+        } else {
+            state.host_clipboard.clone()
+        };
+        tokio::task::spawn_blocking(move || {
+            let Some(destination) = vnt_macos::choose_folder() else {
+                return Ok(false);
+            };
+            service.save_files(key, offer_id, &destination)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, connection_id, offer_id);
+        Err("请在文件资源管理器中粘贴文件".into())
+    }
+}
+
 /// 取消一个剪贴板文件传输（前端"取消"按钮）。
 ///
 /// 被控端与控制端会话共用：找到即广播取消，收发任务各自清理。

@@ -17,6 +17,7 @@ pub struct NativeFrame {
     shared: Option<SharedTexture>,
     held: Mutex<Option<CaptureLease>>,
     pixels: OnceLock<Result<Vec<u8>, String>>,
+    pub format: i32,
     pub width: u32,
     pub height: u32,
 }
@@ -52,6 +53,7 @@ unsafe impl Send for NativeFrame {}
 unsafe impl Sync for NativeFrame {}
 impl NativeFrame {
     /// Borrowed ID3D11Texture2D; retain this frame for the duration of submission.
+    pub fn is_hdr(&self) -> bool { self.format == 10 }
     pub fn texture_ptr(&self) -> *mut std::ffi::c_void {
         self.texture.as_raw()
     }
@@ -110,6 +112,21 @@ impl NativeFrame {
             let row = self.width as usize * 4;
             let mut pixels = vec![0; row * self.height as usize];
             for y in 0..self.height as usize {
+                if self.is_hdr() {
+                    let source=std::slice::from_raw_parts((mapped.pData as *const u16).add(y * mapped.RowPitch as usize / 2), self.width as usize * 4);
+                    for (x,p) in source.chunks_exact(4).enumerate() {
+                        let half=|bits:u16| -> f32 {
+                            let sign=if bits&0x8000!=0 {-1.0} else {1.0};let exponent=((bits>>10)&31) as i32;let fraction=(bits&1023) as f32;
+                            if exponent==31 { 0.0 } else if exponent==0 {sign*fraction*2.0f32.powi(-24)} else {sign*(1.0+fraction/1024.0)*2.0f32.powi(exponent-15)}
+                        };
+                        let channel=|bits:u16| -> u8 {
+                            let v=(half(bits)*80.0/203.0).max(0.0);let v=(v*(1.0+v/24.267)/(1.0+v)).clamp(0.0,1.0);
+                            let s=if v<=0.0031308 {12.92*v} else {1.055*v.powf(1.0/2.4)-0.055};(s*255.0).round() as u8
+                        };
+                        pixels[y*row+x*4..y*row+x*4+4].copy_from_slice(&[channel(p[2]),channel(p[1]),channel(p[0]),255]);
+                    }
+                    continue;
+                }
                 std::ptr::copy_nonoverlapping(
                     (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
                     pixels.as_mut_ptr().add(y * row),
@@ -166,13 +183,14 @@ impl NativePool {
             self.slots.retain(|f| {
                 Arc::strong_count(f) > 1
                     || !f.completed()
-                    || (f.width == desc.Width && f.height == desc.Height)
+                    || (f.width == desc.Width && f.height == desc.Height && f.format == desc.Format.0)
             });
             let index = self.slots.iter().position(|f| {
                 Arc::strong_count(f) == 1
                     && f.completed()
                     && f.width == desc.Width
                     && f.height == desc.Height
+                    && f.format == desc.Format.0
             });
             let index = if let Some(index) = index {
                 index
@@ -221,6 +239,7 @@ impl NativePool {
                     shared,
                     held: Mutex::new(None),
                     pixels: OnceLock::new(),
+                    format: desc.Format.0,
                     width: desc.Width,
                     height: desc.Height,
                 }));

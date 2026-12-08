@@ -116,6 +116,10 @@ async fn multiscreen_recovery_replays_only_open_routes_and_gates_each_reference_
                 id,
                 1,
                 Msg::StreamReset(pb::StreamReset {
+                    video_format_reason: String::new(),
+                    codec: vnt_proto::pb::Codec::H264 as i32,
+                    video_format: 0,
+                    epoch: 1,
                     width: 64,
                     height: 48,
                     fps: 30,
@@ -830,6 +834,10 @@ async fn media_failure_reconnects_only_media_and_replays_configuration_before_ke
     let (mut client, mut server) = pair(&mut h, true).await;
     server
         .send(&Msg::StreamReset(pb::StreamReset {
+            video_format_reason: String::new(),
+            codec: vnt_proto::pb::Codec::H264 as i32,
+            video_format: 0,
+            epoch: 1,
             width: 64,
             height: 48,
             fps: 30,

@@ -1,10 +1,34 @@
 #include "metal.hpp"
+extern "C" bool vnt_video_layer_hdr_supported(void *layer);
 
 // The queue is shared with the decoder's copy pass. All commits are ordered.
 static const char *shader=R"(
 #include <metal_stdlib>
 using namespace metal;
-struct Parameters { float4 crop, color, mode, cursor; };
+struct Parameters { float4 crop, color, mode, cursor, hdr; };
+
+float3 pq_nits(float3 v) {
+    const float m1=2610.0/16384,m2=2523.0/32,c1=3424.0/4096,c2=2413.0/128,c3=2392.0/128;
+    float3 p=pow(max(v,float3(0)),1/m2);
+    return 10000*pow(max(p-c1,float3(0))/max(c2-c3*p,float3(.00001)),1/m1);
+}
+float3 gamut709(float3 c) {
+    return float3(dot(c,float3(1.6605,-.5876,-.0728)),dot(c,float3(-.1246,1.1329,-.0083)),dot(c,float3(-.0182,-.1006,1.1187)));
+}
+float3 linear_srgb(float3 c) { return select(c/12.92,pow(max((c+.055)/1.055,float3(0)),2.4),c>float3(.04045)); }
+float3 srgb(float3 c) { return select(c*12.92,1.055*pow(max(c,float3(0)),1/2.4)-.055,c>float3(.0031308)); }
+float3 video_color(float3 rgb,float transfer,float linearOutput,float hdrDisplay) {
+    if(transfer==16) {
+        float3 nits=max(gamut709(pq_nits(rgb)),float3(0));
+        if(hdrDisplay>0) return nits/80.0;
+        // Reinhard extended white point at 1000 nits; retain highlight ordering.
+        float3 x=nits/203.0;
+        float3 mapped=x*(1+x/24.267)/(1+x);
+        return linearOutput>0?clamp(mapped,0.0,1.0):srgb(clamp(mapped,0.0,1.0));
+    }
+    return linearOutput>0?linear_srgb(clamp(rgb,0.0,1.0)):clamp(rgb,0.0,1.0);
+}
+
 struct Vertex { float4 position [[position]]; float2 uv; float2 screen; };
 vertex Vertex video_vertex(uint id [[vertex_id]], constant Parameters &p [[buffer(0)]]) {
     float2 uv=float2((id<<1)&2,id&2);
@@ -21,16 +45,16 @@ fragment float4 video_fragment(Vertex v [[stage_in]], constant Parameters &p [[b
     yy=(yy-p.color.x)*p.color.y;cc=(cc-p.color.z)*p.color.w;
     float kr=p.mode.y==1?0.299:p.mode.y==2?0.2627:0.2126;
     float kb=p.mode.y==1?0.114:p.mode.y==2?0.0593:0.0722;
-    float3 rgb=clamp(float3(yy+2*(1-kr)*cc.y,
+    float3 rgb=video_color(float3(yy+2*(1-kr)*cc.y,
         yy-2*kb*(1-kb)/(1-kr-kb)*cc.x-2*kr*(1-kr)/(1-kr-kb)*cc.y,
-        yy+2*(1-kb)*cc.x),0.0,1.0);
+        yy+2*(1-kb)*cc.x),p.mode.w,p.hdr.x,p.hdr.y);
     if(p.cursor.z>0 && p.cursor.w>0) {
         float2 at=(v.screen-p.cursor.xy)/p.cursor.zw;
         if(all(at>=0) && all(at<1)) {
             uint2 texel=uint2(at*float2(pointer.get_width(),pointer.get_height()));
             float4 c=pointer.read(texel);uint3 mask=uint3(round(invert.read(texel).rgb*255));
-            rgb=float3(uint3(round(rgb*255)) ^ mask)/255;
-            rgb=mix(rgb,c.rgb,c.a);
+            if(any(mask!=uint3(0))) { float3 base=p.hdr.x>0?srgb(clamp(rgb,0.0,1.0)):rgb; base=float3(uint3(round(base*255)) ^ mask)/255;rgb=p.hdr.x>0?linear_srgb(base):base; }
+            rgb=mix(rgb,p.hdr.x>0?linear_srgb(c.rgb):c.rgb,c.a);
         }
     }
     return float4(rgb,1);
@@ -42,9 +66,9 @@ struct MetalImage {
     std::vector<uint8_t> scratch;
 };
 static void upload(MetalDevice &gpu,const VntFrameInfo &f,MetalImage &image) {
-    metal_check(f.width && f.height && f.format<=3 && f.texture_width<=16384 && f.texture_height<=16384 &&
+    metal_check(f.width && f.height && (f.format<=5 || f.format==7 || f.format==8) && f.texture_width<=16384 && f.texture_height<=16384 &&
         uint64_t(f.crop_x)+f.width<=f.texture_width && uint64_t(f.crop_y)+f.height<=f.texture_height,"Invalid video geometry");
-    bool ten=f.format>=2,pair=f.format==1 || f.format==2;
+    bool ten=(f.format==2 || f.format==3 || f.format==7 || f.format==8),pair=f.format==1 || f.format==2 || f.format==4 || f.format==7;
     if(f.hardware) {
         for(int i=0;i<2;++i) {
             id<MTLTexture> texture=(__bridge id<MTLTexture>)f.textures[i];
@@ -53,7 +77,7 @@ static void upload(MetalDevice &gpu,const VntFrameInfo &f,MetalImage &image) {
         }
     } else {
         for(int i=0;i<(pair?2:3);++i) {
-            size_t w=i?(f.texture_width+1)/2:f.texture_width,h=i?(f.texture_height+1)/2:f.texture_height;
+            size_t w=i && f.format<4?(f.texture_width+1)/2:f.texture_width,h=i && f.format<4?(f.texture_height+1)/2:f.texture_height;
             size_t row=w*(ten?2:1)*(i==1 && pair?2:1);
             metal_check(f.planes[i] && uint64_t(std::abs(int64_t(f.strides[i])))>=row,"Invalid video stride");
             auto format=i==1 && pair?(ten?MTLPixelFormatRG16Unorm:MTLPixelFormatRG8Unorm):(ten?MTLPixelFormatR16Unorm:MTLPixelFormatR8Unorm);
@@ -75,6 +99,7 @@ struct MetalPainter {
     id<MTLRenderPipelineState> pipeline;
     MetalImage image;
     id<MTLTexture> cursor_color,cursor_invert;
+    bool linear_output=false,hdr_display=false;
     uint64_t cursor_id=0;
     float cursor_rect[4]={};
     MetalPainter(MetalHandle device,MTLPixelFormat format):gpu(std::move(device)) {
@@ -119,12 +144,12 @@ struct MetalPainter {
             size_t w=std::min(v.width,v.window_width>v.x?v.window_width-v.x:0),h=std::min(v.height,v.window_height>v.y?v.window_height-v.y:0);
             if(f && w && h) {
                 upload(*gpu,*f,image);
-                bool ten=f->format>=2,pair=f->format==1 || f->format==2;
+                bool ten=(f->format==2 || f->format==3 || f->format==7 || f->format==8),pair=f->format==1 || f->format==2 || f->format==4 || f->format==7;
                 float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
-                float params[16]={float(f->crop_x)/f->texture_width,float(f->crop_y)/f->texture_height,
+                float params[20]={float(f->crop_x)/f->texture_width,float(f->crop_y)/f->texture_height,
                     float(f->width)/f->texture_width,float(f->height)/f->texture_height,
                     f->full_range?0.f:16.f*unit/max,f->full_range?1.f:max/(219.f*unit),128.f*unit/max,f->full_range?1.f:max/(224.f*unit),
-                    pair?1.f:0.f,float(f->matrix),f->format==2?65535.f/(1023.f*64.f):f->format==3?65535.f/1023.f:1.f,0.f};
+                    pair?1.f:0.f,float(f->matrix),(f->format==2 || f->format==7)?65535.f/(1023.f*64.f):(f->format==3 || f->format==8)?65535.f/1023.f:1.f,float(f->transfer),0.f,0.f,0.f,0.f,float(linear_output),float(hdr_display),0.f,0.f};
                 std::copy(cursor_rect,cursor_rect+4,params+12);
                 [encoder setRenderPipelineState:pipeline];
                 MTLViewport viewport={double(v.x),double(v.y),double(w),double(h),0,1};
@@ -151,9 +176,12 @@ struct MetalDisplay {
     uint64_t sequence=0;
     std::chrono::steady_clock::time_point submitted;
     std::shared_ptr<MetalCompletion> completion=std::make_shared<MetalCompletion>();
-    MetalDisplay(MetalHandle device,void *raw):gpu(std::move(device)),painter(gpu,MTLPixelFormatBGRA8Unorm),layer((__bridge CAMetalLayer *)raw) {
+    MetalDisplay(MetalHandle device,void *raw):gpu(std::move(device)),painter(gpu,MTLPixelFormatRGBA16Float),layer((__bridge CAMetalLayer *)raw) {
         metal_check([layer isKindOfClass:[CAMetalLayer class]],"Missing CAMetalLayer");
-        layer.device=gpu->device;layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
+        layer.device=gpu->device;layer.pixelFormat=MTLPixelFormatRGBA16Float;
+        layer.wantsExtendedDynamicRangeContent=YES;
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);layer.colorspace=space;CGColorSpaceRelease(space);
+        painter.linear_output=true;
         // The compositor can still own the previous drawable after GPU completion.
         // A third surface avoids stalling acquisition across that hand-off; the
         // completion guard below still permits only one unfinished GPU submission.
@@ -181,6 +209,7 @@ struct MetalDisplay {
         auto state=completion;auto device=gpu;uint64_t seq=sequence+1;
         std::lock_guard<std::mutex> lock(gpu->mutex);
         auto command=[gpu->queue commandBuffer];metal_check(command!=nil,"Cannot create Metal command buffer");
+        painter.hdr_display=vnt_video_layer_hdr_supported((__bridge void *)layer);
         painter.draw(command,drawable.texture,frame,v);
         [command presentDrawable:drawable];
         [command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {

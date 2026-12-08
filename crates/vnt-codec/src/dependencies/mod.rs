@@ -16,6 +16,15 @@ pub struct FrameTracker {
     av1: av1::Parser,
 }
 
+/// Verify the complete Main10 PQ/BT.2020 limited-range wire format.
+pub fn is_hevc_hdr10(data: &[u8]) -> bool {
+    hevc::hdr10(data, false)
+}
+
+pub fn is_hevc_hdr444(data: &[u8]) -> bool {
+    hevc::hdr10(data, true)
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -93,6 +102,9 @@ impl FrameTracker {
             av1: Default::default(),
         }
     }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
     pub fn reset(&mut self, epoch: u64) {
         *self = Self {
             epoch: epoch.max(self.epoch.saturating_add(1)),
@@ -132,6 +144,33 @@ impl FrameTracker {
             references,
             independent,
             unknown,
+        }
+    }
+}
+
+pub fn is_hevc_444_8(data: &[u8]) -> bool {
+    hevc::pixel_format(data) == Some((3, 8, 8))
+}
+pub fn is_hevc_420_10(data: &[u8]) -> bool {
+    hevc::pixel_format(data) == Some((1, 10, 10))
+}
+
+#[cfg(test)]
+mod hdr_contract_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_hdr_depth_chroma_and_vui_from_real_samples() {
+        let hdr420 = include_bytes!("../../../vnt-render/fixtures/hevc-hdr.bin");
+        let hdr444 = include_bytes!("../../../vnt-render/fixtures/hevc-hdr444.bin");
+        let sdr444 = include_bytes!("../../../vnt-render/fixtures/hevc444.bin");
+        assert!(is_hevc_hdr10(hdr420));
+        assert!(!is_hevc_hdr444(hdr420));
+        assert!(is_hevc_hdr444(hdr444));
+        assert!(!is_hevc_hdr10(hdr444));
+        assert!(!is_hevc_444_8(hdr444));
+        assert!(!is_hevc_hdr444(sdr444));
+        for end in 0..40 {
+            assert!(!is_hevc_hdr444(&hdr444[..end]));
         }
     }
 }

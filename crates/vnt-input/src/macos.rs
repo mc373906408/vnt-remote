@@ -4,10 +4,8 @@ pub struct MacInputInjector {
 }
 impl MacInputInjector {
     pub fn for_display(display: u32) -> InputResult<Self> {
-        let permission = vnt_macos::query(1).map_err(InputError::Os)?;
-        if permission["accessibility"] != true {
-            return Err(InputError::Os("请授予辅助功能权限".into()));
-        }
+        // App startup checks accessibility. Recreating an injector or pasting
+        // must not repeat TCC queries; macOS still enforces input permission.
         Ok(Self { display })
     }
     fn send(&self, kind: i32, a: f64, b: f64, down: bool) -> InputResult<()> {

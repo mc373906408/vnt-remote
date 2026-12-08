@@ -124,7 +124,11 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
     let (client, info) = vnt_remote_lib::client::connect_split(
         events.clone(),
         vnt_remote_lib::client::ConnectParams {
-            quality_mode: "smooth".into(),
+            chroma_sampling: "420".into(),
+            hdr: false,
+            hevc_hdr: false,
+            hevc_hdr444: false,
+            hevc444: false,
             mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,
@@ -204,7 +208,11 @@ async fn audio_switch_matrix_over_tcp_and_hybrid_in_view_only_mode() {
                 let address = format!("127.0.0.1:{}", server.port).parse().unwrap();
                 let mut tcp = vnt_net::session::connect(address).await.unwrap();
                 tcp.send(&ControlMessage::Hello(pb::Hello {
-                    quality_mode: 0,
+                    chroma_sampling: 1,
+                    hdr: false,
+                    hevc_hdr: false,
+                    hevc_hdr444: false,
+                    hevc444: false,
                     mouse_mode: 0,
                     system: vnt_proto::system::local() as i32,
                     hardware_codecs: Vec::new(),

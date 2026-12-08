@@ -24,7 +24,8 @@ pub fn channel_for(message: &Message, transport: Transport) -> ChannelKind {
 pub fn allowed_on(message: &Message, channel: ChannelKind, transport: Transport) -> bool {
     !matches!(
         message,
-        Message::ScreenThrottle(_)
+        Message::VideoFormatDowngrade(_)
+            | Message::ScreenThrottle(_)
             | Message::CursorUpdate(_)
             | Message::TransportEstimate(_)
             | Message::Agent(_)

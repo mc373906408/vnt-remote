@@ -6,8 +6,31 @@
 // All immediate-context submissions, including FFmpeg decode/copy, use DxDevice::mutex.
 // Only GPU timestamps are read in production. Pixel readback is an explicit test API.
 static const char *shader = R"(
-cbuffer Parameters : register(b0) { float4 crop; float4 color; float4 mode; float4 cursorRect; };
-Texture2D<float> yplane : register(t0);
+cbuffer Parameters : register(b0) { float4 crop; float4 color; float4 mode; float4 cursorRect; float4 hdr; };
+
+float3 pq_nits(float3 v) {
+    const float m1=2610.0/16384,m2=2523.0/32,c1=3424.0/4096,c2=2413.0/128,c3=2392.0/128;
+    float3 p=pow(max(v,float3(0,0,0)),1/m2);
+    return 10000*pow(max(p-c1,float3(0,0,0))/max(c2-c3*p,float3(.00001,.00001,.00001)),1/m1);
+}
+float3 gamut709(float3 c) {
+    return float3(dot(c,float3(1.6605,-.5876,-.0728)),dot(c,float3(-.1246,1.1329,-.0083)),dot(c,float3(-.0182,-.1006,1.1187)));
+}
+float3 linear_srgb(float3 c) { return float3(c.r<=.04045?c.r/12.92:pow((c.r+.055)/1.055,2.4),c.g<=.04045?c.g/12.92:pow((c.g+.055)/1.055,2.4),c.b<=.04045?c.b/12.92:pow((c.b+.055)/1.055,2.4)); }
+float3 srgb(float3 c) { return float3(c.r<=.0031308?12.92*c.r:1.055*pow(c.r,1/2.4)-.055,c.g<=.0031308?12.92*c.g:1.055*pow(c.g,1/2.4)-.055,c.b<=.0031308?12.92*c.b:1.055*pow(c.b,1/2.4)-.055); }
+float3 video_color(float3 rgb,float transfer,float linearOutput,float hdrDisplay) {
+    if(transfer==16) {
+        float3 nits=max(gamut709(pq_nits(rgb)),float3(0,0,0));
+        if(hdrDisplay>0) return nits/80.0;
+        // Reinhard extended white point at 1000 nits; retain highlight ordering.
+        float3 x=nits/203.0;
+        float3 mapped=x*(1+x/24.267)/(1+x);
+        return linearOutput>0?clamp(mapped,0.0,1.0):srgb(clamp(mapped,0.0,1.0));
+    }
+    return linearOutput>0?linear_srgb(clamp(rgb,0.0,1.0)):clamp(rgb,0.0,1.0);
+}
+
+Texture2D<float4> yplane : register(t0);
 Texture2D<float2> uvplane : register(t1);
 Texture2D<float> vplane : register(t2);
 Texture2D<float4> cursorColor : register(t3);
@@ -20,8 +43,11 @@ Vertex vs(uint id : SV_VertexID) {
     o.uv = crop.xy + uv * crop.zw; o.screen=uv; return o;
 }
 float4 ps(Vertex p) : SV_TARGET {
-    float yy = yplane.Sample(linearSampler, p.uv) * mode.z;
+    float4 packed = yplane.Sample(linearSampler, p.uv);
+    float yy = packed.r * mode.z;
     float2 cc = uvplane.Sample(linearSampler, p.uv) * mode.z;
+    if (mode.x == 2) { yy=packed.b;cc=packed.gr; }
+    if (mode.x == 3) { yy=packed.g;cc=packed.rb; }
     if (mode.x == 0) cc.y = vplane.Sample(linearSampler, p.uv) * mode.z;
     yy = (yy - color.x) * color.y; cc = (cc - color.z) * color.w;
     float kr = mode.y == 1 ? 0.299 : mode.y == 2 ? 0.2627 : 0.2126;
@@ -29,7 +55,7 @@ float4 ps(Vertex p) : SV_TARGET {
     float r = yy + 2 * (1 - kr) * cc.y;
     float b = yy + 2 * (1 - kb) * cc.x;
     float g = yy - 2 * kb * (1 - kb) / (1 - kr - kb) * cc.x - 2 * kr * (1 - kr) / (1 - kr - kb) * cc.y;
-    float3 rgb=saturate(float3(r,g,b));
+    float3 rgb=video_color(float3(r,g,b),mode.w,hdr.x,hdr.y);
     if (cursorRect.z>0 && cursorRect.w>0) {
         float2 at=(p.screen-cursorRect.xy)/cursorRect.zw;
         if (all(at>=0) && all(at<1)) {
@@ -37,8 +63,8 @@ float4 ps(Vertex p) : SV_TARGET {
             int3 texel=int3(at*float2(width,height),0);
             float4 pointer=cursorColor.Load(texel);
             uint3 mask=uint3(round(cursorInvert.Load(texel).rgb*255));
-            if (any(mask)) rgb=float3(uint3(round(rgb*255)) ^ mask)/255;
-            rgb=lerp(rgb,pointer.rgb,pointer.a);
+            if(any(mask)) { float3 base=hdr.x>0?srgb(saturate(rgb)):rgb;base=float3(uint3(round(base*255)) ^ mask)/255;rgb=hdr.x>0?linear_srgb(base):base; }
+            rgb=lerp(rgb,hdr.x>0?linear_srgb(pointer.rgb):pointer.rgb,pointer.a);
         }
     }
     return float4(rgb,1);
@@ -50,27 +76,27 @@ struct DxImage {
     std::vector<uint8_t> scratch;
 };
 static DxImage upload(DxDevice &gpu, const VntFrameInfo &info, DxImage *cache=nullptr) {
-    if (!info.width || !info.height || info.format > 3 || info.texture_width > 16384 || info.texture_height > 16384 ||
+    if (!info.width || !info.height || info.format > 9 || info.texture_width > 16384 || info.texture_height > 16384 ||
         uint64_t(info.crop_x) + info.width > info.texture_width || uint64_t(info.crop_y) + info.height > info.texture_height)
         throw std::runtime_error("Invalid video geometry");
     DxImage image = cache ? std::move(*cache) : DxImage{};
-    bool ten = info.format >= 2, pair = info.format == 1 || info.format == 2;
+    bool ten = (info.format == 2 || info.format == 3 || info.format >= 7), pair = info.format == 1 || info.format == 2 || info.format == 4 || info.format == 7;
     if (info.hardware) {
         auto texture = static_cast<ID3D11Texture2D *>(info.textures[0]);
         if (!texture) throw std::runtime_error("Missing D3D11 texture");
         ComPtr<ID3D11Device> owner; texture->GetDevice(&owner);
         if (owner.Get() != gpu.device.Get()) throw std::runtime_error("Decoded texture belongs to another device");
         image.textures.clear(); image.textures.push_back(texture);
-        for (int i=0;i<2;++i) {
+        for (int i=0;i<((info.format==6 || info.format==9)?1:2);++i) {
             D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
-            desc.Format = i ? (ten ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM) : (ten ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM);
+            desc.Format = info.format==9 ? DXGI_FORMAT_R10G10B10A2_UNORM : info.format==6 ? DXGI_FORMAT_R8G8B8A8_UNORM : i ? (ten ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM) : (ten ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM);
             desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; desc.Texture2D.MipLevels = 1;
             dx_check(gpu.device->CreateShaderResourceView(texture, &desc, &image.views[i]));
         }
     } else {
         for (int i=0;i<(pair ? 2 : 3);++i) {
-            UINT width = i ? (info.texture_width+1)/2 : info.texture_width;
-            UINT height = i ? (info.texture_height+1)/2 : info.texture_height;
+            UINT width = i && info.format<4 ? (info.texture_width+1)/2 : info.texture_width;
+            UINT height = i && info.format<4 ? (info.texture_height+1)/2 : info.texture_height;
             size_t row = size_t(width) * (ten ? 2 : 1) * (i == 1 && pair ? 2 : 1);
             if (!info.planes[i] || uint64_t(std::abs(int64_t(info.strides[i]))) < row) throw std::runtime_error("Invalid video stride");
             D3D11_TEXTURE2D_DESC desc = {};
@@ -104,6 +130,7 @@ struct DxPainter {
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> constants;
     std::array<DxImage,4> uploads;
+    bool linear_output=false,hdr_display=false;
     uint64_t cursor_id=0;
     float cursor_rect[4]={};
     ComPtr<ID3D11ShaderResourceView> cursor_color,cursor_invert;
@@ -117,7 +144,7 @@ struct DxPainter {
         D3D11_SAMPLER_DESC sd={}; sd.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD=D3D11_FLOAT32_MAX;
         dx_check(gpu->device->CreateSamplerState(&sd,&sampler));
-        D3D11_BUFFER_DESC bd={}; bd.ByteWidth=64; bd.Usage=D3D11_USAGE_DEFAULT; bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_BUFFER_DESC bd={}; bd.ByteWidth=80; bd.Usage=D3D11_USAGE_DEFAULT; bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         dx_check(gpu->device->CreateBuffer(&bd,nullptr,&constants));
     }
     void cursor(const VntCursor *value) {
@@ -143,11 +170,11 @@ struct DxPainter {
         float black[4]={0,0,0,1}; ctx->ClearRenderTargetView(target,black);
         if (!info || !v.width || !v.height) return;
         auto image=upload(*gpu,*info,info->hardware?nullptr:&uploads[slot%uploads.size()]);
-        bool ten=info->format>=2; float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
-        float params[16]={float(info->crop_x)/info->texture_width,float(info->crop_y)/info->texture_height,
+        bool ten=(info->format==2 || info->format==3 || info->format>=7); float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
+        float params[20]={float(info->crop_x)/info->texture_width,float(info->crop_y)/info->texture_height,
             float(info->width)/info->texture_width,float(info->height)/info->texture_height,
             info->full_range?0.f:16.f*unit/max,info->full_range?1.f:max/(219.f*unit),128.f*unit/max,info->full_range?1.f:max/(224.f*unit),
-            (info->format==1 || info->format==2)?1.f:0.f,float(info->matrix),info->format==2?65535.f/(1023.f*64.f):info->format==3?65535.f/1023.f:1.f,0.f};
+            info->format==9?3.f:info->format==6?2.f:(info->format==1 || info->format==2 || info->format==4 || info->format==7)?1.f:0.f,float(info->matrix),(info->format==2 || info->format==7)?65535.f/(1023.f*64.f):(info->format==3 || info->format==8)?65535.f/1023.f:1.f,float(info->transfer),0.f,0.f,0.f,0.f,float(linear_output),float(hdr_display),0.f,0.f};
         std::copy(cursor_rect,cursor_rect+4,params+12);
         ctx->UpdateSubresource(constants.Get(),0,nullptr,params,0,0);
         // The UI already computes letterboxing; preserve the exact viewport contract.
@@ -163,7 +190,7 @@ struct DxPainter {
         // Never overwrite the cached planar V view when an NV12 frame uses the
         // same upload slot. The next planar frame may reuse its original texture.
         ID3D11ShaderResourceView *views[5]={image.views[0].Get(),image.views[1].Get(),
-            (info->format==1 || info->format==2) ? image.views[0].Get() : image.views[2].Get(),cursor_color.Get(),cursor_invert.Get()};
+            (info->format==1 || info->format==2 || info->format==4 || info->format==7) ? image.views[0].Get() : image.views[2].Get(),cursor_color.Get(),cursor_invert.Get()};
         ctx->PSSetShaderResources(0,5,views); ctx->Draw(3,0);
         ID3D11ShaderResourceView *empty[5]={}; ctx->PSSetShaderResources(0,5,empty); ctx->OMSetRenderTargets(0,nullptr,nullptr);
         if(!info->hardware) uploads[slot%uploads.size()]=std::move(image);
@@ -180,6 +207,7 @@ struct DxDisplay {
     HANDLE ready=nullptr;
     UINT width=1,height=1,flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     bool tearing=false, acquired=false;
+    bool hdr_format=false;
     uint64_t sequence=0,completed=0;
     double gpu_ms=-1;
     std::deque<DxSubmission> pending;
@@ -227,6 +255,23 @@ struct DxDisplay {
     }
     uint64_t draw(const VntFrameInfo *info,const VntViewport &v) {
         DxLock lock(gpu->mutex);
+        bool requested=info && info->transfer==16;
+        if(requested!=hdr_format) {
+            gpu->context->OMSetRenderTargets(0,nullptr,nullptr);
+            dx_check(swap->ResizeBuffers(2,width,height,requested?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,flags));
+            ComPtr<IDXGISwapChain3> colors;dx_check(swap.As(&colors));
+            auto space=requested?DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            UINT support=0;dx_check(colors->CheckColorSpaceSupport(space,&support));
+            if(!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))throw std::runtime_error("Display color space unavailable");
+            dx_check(colors->SetColorSpace1(space));hdr_format=requested;
+        }
+        painter.linear_output=hdr_format;painter.hdr_display=false;
+        if(hdr_format) {
+            ComPtr<IDXGIOutput> out;
+            if(SUCCEEDED(swap->GetContainingOutput(&out))) {ComPtr<IDXGIOutput6> modern;DXGI_OUTPUT_DESC1 d={};
+                if(SUCCEEDED(out.As(&modern)) && SUCCEEDED(modern->GetDesc1(&d)))painter.hdr_display=d.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            }
+        }
         ComPtr<ID3D11Texture2D> back; dx_check(swap->GetBuffer(0,IID_PPV_ARGS(&back)));
         ComPtr<ID3D11RenderTargetView> target; dx_check(gpu->device->CreateRenderTargetView(back.Get(),nullptr,&target));
         DxSubmission submission={++sequence,dx_query(*gpu,D3D11_QUERY_EVENT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP_DISJOINT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP),dx_query(*gpu,D3D11_QUERY_TIMESTAMP)};

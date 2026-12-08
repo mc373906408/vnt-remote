@@ -1,6 +1,12 @@
 // Tauri invoke 封装与类型定义
 import { invoke } from '@tauri-apps/api/core';
-import { loadClipboardSyncPref, loadColorDepthPref, type ColorDepth } from './prefs';
+import {
+  loadClipboardSyncPref,
+  loadColorDepthPref,
+  loadChromaSamplingPref,
+  loadHdrPref,
+  type ColorDepth,
+} from './prefs';
 
 export type Transport = 'hybrid' | 'tcp' | 'quic' | 'vnt';
 export type ResolutionMode = 'none' | 'scale' | 'change';
@@ -55,6 +61,8 @@ export interface AppConfig {
 
 export type CaptureTarget = { kind: 'monitor'; name: string } | { kind: 'region'; id: string };
 export interface RemoteScreen {
+  videoFormat?: number;
+  videoFormatReason?: string;
   streamId: number;
   name: string;
   width: number;
@@ -129,8 +137,11 @@ export interface ServerSessionInfo {
 export type OperatingSystem = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'other';
 
 export interface ClientSessionInfo {
+  videoFormat?: number;
+  videoFormatReason?: string;
   mouseMode?: 'absolute' | 'relative';
-  qualityMode?: 'smooth' | 'clear';
+  chromaSampling?: '420' | '444';
+  hdr?: boolean;
   localSystem: OperatingSystem;
   remoteSystem: OperatingSystem;
   capabilities?: number;
@@ -230,6 +241,13 @@ export type TransferDirection = 'send' | 'receive';
 export type TransferState = 'active' | 'done' | 'failed' | 'cancelled';
 
 /** Rust `clipboard://transfer` 事件负载。 */
+export interface ClipboardFileOffer {
+  offerId: number;
+  name: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
 export interface ClipboardTransfer {
   connectionId: string;
   sessionId: number;
@@ -247,7 +265,8 @@ export interface ClipboardTransfer {
 }
 
 export interface ConnectionParams {
-  qualityMode?: 'smooth' | 'clear';
+  chromaSampling?: '420' | '444';
+  hdr?: boolean;
   mouseMode?: 'absolute' | 'relative';
   clipboardEnabled?: boolean;
   serverConfigId?: string;
@@ -311,6 +330,8 @@ export const api = {
         ...params,
         clipboardEnabled: params.clipboardEnabled ?? loadClipboardSyncPref(),
         colorDepth: params.colorDepth ?? loadColorDepthPref(),
+        chromaSampling: params.chromaSampling ?? loadChromaSamplingPref(),
+        hdr: params.hdr ?? loadHdrPref(),
       },
     }),
   controlWindowParams: () => invoke<ConnectionParams>('control_window_params'),
@@ -336,11 +357,13 @@ export const api = {
     serverNetworkCode?: string,
     serverConfigId?: string,
     clipboardEnabled = loadClipboardSyncPref(),
-    qualityMode: 'smooth' | 'clear' = 'smooth',
     mouseMode: 'absolute' | 'relative' = 'absolute',
+    chromaSampling: '420' | '444' = loadChromaSamplingPref(),
+    hdr = loadHdrPref(),
   ) => {
     const params = {
-      qualityMode,
+      chromaSampling,
+      hdr,
       mouseMode,
       clipboardEnabled,
       colorDepth,
@@ -424,6 +447,11 @@ export const api = {
   clientScreenCommand: (sessionId: number, streamId: number, revision: number, close = false) =>
     invoke<void>('client_screen_command', { sessionId, streamId, revision, close }),
   /** 取消一个剪贴板文件传输（进行中才有效）。 */
+  clipboardHostFileOffers: () => invoke<[string, number][]>('clipboard_host_file_offers'),
+  clipboardFileOffer: (connectionId: string) =>
+    invoke<ClipboardFileOffer | null>('clipboard_file_offer', { connectionId }),
+  clipboardSaveFiles: (connectionId: string, offerId: number) =>
+    invoke<boolean>('clipboard_save_files', { connectionId, offerId }),
   clipboardCancelTransfer: (connectionId: string, transferId: number) =>
     invoke<void>('clipboard_cancel_transfer', { connectionId, transferId }),
   clientClipboardEnabled: (connectionId: string) =>

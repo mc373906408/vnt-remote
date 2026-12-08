@@ -141,7 +141,7 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         color_depth: 24,
         desktop_effects: Some(Default::default()),
         capabilities: vnt_proto::platform_capabilities(),
-        proto_ver: 4,
+        proto_ver: 3,
         ..Default::default()
     }))
     .await
@@ -215,6 +215,10 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
             };
             let (_, wire_payload) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
             let (h, payload) = vnt_proto::udp::FragHeader::decode(wire_payload).unwrap();
+            if h.flags == vnt_proto::recovery::FLAG_FRAME_END {
+                relay.send_to(&bytes[..len], client).await.unwrap();
+                continue;
+            }
             let (d, _) = vnt_proto::recovery::decode_dependencies(if h.flags & 0x04 != 0 {
                 &payload[8..]
             } else {
@@ -1329,5 +1333,142 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             Some(ControlMessage::Denied(_))
         ));
     }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a verified HEVC 4:4:4 hardware encoder; synthetic pixels only"]
+async fn hevc444_negotiation_and_scoped_runtime_downgrade() {
+    extended_format_runtime_downgrade(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires verified HEVC HDR444 hardware; synthetic pixels only"]
+async fn hdr444_negotiation_and_scoped_runtime_downgrade() {
+    extended_format_runtime_downgrade(true).await;
+}
+async fn extended_format_runtime_downgrade(hdr: bool) {
+    assert!(if hdr {
+        vnt_codec::probe_hevc_hdr444()
+    } else {
+        vnt_codec::probe_hevc_444()
+    });
+    let host = start_with_capture(
+        Arc::new(crate::NoopEventSink),
+        ServerConfig {
+            password: "chroma-test".into(),
+            port: 0,
+            monitor_index: 0,
+            region: None,
+            fps: 15,
+            bitrate_kbps: 2000,
+            hardware_encode: true,
+            audio: false,
+            view_only: true,
+            synthetic: true,
+            clipboard: crate::clipboard::ClipboardService::with_writer(Arc::new(|_, _| {})),
+        },
+        SharedCapture::synthetic(192, 128),
+    )
+    .await
+    .unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], host.port));
+    let mut client = vnt_net::session::connect(address).await.unwrap();
+    client
+        .send(&ControlMessage::Hello(pb::Hello {
+            system: vnt_proto::system::local() as i32,
+            color_depth: 24,
+            desktop_effects: Some(Default::default()),
+            proto_ver: vnt_proto::PROTO_VER,
+            transport: 2,
+            codecs: vec![pb::Codec::Hevc as i32],
+            hardware_codecs: vec![pb::Codec::Hevc as i32],
+            hevc444: true,
+            hdr,
+            hevc_hdr444: hdr,
+            chroma_sampling: 2,
+            fps: 15,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    vnt_net::auth::respond(&mut client, "chroma-test")
+        .await
+        .unwrap();
+    let welcome = match client.recv().await.unwrap().unwrap() {
+        ControlMessage::Welcome(w) => w,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(welcome.video_format, if hdr { 3 } else { 1 });
+    let mut route = (0, 0, 0);
+    let mut stale_sent = false;
+    let mut current_sent = false;
+    let mut old_epoch_frames = 0;
+    let mut reset_420 = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let message = client.recv().await.unwrap().unwrap();
+            let ControlMessage::ScreenPacket(packet) = message else {
+                continue;
+            };
+            match vnt_proto::screen::unwrap(&packet).unwrap() {
+                ControlMessage::StreamReset(reset) => {
+                    assert_eq!(reset.codec, pb::Codec::Hevc as i32);
+                    if reset.video_format == 0 {
+                        assert!(current_sent);
+                        assert!(reset.epoch > route.2);
+                        reset_420 = true;
+                    }
+                    route = (packet.stream_id, packet.generation, reset.epoch);
+                }
+                ControlMessage::VideoFrame(frame) => {
+                    if !stale_sent && frame.keyframe {
+                        assert!((if hdr {
+                            vnt_codec::dependencies::is_hevc_hdr444
+                        } else {
+                            vnt_codec::dependencies::is_hevc_444_8
+                        })(&frame.data));
+                        client
+                            .send(&vnt_proto::screen::wrap(
+                                route.0,
+                                route.1,
+                                ControlMessage::VideoFormatDowngrade(pb::VideoFormatDowngrade {
+                                    epoch: route.2 + 99,
+                                }),
+                            ))
+                            .await
+                            .unwrap();
+                        stale_sent = true;
+                    } else if stale_sent && !current_sent {
+                        old_epoch_frames += 1;
+                        assert_eq!(frame.dependencies.as_ref().unwrap().epoch, route.2);
+                        if old_epoch_frames == 3 {
+                            client
+                                .send(&vnt_proto::screen::wrap(
+                                    route.0,
+                                    route.1,
+                                    ControlMessage::VideoFormatDowngrade(
+                                        pb::VideoFormatDowngrade { epoch: route.2 },
+                                    ),
+                                ))
+                                .await
+                                .unwrap();
+                            current_sent = true;
+                        }
+                    } else if reset_420 && frame.keyframe {
+                        assert!(!vnt_codec::dependencies::is_hevc_444_8(&frame.data));
+                        assert!(!vnt_codec::dependencies::is_hevc_hdr444(&frame.data));
+                        assert!(!vnt_codec::dependencies::is_hevc_hdr10(&frame.data));
+                        assert_eq!(frame.dependencies.as_ref().unwrap().epoch, route.2);
+                        break;
+                    }
+                }
+                ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
     host.stop().await;
 }

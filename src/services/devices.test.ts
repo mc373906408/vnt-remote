@@ -83,3 +83,18 @@ it('preserves overlay connection IDs', () => {
   const saved = { ...device, addr: '123456', transport: 'vnt', serverNodeId: 'node-1' };
   expect(parseDevices(encode(saved))).toEqual([saved]);
 });
+
+it.each([90, 144])('preserves %s fps and independent chroma/HDR device preferences', (fps) => {
+  for (const chromaSampling of ['420', '444'])
+    for (const hdr of [false, true]) {
+      const saved = { ...device, fps, chromaSampling, hdr };
+      expect(parseDevices(encode(saved))).toEqual([saved]);
+    }
+});
+
+it('accepts whole Mbps from 1 to 500 and rejects fractional or out-of-range rates', () => {
+  for (const bitrateKbps of [1000, 8000, 14000, 30000, 500000])
+    expect(parseDevices(encode({ ...device, bitrateKbps }))[0]!.bitrateKbps).toBe(bitrateKbps);
+  for (const bitrateKbps of [0, 100, 999, 1001, 14500, 500001, 14000.5])
+    expect(() => parseDevices(encode({ ...device, bitrateKbps }))).toThrow();
+});

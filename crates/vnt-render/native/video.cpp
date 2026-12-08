@@ -52,7 +52,7 @@ struct PlatformDecoder {
         auto slice=static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1]));
         if(!source)throw std::runtime_error("Missing D3D11 decode surface");
         D3D11_TEXTURE2D_DESC desc={};source->GetDesc(&desc);
-        if(slice>=desc.ArraySize || (desc.Format!=DXGI_FORMAT_NV12 && desc.Format!=DXGI_FORMAT_P010))throw std::runtime_error("Unsupported D3D11 decode surface");
+        if(slice>=desc.ArraySize || (desc.Format!=DXGI_FORMAT_NV12 && desc.Format!=DXGI_FORMAT_P010 && desc.Format!=DXGI_FORMAT_AYUV && desc.Format!=DXGI_FORMAT_Y410))throw std::runtime_error("Unsupported D3D11 decode surface");
         std::shared_ptr<PlatformFrame> slot;
         for(auto &candidate:pool) {
             candidate->retire();
@@ -74,7 +74,7 @@ struct PlatformDecoder {
         // No CPU readback or per-frame CPU wait is required.
         gpu->context->CopySubresourceRegion(slot->texture.Get(),0,0,0,0,source,D3D11CalcSubresource(0,slice,desc.MipLevels),nullptr);
         gpu->context->End(slot->copied.Get());gpu->context->Flush();
-        info.texture_width=desc.Width;info.texture_height=desc.Height;info.format=desc.Format==DXGI_FORMAT_NV12?1:2;
+        info.texture_width=desc.Width;info.texture_height=desc.Height;info.format=desc.Format==DXGI_FORMAT_Y410?9:desc.Format==DXGI_FORMAT_AYUV?6:desc.Format==DXGI_FORMAT_NV12?1:2;
         info.textures[0]=slot->texture.Get();return slot;
     }
 };

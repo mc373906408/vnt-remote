@@ -437,6 +437,169 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "requires a GPU and HEVC Main10 hardware; synthetic 0-1000 nit bands"]
+    fn hdr_metadata_and_tone_mapping_preserve_highlights() {
+        hdr_color_contract(false);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; exercises HDR444 hardware when supported"]
+    fn hdr444_preserves_highlights_and_single_pixel_chroma() {
+        hdr_color_contract(true);
+    }
+
+    fn hdr_color_contract(full: bool) {
+        let gpu = Gpu::new().unwrap();
+        let hardware_supported = if full {
+            crate::probe_hevc_hdr444(&gpu).is_ok()
+        } else {
+            crate::probe_hevc_hdr(&gpu).is_ok()
+        };
+        #[cfg(target_os = "macos")]
+        assert!(
+            hardware_supported,
+            "test machine must retain HDR hardware path"
+        );
+        let mut rendered = Vec::new();
+        for hardware in [false, true]
+            .into_iter()
+            .filter(|hw| !hw || hardware_supported)
+        {
+            let mut decoder =
+                crate::decoder::Decoder::new("hevc", 192, 128, hardware, &gpu).unwrap();
+            let mut frames = decoder
+                .decode(
+                    if full {
+                        include_bytes!("../fixtures/hevc-hdr444.bin").as_slice()
+                    } else {
+                        include_bytes!("../fixtures/hevc-hdr.bin").as_slice()
+                    },
+                    0,
+                )
+                .unwrap();
+            frames.extend(decoder.flush().unwrap());
+            let frame = frames.remove(0);
+            assert!(if full {
+                matches!(frame.info.format, 7..=9)
+            } else {
+                matches!(frame.info.format, 2 | 3)
+            });
+            assert_eq!(
+                (frame.info.transfer, frame.info.primaries, frame.info.matrix),
+                (16, 9, 2)
+            );
+            let pixels = gpu
+                .validation_pixels(
+                    &frame,
+                    Viewport {
+                        width: 192,
+                        height: 128,
+                        window_width: 192,
+                        window_height: 128,
+                        visible: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut last = None;
+            for (band, nits) in [0.0f64, 20.0, 100.0, 203.0, 400.0, 1000.0]
+                .into_iter()
+                .enumerate()
+            {
+                let at = (64 * 192 + band * 32 + 16) * 4;
+                let rgb = &pixels[at..at + 3];
+                let x = nits / 203.0;
+                let mapped = (x * (1.0 + x / 24.267) / (1.0 + x)).clamp(0.0, 1.0);
+                let srgb = if mapped <= 0.0031308 {
+                    12.92 * mapped
+                } else {
+                    1.055 * mapped.powf(1.0 / 2.4) - 0.055
+                };
+                assert!(
+                    rgb.iter().all(|c| (*c as f64 - srgb * 255.0).abs() < 5.0),
+                    "band {band}: {rgb:?}, expected {}",
+                    srgb * 255.0
+                );
+                if let Some(previous) = last {
+                    assert!(rgb[0] > previous + 8, "highlights collapsed");
+                }
+                last = Some(rgb[0]);
+            }
+            if full {
+                for x in 16..176 {
+                    let at = (112 * 192 + x) * 4;
+                    let (r, b) = (pixels[at] as i16, pixels[at + 2] as i16);
+                    assert!(
+                        if x % 2 == 0 { r - b > 50 } else { b - r > 50 },
+                        "chroma lost at pixel {x}: r={r} b={b}"
+                    );
+                }
+            }
+            rendered.push(pixels);
+        }
+        if rendered.len() < 2 {
+            return;
+        }
+        let error: u64 = rendered[0]
+            .iter()
+            .zip(&rendered[1])
+            .map(|(a, b)| a.abs_diff(*b) as u64)
+            .sum();
+        assert!(error < rendered[0].len() as u64 * 3);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU; exercises hardware 444 when available"]
+    fn full_chroma_color_planes_match_software_and_hardware() {
+        let gpu = Gpu::new().unwrap();
+        let pixels = |hardware| {
+            let mut decoder =
+                crate::decoder::Decoder::new("hevc", 192, 128, hardware, &gpu).unwrap();
+            let mut frames = decoder
+                .decode(include_bytes!("../fixtures/hevc444.bin"), 0)
+                .unwrap();
+            frames.extend(decoder.flush().unwrap());
+            let frame = frames.remove(0);
+            assert!(matches!(frame.info.format, 4..=6));
+            gpu.validation_pixels(
+                &frame,
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    width: 192,
+                    height: 128,
+                    window_width: 192,
+                    window_height: 128,
+                    visible: true,
+                },
+            )
+            .unwrap()
+        };
+        let software = pixels(false);
+        assert!(software.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        // Synthetic fixture is a repeating blue/green gradient with constant red.
+        let colors: std::collections::HashSet<_> = software
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert!(colors.len() > 128, "color planes collapsed");
+        if crate::probe_hevc444(&gpu).is_ok() {
+            let hardware = pixels(true);
+            let error: u64 = software
+                .iter()
+                .zip(&hardware)
+                .map(|(a, b)| a.abs_diff(*b) as u64)
+                .sum();
+            assert!(
+                error < software.len() as u64 * 3,
+                "hardware color conversion differs: {error}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires a native GPU and the native video SDK"]
     fn decode_convert_scale_and_readback_for_validation_only() {
         let gpu = Gpu::new().unwrap();

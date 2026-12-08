@@ -2,6 +2,10 @@
 
 Status: proposed
 
+用户选择的 Mac 启动权限快照与取消运行中锁屏查询见[主机吞吐修复](../../implemented/bug-fix/2026-12-08-macos-host-throughput.md)；原有应用身份、授权提示及采集失败处理继续适用。
+
+用户批准的协议 v4、Mac 异步媒体、文件剪贴板和 4:4:4 接入由 [uulan v4 实施](../../implemented/architecture/2026-12-08-uulan-v4-integration.md) 持有；本篇未被替代的约束继续有效。
+
 ## Problem
 
 macOS 采集与编码间的 CPU BGRA 复制和多层纹理导入增加同步成本，两套渲染抽象也增加生命周期和恢复分支。用户要求 macOS 同步 Windows 的低延迟机制，并明确授权删除两端旧实现。
@@ -13,6 +17,8 @@ macOS 采集与编码间的 CPU BGRA 复制和多层纹理导入增加同步成�
 Metal 使用四槽独立纹理池隔离解码参考帧，单个未完成展示提交，获得 drawable 后选择最新帧。CAMetalLayer 使用三张 drawable 隔离合成器交接，资源数量不等于允许应用积压多帧。配置决定与双表面对照由[三表面交接](../../implemented/bug-fix/2026-12-06-metal-drawable-pool.md)持有。GPU 完成时间不能报告为屏幕实际显示时间。
 
 ScreenCaptureKit 保存有界原生 CVPixelBuffer 引用，VideoToolbox 接收 GPU 裁剪、缩放和颜色转换结果。重配结果区分热应用和重建，能力探测必须编码样本。共享协议、输入租约、网络预算与音频独立调度继续使用现有实现。
+
+uulan 的直接 NV12 采集、Metal 缩小与 HEVC 异步提交候选由[源码研究](../../implemented/architecture/2026-12-08-uulan-research.md)持有，后续实验需保留本篇资源租约和验收边界。
 
 ## 实现状态与验证
 

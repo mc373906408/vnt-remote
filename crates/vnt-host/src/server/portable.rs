@@ -129,10 +129,9 @@ pub(super) fn normal_desktop() -> bool {
     return crate::windows::native::desktop_name()
         .is_ok_and(|name| name.eq_ignore_ascii_case("default"));
     #[cfg(target_os = "macos")]
-    vnt_macos::query(9)
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    // macOS permissions are checked at app startup, not on the media or input
+    // path. SCK errors drive capture readiness; no runtime lock-state polling.
+    true
 }
 
 impl Drop for Portable {

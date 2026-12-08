@@ -140,7 +140,11 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
     let (client, info) = client::connect_split(
         stats.clone(),
         client::ConnectParams {
-            quality_mode: "clear".into(),
+            chroma_sampling: "420".into(),
+            hdr: false,
+            hevc_hdr: false,
+            hevc_hdr444: false,
+            hevc444: false,
             mouse_mode: "absolute".into(),
             clipboard_enabled: true,
             server_config_id: None,

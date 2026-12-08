@@ -1,7 +1,9 @@
 //! 本机剪贴板的文本、无损 PNG 图片及文件来源路径。
-//! Windows 使用 OLE 按需文件读取；macOS 支持文本和图片。
+//! Windows 使用 OLE 按需文件读取；macOS 使用 Finder 延迟文件 URL。
 //! 原生快照只取得顶层路径，文件枚举与读取在剪贴板锁外执行。
 
+#[cfg(target_os = "macos")]
+pub mod files;
 pub mod image;
 #[cfg(windows)]
 mod listener;

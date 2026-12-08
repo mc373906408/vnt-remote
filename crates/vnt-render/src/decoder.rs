@@ -17,6 +17,8 @@ pub struct FrameInfo {
     pub hardware: u32,
     pub full_range: u32,
     pub matrix: u32,
+    pub transfer: u32,
+    pub primaries: u32,
     pub pts: i64,
     pub planes: [*const u8; 3],
     pub strides: [i32; 3],
@@ -169,6 +171,28 @@ impl Decoder {
                 2 => continue,
                 _ => bail!("{}", message(&error)),
             }
+        }
+    }
+}
+
+impl FrameInfo {
+    pub(crate) fn matches_format(&self, format: i32) -> bool {
+        match format {
+            0 => true,
+            1 => self.hardware != 0 && matches!(self.format, 4 | 6),
+            2 | 3 => {
+                self.hardware != 0
+                    && if format == 2 {
+                        self.format == 2
+                    } else {
+                        matches!(self.format, 7 | 9)
+                    }
+                    && self.transfer == 16
+                    && self.primaries == 9
+                    && self.matrix == 2
+                    && self.full_range == 0
+            }
+            _ => false,
         }
     }
 }

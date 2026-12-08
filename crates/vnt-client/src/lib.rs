@@ -28,7 +28,15 @@ use crate::bridge::{BridgeHandle, BridgeMsg};
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
     #[serde(default)]
-    pub quality_mode: String,
+    pub chroma_sampling: String,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(skip)]
+    pub hevc_hdr: bool,
+    #[serde(skip)]
+    pub hevc_hdr444: bool,
+    #[serde(skip)]
+    pub hevc444: bool,
     #[serde(default)]
     pub mouse_mode: String,
     #[serde(default)]
@@ -61,11 +69,22 @@ pub struct ConnectParams {
 }
 
 impl ConnectParams {
+    fn accepts_format(&self, format: i32) -> bool {
+        match format {
+            0 => true,
+            1 => self.chroma_sampling == "444" && self.hevc444,
+            2 => self.hdr && self.hevc_hdr,
+            3 => self.hdr && self.chroma_sampling == "444" && self.hevc_hdr444,
+            _ => false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.quality_mode.as_str(), "" | "smooth" | "clear")
-            || !matches!(self.mouse_mode.as_str(), "" | "absolute" | "relative")
-        {
-            return Err("无效的画质或鼠标模式".into());
+        if !matches!(self.chroma_sampling.as_str(), "" | "420" | "444") {
+            return Err("无效的色度采样参数".into());
+        }
+        if !matches!(self.mouse_mode.as_str(), "" | "absolute" | "relative") {
+            return Err("无效的鼠标模式".into());
         }
         if !vnt_proto::color_depth::valid(self.color_depth) {
             return Err("颜色深度须为 15、16、24 或 32 位".into());
@@ -112,8 +131,10 @@ impl ConnectParams {
         if self.password.len() > 1024 {
             return Err("密码过长".into());
         }
-        if !(1..=120).contains(&self.fps) || !(100..=200_000).contains(&self.bitrate_kbps) {
-            return Err("帧率须为 1–120 fps，码率须为 100–200000 kbps".into());
+        if !(1..=144).contains(&self.fps)
+            || !vnt_proto::validation::valid_target_bitrate(self.bitrate_kbps)
+        {
+            return Err("帧率须为 1–144 fps，目标码率须为 1–500 Mbps 整数".into());
         }
         if self.codecs.is_empty()
             || self
@@ -130,8 +151,9 @@ impl ConnectParams {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSessionInfo {
+    pub video_format: i32,
+    pub video_format_reason: String,
     pub mouse_mode: String,
-    pub quality_mode: String,
     pub local_system: &'static str,
     pub remote_system: &'static str,
     pub capabilities: u32,
@@ -533,7 +555,6 @@ pub async fn connect_with(
         .collect();
     channel
         .send(&ControlMessage::Hello(pb::Hello {
-            quality_mode: i32::from(params.quality_mode == "clear"),
             mouse_mode: i32::from(params.mouse_mode == "relative"),
             system: vnt_proto::system::local() as i32,
             color_depth: params.color_depth,
@@ -560,6 +581,15 @@ pub async fn connect_with(
             fps: params.fps,
             bitrate_kbps: params.bitrate_kbps,
             codecs,
+            chroma_sampling: if params.chroma_sampling == "444" {
+                2
+            } else {
+                1
+            },
+            hdr: params.hdr,
+            hevc_hdr: params.hevc_hdr,
+            hevc_hdr444: params.hevc_hdr444,
+            hevc444: params.hevc444,
             hardware_codecs: params
                 .hardware_codecs
                 .iter()
@@ -599,6 +629,14 @@ pub async fn connect_with(
     }
     let codec = vnt_proto::Codec::from_proto(welcome.codec()).ok_or("未知编码")?;
     validate_welcome(&welcome, &params.codecs, transport)?;
+    if !params.accepts_format(welcome.video_format)
+        || welcome
+            .screens
+            .iter()
+            .any(|s| !params.accepts_format(s.video_format))
+    {
+        return Err("被控选择了未协商的视频格式".into());
+    }
     if welcome.audio_enabled && !params.audio_enabled {
         return Err("服务端启用了未请求的音频".into());
     }
@@ -678,8 +716,9 @@ pub async fn connect_with(
     // 流信息缓存：初始值 + StreamReset 更新；桥在每个新 WS 连接时重发，
     // 避免前端连接前到达的分辨率更新被广播通道丢弃
     let info = ClientSessionInfo {
+        video_format: welcome.video_format,
+        video_format_reason: welcome.video_format_reason.clone(),
         mouse_mode: params.mouse_mode.clone(),
-        quality_mode: params.quality_mode.clone(),
         local_system: vnt_proto::system::name(vnt_proto::system::local()),
         remote_system: vnt_proto::system::name(vnt_proto::system::from_wire(welcome.system)?),
         capabilities: welcome.capabilities & clipboard.capabilities(),
@@ -1202,8 +1241,8 @@ pub async fn connect_with(
                                 if tcp_video_tx.send((packet.stream_id,packet.generation,frame)).await.is_err(){break "视频接收任务已结束".into();}
                             }
                             ControlMessage::StreamReset(reset)=>{
-                                if !vnt_proto::validation::valid_video_size(reset.width,reset.height)||!(1..=120).contains(&reset.fps){break "无效的屏幕流参数".into();}
-                                let json=serde_json::json!({"type":"streamInfo","streamId":packet.stream_id,"generation":packet.generation,"codec":vnt_proto::Codec::from_proto(screen.codec()).map(|c|c.as_str()).unwrap_or("h264"),"hardware":screen.hardware,"width":reset.width,"height":reset.height,"fps":reset.fps,"decoderConfig":reset.decoder_config});
+                                if !vnt_proto::validation::valid_stream_reset(&reset) || !params.accepts_format(reset.video_format){break "无效的屏幕流参数".into();}
+                                let json=serde_json::json!({"type":"streamInfo","streamId":packet.stream_id,"generation":packet.generation,"codec":vnt_proto::Codec::from_proto(reset.codec()).map(|c|c.as_str()).unwrap_or("h264"),"videoFormat":reset.video_format,"videoFormatReason":reset.video_format_reason,"epoch":reset.epoch,"hardware":screen.hardware,"width":reset.width,"height":reset.height,"fps":reset.fps,"decoderConfig":reset.decoder_config});
                                 screens::cache_stream(&stream_cache,packet.stream_id,json.clone());let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
                             }
                             ControlMessage::DesktopState(state)=>{
@@ -1424,7 +1463,8 @@ pub fn validate_welcome(
                 || s.reason.len() > 1024
                 || (s.available
                     && (!vnt_proto::validation::valid_video_size(s.width, s.height)
-                        || !(1..=120).contains(&s.fps)
+                        || !(1..=144).contains(&s.fps)
+                        || !vnt_proto::validation::valid_video_format(s.codec, s.video_format)
                         || !vnt_proto::Codec::from_proto(s.codec()).is_some_and(|codec| {
                             codecs.iter().any(|offered| offered == codec.as_str())
                         })))
@@ -1450,8 +1490,9 @@ pub fn validate_welcome(
     if !codecs.iter().any(|offered| offered == codec.as_str()) {
         return Err("服务端选择了客户端未提供的编码格式".into());
     }
-    if !vnt_proto::validation::valid_video_size(welcome.width, welcome.height)
-        || !(1..=120).contains(&welcome.fps)
+    if !vnt_proto::validation::valid_video_format(welcome.codec, welcome.video_format)
+        || !vnt_proto::validation::valid_video_size(welcome.width, welcome.height)
+        || !(1..=144).contains(&welcome.fps)
     {
         return Err("服务端返回了无效的视频参数".into());
     }
@@ -1470,4 +1511,65 @@ pub async fn send_input_events(
         send_input(tx, event).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod video_parameter_tests {
+    use super::*;
+    fn params() -> ConnectParams {
+        serde_json::from_value(serde_json::json!({
+            "host":"127.0.0.1","port":29875,"password":"test", "transport":"tcp",
+            "codecs":["hevc"],"hardwareCodecs":["hevc"],"fps":144,"bitrateKbps":500000,
+            "clipboardEnabled":false,"audioEnabled":false,"colorDepth":24,
+            "resolutionMode":"none","targetWidth":0,"targetHeight":0,"showWallpaper":true,"dragFullWindows":false,
+            "fecEnabled":false,"chromaSampling":"420","hdr":false,"hevcHdr":true,"hevc444":true,"hevcHdr444":true
+        })).unwrap()
+    }
+    #[test]
+    fn independent_preferences_accept_only_requested_and_verified_formats() {
+        let mut p = params();
+        assert!(p.validate().is_ok());
+        assert!(
+            !p.hevc_hdr && !p.hevc444 && !p.hevc_hdr444,
+            "capabilities must not come from browser parameters"
+        );
+        p.hevc_hdr = true;
+        p.hevc444 = true;
+        for chroma in ["420", "444"] {
+            for hdr in [false, true] {
+                p.chroma_sampling = chroma.into();
+                p.hdr = hdr;
+                assert!(p.accepts_format(0));
+                assert_eq!(p.accepts_format(1), chroma == "444");
+                assert_eq!(p.accepts_format(2), hdr);
+                assert!(!p.accepts_format(3));
+                p.hevc_hdr444 = true;
+                assert_eq!(p.accepts_format(3), hdr && chroma == "444");
+                p.hevc_hdr444 = false;
+            }
+        }
+    }
+    #[test]
+    fn limits_accept_144fps_and_500mbps_without_accepting_out_of_range_values() {
+        let mut p = params();
+        assert!(p.validate().is_ok());
+        for fps in [90, 144] {
+            p.fps = fps;
+            assert!(p.validate().is_ok());
+        }
+        p.fps = 145;
+        assert!(p.validate().is_err());
+        p.fps = 144;
+        for bitrate in [1000, 8000, 14000, 30000, 500000] {
+            p.bitrate_kbps = bitrate;
+            assert!(p.validate().is_ok());
+        }
+        for bitrate in [0, 100, 999, 1001, 14500, 500001] {
+            p.bitrate_kbps = bitrate;
+            assert!(p.validate().is_err());
+        }
+        p.bitrate_kbps = 500000;
+        p.chroma_sampling = "auto".into();
+        assert!(p.validate().is_err());
+    }
 }

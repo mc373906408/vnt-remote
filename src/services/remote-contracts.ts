@@ -12,6 +12,10 @@ import type {
 } from './api';
 
 export interface DecoderCapability {
+  hevc444?: boolean;
+  hevcHdr?: boolean;
+  hevcHdr444?: boolean;
+  hevcHdr444Reason?: string | null;
   codec: string;
   hardware: boolean;
   software: boolean;

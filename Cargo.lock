@@ -5546,6 +5546,7 @@ name = "vnt-clip"
 version = "0.2.0-beta.1"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "log",
  "png",
  "serde_json",

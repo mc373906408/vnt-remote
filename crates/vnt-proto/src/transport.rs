@@ -41,7 +41,7 @@ pub struct Header {
 impl Header {
     pub fn wrap(self, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER + payload.len());
-        out.extend_from_slice(b"VN3D");
+        out.extend_from_slice(b"VN4D");
         out.extend(self.session.to_be_bytes());
         out.extend(self.epoch.to_be_bytes());
         out.extend(0u32.to_be_bytes());
@@ -51,7 +51,7 @@ impl Header {
         out
     }
     pub fn decode(data: &[u8]) -> Option<(Self, &[u8])> {
-        if data.len() < HEADER || &data[..4] != b"VN3D" || data[12..16] != [0; 4] {
+        if data.len() < HEADER || &data[..4] != b"VN4D" || data[12..16] != [0; 4] {
             return None;
         }
         let h = Self {
@@ -77,7 +77,7 @@ pub fn valid_feedback(report: &crate::pb::TransportFeedback) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn v3_envelope_is_bounded_and_rejects_old_or_reserved_headers() {
+    fn v4_envelope_is_bounded_and_rejects_old_or_reserved_headers() {
         let p = Header {
             session: 3,
             epoch: 1,
@@ -89,6 +89,9 @@ mod tests {
         assert_eq!(h.id, 5);
         assert_eq!(data, b"frame");
         assert!(Header::decode(&p[..31]).is_none());
+        let mut old = p.clone();
+        old[..4].copy_from_slice(b"VN3D");
+        assert!(Header::decode(&old).is_none());
         let mut bad = p;
         bad[12] = 1;
         assert!(Header::decode(&bad).is_none());

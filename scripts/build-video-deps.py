@@ -94,6 +94,111 @@ def prefer_windows_build_tools(msys):
         str(Path(compiler).parent), str(msys / "usr/bin"), os.environ.get("PATH", "")])
 
 
+def patch_hevc444(ffmpeg):
+    """Base REXT patch; the HDR extension below upgrades its format whitelist."""
+    if "ff_DXVA2_ModeHEVC_VLD_Main10_444" in (ffmpeg / "libavcodec/dxva2.c").read_text():
+        return
+    def replace(path, before, after):
+        text = path.read_text()
+        if after in text:
+            return
+        if text.count(before) != 1:
+            raise RuntimeError(f"FFmpeg HEVC444 patch no longer applies: {path.name}")
+        path.write_text(text.replace(before, after))
+
+    dxva = ffmpeg / "libavcodec/dxva2.c"
+    anchor = "DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10,"
+    replace(dxva, anchor, "DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444,0x4008018f,0xf537,0x4b36,0x98,0xcf,0x61,0xaf,0x8a,0x2c,0x1a,0x33);\n" + anchor)
+    anchor = "static const int prof_hevc_main10[]"
+    replace(dxva, anchor, "static const int prof_hevc_main444[] = {AV_PROFILE_HEVC_REXT, AV_PROFILE_UNKNOWN};\n" + anchor)
+    anchor = "    /* HEVC/H.265 */"
+    replace(dxva, anchor, anchor + "\n    { &ff_DXVA2_ModeHEVC_VLD_Main444, AV_CODEC_ID_HEVC, prof_hevc_main444 },")
+    anchor = "    case AV_PIX_FMT_NV12:       return DXGI_FORMAT_NV12;"
+    replace(dxva, anchor, "    case AV_PIX_FMT_VUYX:       return DXGI_FORMAT_AYUV;\n" + anchor)
+    before = """    frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ?
+                            AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;"""
+    after = """    // vnt: other REXT bit depths/chroma are deliberately not advertised.
+    if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->profile == AV_PROFILE_HEVC_REXT &&
+        (avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P || frames_ctx->format != AV_PIX_FMT_D3D11))
+        return AVERROR(ENOSYS);
+    frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV444P ? AV_PIX_FMT_VUYX :
+                           avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;"""
+    replace(dxva, before, after)
+    hevc = ffmpeg / "libavcodec/hevc/hevcdec.c"
+    before = "    case AV_PIX_FMT_YUV444P:\n#if CONFIG_HEVC_VAAPI_HWACCEL"
+    after = "    case AV_PIX_FMT_YUV444P:\n#if CONFIG_HEVC_D3D11VA2_HWACCEL\n        *fmt++ = AV_PIX_FMT_D3D11; // vnt: hardware AYUV for 8-bit 4:4:4 only\n#endif\n#if CONFIG_HEVC_VAAPI_HWACCEL"
+    replace(hevc, before, after)
+
+    picture = ffmpeg / "libavcodec/dxva2_hevc.c"
+    before = """    ret = ff_dxva2_common_end_frame(avctx, h->cur_frame->f,
+                                    &ctx_pic->pp, sizeof(ctx_pic->pp),"""
+    after = """    // vnt: Main444 requires the range-extension picture parameter payload.
+    DXVA_PicParams_HEVC_RangeExt ext = { 0 };
+    const void *picture = &ctx_pic->pp;
+    unsigned picture_size = sizeof(ctx_pic->pp);
+    if (avctx->profile == AV_PROFILE_HEVC_REXT) {
+        const HEVCPPS *pps = h->pps;
+        const HEVCSPS *sps = pps->sps;
+        ext.params = ctx_pic->pp;
+        ext.transform_skip_rotation_enabled_flag = sps->transform_skip_rotation_enabled;
+        ext.transform_skip_context_enabled_flag = sps->transform_skip_context_enabled;
+        ext.implicit_rdpcm_enabled_flag = sps->implicit_rdpcm_enabled;
+        ext.explicit_rdpcm_enabled_flag = sps->explicit_rdpcm_enabled;
+        ext.extended_precision_processing_flag = sps->extended_precision_processing;
+        ext.intra_smoothing_disabled_flag = sps->intra_smoothing_disabled;
+        ext.persistent_rice_adaptation_enabled_flag = sps->persistent_rice_adaptation_enabled;
+        ext.high_precision_offsets_enabled_flag = sps->high_precision_offsets_enabled;
+        ext.cabac_bypass_alignment_enabled_flag = sps->cabac_bypass_alignment_enabled;
+        ext.cross_component_prediction_enabled_flag = pps->cross_component_prediction_enabled_flag;
+        ext.chroma_qp_offset_list_enabled_flag = pps->chroma_qp_offset_list_enabled_flag;
+        ext.diff_cu_chroma_qp_offset_depth = pps->diff_cu_chroma_qp_offset_depth;
+        ext.log2_sao_offset_scale_luma = pps->log2_sao_offset_scale_luma;
+        ext.log2_sao_offset_scale_chroma = pps->log2_sao_offset_scale_chroma;
+        ext.log2_max_transform_skip_block_size_minus2 = pps->log2_max_transform_skip_block_size - 2;
+        memcpy(ext.cb_qp_offset_list, pps->cb_qp_offset_list, sizeof(ext.cb_qp_offset_list));
+        memcpy(ext.cr_qp_offset_list, pps->cr_qp_offset_list, sizeof(ext.cr_qp_offset_list));
+        ext.chroma_qp_offset_list_len_minus1 = pps->chroma_qp_offset_list_len_minus1;
+        picture = &ext;
+        picture_size = sizeof(ext);
+    }
+    ret = ff_dxva2_common_end_frame(avctx, h->cur_frame->f,
+                                    picture, picture_size,"""
+    replace(picture, before, after)
+
+
+def patch_hevc_hdr444(ffmpeg):
+    """Extend the checked 8-bit REXT patch with Main10 4:4:4 D3D11VA/Y410."""
+    def replace(path, before, after):
+        text = path.read_text()
+        if after in text:
+            return
+        if text.count(before) != 1:
+            raise RuntimeError(f"FFmpeg HDR444 patch no longer applies: {path.name}")
+        path.write_text(text.replace(before, after))
+    dxva = ffmpeg / "libavcodec/dxva2.c"
+    replace(dxva, "DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444,",
+            "DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10_444,0x0dabeffa,0x4458,0x4602,0xbc,0x03,0x07,0x95,0x65,0x9d,0x61,0x7c);\nDEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main444,")
+    before = "    { &ff_DXVA2_ModeHEVC_VLD_Main444, AV_CODEC_ID_HEVC, prof_hevc_main444 },"
+    replace(dxva, before, before + "\n    { &ff_DXVA2_ModeHEVC_VLD_Main10_444, AV_CODEC_ID_HEVC, prof_hevc_main444 },")
+    replace(dxva, "    case AV_PIX_FMT_VUYX:       return DXGI_FORMAT_AYUV;",
+            "    case AV_PIX_FMT_XV30:       return DXGI_FORMAT_Y410;\n    case AV_PIX_FMT_VUYX:       return DXGI_FORMAT_AYUV;")
+    replace(dxva, "(avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P || frames_ctx->format != AV_PIX_FMT_D3D11)",
+            "((avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P && avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P10) || frames_ctx->format != AV_PIX_FMT_D3D11)")
+    replace(dxva, "frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV444P ? AV_PIX_FMT_VUYX :",
+            "frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV444P10 ? AV_PIX_FMT_XV30 :\n                           avctx->sw_pix_fmt == AV_PIX_FMT_YUV444P ? AV_PIX_FMT_VUYX :")
+    before = "    if (mode->codec != avctx->codec_id)"
+    after = """    // vnt: REXT uses one profile id for multiple bit depths.
+    if (IsEqualGUID(mode->guid, &ff_DXVA2_ModeHEVC_VLD_Main444) && avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P)
+        return 0;
+    if (IsEqualGUID(mode->guid, &ff_DXVA2_ModeHEVC_VLD_Main10_444) && avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P10)
+        return 0;
+    if (mode->codec != avctx->codec_id)"""
+    replace(dxva, before, after)
+    hevc = ffmpeg / "libavcodec/hevc/hevcdec.c"
+    before = "    case AV_PIX_FMT_YUV444P10:\n#if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL"
+    replace(hevc, before, "    case AV_PIX_FMT_YUV444P10:\n#if CONFIG_HEVC_D3D11VA2_HWACCEL\n        *fmt++ = AV_PIX_FMT_D3D11; // vnt: Main10 4:4:4 Y410\n#endif\n#if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
@@ -102,7 +207,7 @@ def main():
         raise RuntimeError("Supported SDK targets: Windows x64, macOS arm64")
     CACHE.mkdir(parents=True, exist_ok=True)
     stamp = PREFIX / "manifest.json"
-    manifest = {"target": PLATFORM, "sources": SOURCES, "recipe": 7,
+    manifest = {"target": PLATFORM, "sources": SOURCES, "recipe": 9,
                 "meson": "1.9.1", "ninja": "1.13.0"}
     if WINDOWS:
         # Codec headers/dispatcher share this SDK prefix. Check them even when
@@ -142,7 +247,10 @@ def main():
         # MSVC's linker expects dav1d.lib, while Meson names the static archive libdav1d.a.
         shutil.copy2(PREFIX / "lib/libdav1d.a", PREFIX / "lib/dav1d.lib")
     ffmpeg = source("ffmpeg-9.0.3")
-    if not WINDOWS:
+    if WINDOWS:
+        patch_hevc444(ffmpeg)
+        patch_hevc_hdr444(ffmpeg)
+    else:
         # A narrowly scoped, checked source patch: FFmpeg permits HEVC software
         # inside VideoToolbox by default. Our software fallback must be explicit.
         vt = ffmpeg / "libavcodec/videotoolbox.c"

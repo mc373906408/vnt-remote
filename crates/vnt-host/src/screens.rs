@@ -245,6 +245,7 @@ struct Worker {
     open: bool,
     closing: bool,
     background: bool,
+    full_chroma_disabled: bool,
     retry: tokio::time::Instant,
     rect: Option<Rect>,
     opening: Option<tokio::task::JoinHandle<Result<Backend, String>>>,
@@ -359,6 +360,9 @@ fn begin_worker(
     let mut cfg = worker.target.config.clone();
     let mut hello = hello.clone();
     let open = open.clone();
+    hello.hevc444 &= !worker.full_chroma_disabled;
+    hello.hevc_hdr &= !worker.full_chroma_disabled;
+    hello.hevc_hdr444 &= !worker.full_chroma_disabled;
     hello.transport = 2;
     hello.fec_version = 0; // FEC is applied only at the final datagram sender.
     if !control_owner {
@@ -389,6 +393,8 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     info.height = backend.welcome.height;
     info.fps = backend.welcome.fps;
     info.codec = backend.welcome.codec;
+    info.video_format = backend.welcome.video_format;
+    info.video_format_reason = backend.welcome.video_format_reason.clone();
     info.hardware = backend.welcome.hardware;
     info.available = true;
     info.reason.clear();
@@ -501,8 +507,9 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         || vnt_proto::color_depth::from_wire(hello.color_depth).is_none()
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
-        || !(1..=120).contains(&hello.fps)
-        || !(100..=200_000).contains(&hello.bitrate_kbps)
+        || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || !(1..=144).contains(&hello.fps)
+        || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || !crate::resolution::validate(
             hello.resolution_mode,
             hello.target_width,
@@ -535,6 +542,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             open: true,
             closing: false,
             background: false,
+            full_chroma_disabled: false,
             rect: None,
             opening: None,
             last_frame: tokio::time::Instant::now(),
@@ -723,13 +731,17 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     Msg::ScreenPacket(packet)=>{
                         if let Some(inner)=screen::unwrap(&packet) {
                             if let Some(w)=workers.iter_mut().find(|w|w.open && !w.closing && w.target.info.stream_id==packet.stream_id && w.target.info.generation==packet.generation) {
+                                if let Msg::VideoFormatDowngrade(request)=&inner {
+                                    if request.epoch != w.target.info.epoch || w.target.info.video_format == 0 {continue;}
+                                    w.full_chroma_disabled = true;
+                                }
                                 if let Msg::ScreenThrottle(state)=&inner {w.background=state.background;}
                                 if let Msg::LinkFeedback(report)=&inner {if let Some(fec)=&fec {fec.feedback(report);}}
                                 if matches!(inner,Msg::InputEvent(_)|Msg::ResetInput(_)|Msg::ClipboardPaste(_)) && (packet.stream_id!=active || packet.revision!=revision) {continue;}
                                 if matches!(inner,Msg::ClipboardPaste(_)) {workers[owner].send(inner);continue;}
                                 if let Msg::InputEvent(input)=inner {
                                     for input in input_order.accept(input) {w.send(Msg::InputEvent(input));}
-                                } else if matches!(inner,Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)) {
+                                } else if matches!(inner,Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)|Msg::VideoFormatDowngrade(_)) {
                                     if let Msg::ResetInput(reset)=inner {
                                         if let Some(ready)=input_order.reset(reset.sequence) {
                                             w.send(Msg::ResetInput(reset));
@@ -787,7 +799,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 if matches!(msg,Msg::VideoFrame(_)|Msg::StreamReset(_)|Msg::DesktopState(_)|Msg::StatsReport(_)|Msg::CursorUpdate(_)|Msg::InputExecution(_)) {
                     if !w.open || w.closing {continue;}
                     if let Msg::StatsReport(stats)=&msg {if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}}
-                    if let Msg::StreamReset(reset)=&msg {w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
+                    if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
                     if let Msg::DesktopState(status)=&msg {w.target.info.available=status.ready;w.target.info.reason=status.reason.clone();if status.ready{w.unavailable_since=None;}else{w.unavailable_since.get_or_insert(tokio::time::Instant::now());}revision+=1;}
                     let wrapped=screen::wrap(w.target.info.stream_id,w.target.info.generation,msg.clone());
                     if matches!(msg,Msg::VideoFrame(_)) {

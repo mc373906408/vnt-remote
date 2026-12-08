@@ -271,6 +271,7 @@ impl UdpFrameSender {
             Vec::new()
         };
         let mut fragments = fragments.peekable();
+        let fragment_count = fragments.peek().map_or(0, |(h, _)| h.frag_count);
         while let Some((header, payload)) = fragments.next() {
             let mut encoded = [0; FRAG_HEADER_LEN];
             header.encode_to(&mut encoded);
@@ -320,6 +321,29 @@ impl UdpFrameSender {
                 self.send_current(socket, target, peak_kbps, burst_bytes)
                     .await?;
                 count += 1;
+            }
+        }
+        if let Some(d) = metadata {
+            let marker = vnt_proto::recovery::FrameEnd {
+                session: session_id,
+                route: vnt_proto::recovery::Route {
+                    stream: key.stream,
+                    generation: key.generation,
+                },
+                epoch: d.epoch,
+                frame_id: d.frame_id,
+                fragments: fragment_count,
+            };
+            if let Some(repair) = &self.repair {
+                repair.complete(marker, target);
+            }
+            if let Some(packet) = marker.encode() {
+                self.packet = packet;
+                // Failure of a best-effort completion packet cannot discard a
+                // successfully transmitted reference frame. The cache repeats it.
+                let _ = self
+                    .send_current(socket, target, peak_kbps, burst_bytes)
+                    .await;
             }
         }
         Ok(count)
@@ -748,15 +772,32 @@ impl UdpVideoReceiver {
                     continue;
                 }
                 if self.fec.is_some()
-                    && self
-                        .buf
-                        .get(10)
-                        .is_none_or(|f| f & vnt_proto::recovery::FLAG_REPAIR == 0)
+                    && self.buf.get(10).is_none_or(|f| {
+                        f & (vnt_proto::recovery::FLAG_REPAIR | vnt_proto::recovery::FLAG_FRAME_END)
+                            == 0
+                    })
                 {
                     continue;
                 }
                 (len, packet_timing)
             };
+            if self.buf[..len]
+                .get(10)
+                .is_some_and(|f| f & vnt_proto::recovery::FLAG_FRAME_END != 0)
+            {
+                if let Some(marker) = vnt_proto::recovery::FrameEnd::decode(&self.buf[..len]) {
+                    if marker.session == self.reassembler.session_id()
+                        && (marker.route.stream == 0
+                            || self
+                                .allowed_screens
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&marker.route.stream)))
+                    {
+                        self.recovery.frame_end(marker, std::time::Instant::now());
+                    }
+                }
+                continue;
+            }
             if self.buf[..len]
                 .get(10)
                 .is_some_and(|flags| flags & vnt_proto::audio::FLAG_AUDIO != 0)

@@ -1,4 +1,4 @@
-//! Protocol-v1 video repair. All time enters explicitly so deadlines can be
+//! Protocol-v4 video repair. All time enters explicitly so deadlines can be
 //! tested without sleeping. A transport loss is distinct from a broken chain.
 use crate::{
     pb,
@@ -12,6 +12,68 @@ use std::{
 
 pub const FLAG_DEPENDENCIES: u8 = 0x10;
 pub const FLAG_REPAIR: u8 = 0x20;
+pub const FLAG_FRAME_END: u8 = 0x40;
+
+/// Fixed-size completion signal, outside FEC. It cannot establish a stream or
+/// epoch; only authenticated media can do that. Fragment counts never allocate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameEnd {
+    pub session: u32,
+    pub route: Route,
+    pub epoch: u64,
+    pub frame_id: u64,
+    pub fragments: u16,
+}
+impl FrameEnd {
+    pub const SIZE: usize = crate::udp::FRAG_HEADER_LEN + 24;
+    pub fn valid(self) -> bool {
+        self.route.stream <= 128
+            && (self.route.stream == 0) == (self.route.generation == 0)
+            && self.epoch != 0
+            && self.frame_id != 0
+            && self.fragments != 0
+    }
+    pub fn encode(self) -> Option<Vec<u8>> {
+        if !self.valid() {
+            return None;
+        }
+        let mut packet = vec![0; crate::udp::FRAG_HEADER_LEN];
+        FragHeader {
+            session_id: self.session,
+            frame_seq: 0,
+            frag_idx: 0,
+            frag_count: self.fragments,
+            flags: FLAG_FRAME_END,
+            pts_ms: 0,
+        }
+        .encode_to(&mut packet);
+        packet.extend(self.route.stream.to_be_bytes());
+        packet.extend(self.route.generation.to_be_bytes());
+        packet.extend(self.epoch.to_be_bytes());
+        packet.extend(self.frame_id.to_be_bytes());
+        Some(packet)
+    }
+    pub fn decode(packet: &[u8]) -> Option<Self> {
+        if packet.len() != Self::SIZE {
+            return None;
+        }
+        let (h, p) = FragHeader::decode(packet)?;
+        if h.flags != FLAG_FRAME_END || h.frame_seq != 0 || h.frag_idx != 0 || h.pts_ms != 0 {
+            return None;
+        }
+        let marker = Self {
+            session: h.session_id,
+            route: Route {
+                stream: u32::from_be_bytes(p[..4].try_into().ok()?),
+                generation: u32::from_be_bytes(p[4..8].try_into().ok()?),
+            },
+            epoch: u64::from_be_bytes(p[8..16].try_into().ok()?),
+            frame_id: u64::from_be_bytes(p[16..24].try_into().ok()?),
+            fragments: h.frag_count,
+        };
+        marker.valid().then_some(marker)
+    }
+}
 pub const MAX_REFERENCES: usize = 32;
 pub const MAX_METADATA: usize = 384;
 pub const MAX_MEMORY: usize = 32 * 1024 * 1024;
@@ -27,11 +89,24 @@ pub struct EpochMapper {
     epoch: u64,
 }
 impl EpochMapper {
-    pub fn map(&mut self, producer: u64, d: &mut pb::VideoDependencies) {
-        let source = (producer, d.epoch);
-        if self.source != Some(source) || d.frame_id <= self.previous {
+    pub fn configure(&mut self, producer: u64, source_epoch: u64) -> u64 {
+        let source = (producer, source_epoch);
+        if self.source != Some(source) {
             self.epoch = self.epoch.saturating_add(1);
             self.source = Some(source);
+            self.previous = 0;
+        }
+        self.epoch
+    }
+    pub fn source_epoch(&self, producer: u64, epoch: u64) -> Option<u64> {
+        self.source
+            .filter(|source| source.0 == producer && self.epoch == epoch)
+            .map(|source| source.1)
+    }
+    pub fn map(&mut self, producer: u64, d: &mut pb::VideoDependencies) {
+        self.configure(producer, d.epoch);
+        if d.frame_id <= self.previous {
+            self.epoch = self.epoch.saturating_add(1);
         }
         self.previous = d.frame_id;
         d.epoch = self.epoch;
@@ -116,6 +191,7 @@ struct Pending {
     packet_received_us: u64,
     meta: Option<pb::VideoDependencies>,
     header: Option<FragHeader>,
+    end_fragments: Option<u16>,
     fragments: Vec<Option<Vec<u8>>>,
     stride: Option<usize>,
     bytes: usize,
@@ -136,6 +212,7 @@ impl Pending {
             packet_received_us: 0,
             meta: None,
             header: None,
+            end_fragments: None,
             fragments: vec![],
             stride: None,
             bytes: 0,
@@ -237,6 +314,49 @@ impl Receiver {
         self.ready.pop_front()
     }
 
+    pub fn frame_end(&mut self, marker: FrameEnd, now: Instant) {
+        if !marker.valid() {
+            return;
+        }
+        self.advance(now);
+        let Some(s) = self.streams.get_mut(&marker.route) else {
+            return;
+        };
+        let id = marker.frame_id;
+        if s.epoch != marker.epoch
+            || s.maximum == 0
+            || id <= s.retired
+            || id > s.maximum.saturating_add(MAX_PENDING as u64)
+        {
+            return;
+        }
+        if s.pending.get(&id).is_some_and(|p| {
+            p.header.is_some_and(|h| h.frag_count != marker.fragments)
+                || p.end_fragments.is_some_and(|n| n != marker.fragments)
+        }) {
+            return;
+        }
+        let wait = budget(self.rtt);
+        if id > s.maximum {
+            for missing in s.maximum + 1..=id {
+                s.pending
+                    .entry(missing)
+                    .or_insert_with(|| Pending::missing(now, wait));
+            }
+            s.maximum = id;
+        }
+        if let Some(p) = s.pending.get_mut(&id) {
+            p.end_fragments = Some(marker.fragments);
+        }
+        for (_, p) in s.pending.range_mut(..=id) {
+            if !p.complete() {
+                p.suspect(now, wait);
+            }
+        }
+        self.enforce_limits();
+        self.advance(now);
+    }
+
     pub fn push(
         &mut self,
         route: Route,
@@ -335,6 +455,7 @@ impl Receiver {
             packet_received_us: 0,
             meta: None,
             header: None,
+            end_fragments: None,
             fragments: vec![],
             stride: None,
             bytes: 0,
@@ -345,6 +466,9 @@ impl Receiver {
             requests: 0,
             repaired: false,
         });
+        if p.end_fragments.is_some_and(|count| count != h.frag_count) {
+            return;
+        }
         if let Some(previous) = &p.meta {
             if previous != &meta
                 || p.header.is_some_and(|old| {
@@ -665,6 +789,26 @@ mod tests {
         assert!(r.pop().is_some());
         r
     }
+    #[test]
+    fn mapped_format_epochs_follow_configuration_and_reject_old_producers() {
+        let mut mapper = EpochMapper::default();
+        let epoch = mapper.configure(4, 2);
+        assert_eq!(mapper.source_epoch(4, epoch), Some(2));
+        let mut frame = pb::VideoDependencies {
+            epoch: 2,
+            frame_id: 1,
+            independent: true,
+            ..Default::default()
+        };
+        mapper.map(4, &mut frame);
+        assert_eq!(frame.epoch, epoch);
+        let next = mapper.configure(5, 2);
+        assert!(next > epoch);
+        assert_eq!(mapper.source_epoch(4, epoch), None);
+        assert_eq!(mapper.source_epoch(5, epoch), None);
+        assert_eq!(mapper.source_epoch(5, next), Some(2));
+    }
+
     #[test]
     fn budgets_are_bounded() {
         assert_eq!(budget(None), Duration::from_millis(30));
@@ -1033,5 +1177,99 @@ mod tests {
             ranges: vec![],
         };
         assert!(!valid_nack(&n));
+    }
+    fn end(id: u64, fragments: u16) -> FrameEnd {
+        FrameEnd {
+            session: 7,
+            route: Route::default(),
+            epoch: 1,
+            frame_id: id,
+            fragments,
+        }
+    }
+    #[test]
+    fn frame_end_exposes_static_whole_frame_without_new_pixels() {
+        let t = Instant::now();
+        let mut r = started(t);
+        r.frame_end(end(2, 3), t);
+        assert!(r.nacks(t + Duration::from_millis(4)).is_empty());
+        let n = r.nacks(t + Duration::from_millis(5));
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].frame_id, 2);
+        assert!(n[0].ranges.is_empty());
+        assert_eq!(r.stats(0).observed_missing_whole_frames, 1);
+        // Marker count is descriptive, not an allocation request.
+        assert!(r.streams[&Route::default()].pending[&2]
+            .fragments
+            .is_empty());
+        fragment(&mut r, 2, &[1], 2, 3, t + Duration::from_millis(6));
+        fragment(&mut r, 2, &[1], 0, 3, t + Duration::from_millis(7));
+        fragment(&mut r, 2, &[1], 1, 3, t + Duration::from_millis(8));
+        assert_eq!(r.pop().unwrap().1.frame_seq, 2);
+        assert_eq!(r.stats(0).lost_frames, 0);
+    }
+    #[test]
+    fn frame_end_is_scoped_bounded_and_does_not_extend_deadline() {
+        let t = Instant::now();
+        let mut r = started(t);
+        for bad in [
+            FrameEnd {
+                epoch: 2,
+                ..end(2, 3)
+            },
+            FrameEnd {
+                route: Route {
+                    stream: 1,
+                    generation: 1,
+                },
+                ..end(2, 3)
+            },
+            end(u64::MAX, 3),
+        ] {
+            r.frame_end(bad, t);
+        }
+        assert!(r.streams[&Route::default()].pending.is_empty());
+        fragment(&mut r, 2, &[1], 0, 3, t);
+        r.frame_end(end(2, 4), t); // conflicting fragment count cannot suspect.
+        assert!(r.nacks(t + Duration::from_millis(5)).is_empty());
+        r.frame_end(end(2, 3), t + Duration::from_millis(5));
+        let n = r.nacks(t + Duration::from_millis(10));
+        assert_eq!(n[0].ranges, [pb::VideoFragmentRange { first: 1, last: 2 }]);
+        for ms in [20, 34, 35, 40, 70] {
+            r.frame_end(end(2, 3), t + Duration::from_millis(ms));
+        }
+        assert_eq!(r.stats(0).timed_out_frames, 1);
+        assert!(r.streams[&Route::default()].pending.is_empty());
+        assert!(r.nacks(t + Duration::from_millis(75)).is_empty());
+        assert_eq!(r.streams[&Route::default()].epoch, 1);
+    }
+    #[test]
+    fn frame_end_wire_rejects_truncation_extra_flags_and_invalid_routes() {
+        let m = end(2, 65535);
+        let wire = m.encode().unwrap();
+        assert_eq!(FrameEnd::decode(&wire), Some(m));
+        for length in 0..wire.len() {
+            assert!(FrameEnd::decode(&wire[..length]).is_none());
+        }
+        for index in [4, 6, 10, 11] {
+            let mut bad = wire.clone();
+            bad[index] |= 1;
+            assert!(FrameEnd::decode(&bad).is_none());
+        }
+        let mut bad = wire.clone();
+        bad.push(0);
+        assert!(FrameEnd::decode(&bad).is_none());
+        assert!(FrameEnd {
+            route: Route {
+                stream: 0,
+                generation: 1
+            },
+            ..m
+        }
+        .encode()
+        .is_none());
+        let mut r = Receiver::default();
+        r.frame_end(m, Instant::now());
+        assert!(r.streams.is_empty());
     }
 }

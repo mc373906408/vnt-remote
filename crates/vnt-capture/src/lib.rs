@@ -41,7 +41,7 @@ use pacing::FramePacer;
 mod shared;
 pub use publication::CaptureCancelHandle;
 use publication::{CapturePublisher, Publication};
-pub use shared::{CaptureSubscription, SharedCapture};
+pub use shared::{CaptureEvent, CaptureSubscription, SharedCapture};
 
 /// Update the indicator for all captures in this process without recreating sources.
 pub fn set_capture_border(enabled: bool) {
@@ -631,6 +631,9 @@ fn capture_loop(
         .map_err(CaptureError::Create)?;
     let mut grabber = open_grabber(&monitor)?;
     // 只保留一个可复用候选帧；消费者仍持有时绝不改写其像素。
+    let mut hdr_failed = false;
+    #[cfg(windows)]
+    let mut capture_hdr = false;
     let mut published = false;
     // 显示器尺寸只在开流时查一次：循环内每帧查询是每帧一次系统调用。
     // 分辨率变化不主动轮询，靠下方抓帧失败时重新取尺寸来感知并更新。
@@ -655,6 +658,56 @@ fn capture_loop(
         #[cfg(target_os = "macos")]
         if monitor.size().map_err(e2s).map_err(CaptureError::Grab)? != (mw, mh) {
             return Err(CaptureError::Grab("显示模式已变化，重新创建采集流".into()));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let requested = tx.source().hdr.load(Ordering::Acquire);
+            if !requested {
+                hdr_failed = false;
+            }
+            if let Err(error) = grabber.configure(
+                tx.source().full_chroma.load(Ordering::Acquire),
+                requested && !hdr_failed,
+                target_fps.load(Ordering::Relaxed),
+            ) {
+                if !requested {
+                    return Err(CaptureError::Grab(error.to_string()));
+                }
+                hdr_failed = true;
+                log::warn!("HDR capture unavailable, retain SDR capture: {error}");
+                grabber
+                    .configure(
+                        tx.source().full_chroma.load(Ordering::Acquire),
+                        false,
+                        target_fps.load(Ordering::Relaxed),
+                    )
+                    .map_err(|e| CaptureError::Grab(e.to_string()))?;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let requested = tx.source().hdr.load(Ordering::Acquire);
+            if !requested {
+                hdr_failed = false;
+            }
+            if requested != capture_hdr && !hdr_failed {
+                if requested {
+                    match ScreenGrabber::new_hdr(&monitor) {
+                        Ok(hdr_grabber) => {
+                            grabber = hdr_grabber;
+                            capture_hdr = true;
+                        }
+                        Err(error) => {
+                            hdr_failed = true;
+                            log::warn!("HDR capture unavailable, retain SDR capture: {error}");
+                        }
+                    }
+                } else {
+                    grabber = open_grabber(&monitor)?;
+                    capture_hdr = false;
+                }
+            }
         }
 
         // 缓冲区按显示器当前尺寸分配（分辨率变化后自动扩容重试）

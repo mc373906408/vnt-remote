@@ -2,6 +2,8 @@
 
 Status: implemented
 
+Mac 真桌面与 uulan 的独占性能采样及编码器重建回归见[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)，继续遵守本篇的隔离原则。
+
 ## Problem
 
 自有仓库 [Checks 47833275035](https://github.com/mc373906408/vnt-remote/actions/runs/47833275035) 的 Windows 工作区测试在 `keyframe_refresh_preserves_single_screen_throughput` 失败：基线 6.5 fps，重复关键帧请求期间 5.5 fps，基线采样仅 13 帧，未达到原有 20 帧门槛。同一测试进程还并行运行软件编码、媒体 agent 和其他主机会话测试；历史本机批量运行也有基线不足，独立执行通过的记录。

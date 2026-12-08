@@ -210,6 +210,7 @@ fn capture_vendor_encode_decode_present_and_color() {
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../.cache/uu-low-latency/{stem}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     let raw_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../.cache/uu-low-latency/{stem}-frames.json"));
@@ -288,7 +289,17 @@ fn windows_present_resize_pause_and_release() {
     eprintln!("native window GPU: D3D11");
     let mut display = unsafe { Display::new(gpu.clone(), window.surface()) }.unwrap();
     let mut submitted = 0;
-    for (codec, data) in crate::PROBES {
+    for (codec, data) in crate::PROBES.into_iter().chain([
+        (
+            "hevc",
+            include_bytes!("../fixtures/hevc-hdr.bin").as_slice(),
+        ),
+        (
+            "hevc",
+            include_bytes!("../fixtures/hevc-hdr444.bin").as_slice(),
+        ),
+        crate::PROBES[0],
+    ]) {
         for hardware in [false, true] {
             if hardware && crate::probe_codec(&gpu, codec, data, true).is_err() {
                 continue;

@@ -40,7 +40,7 @@ static AVPixelFormat select_format(AVCodecContext *ctx, const AVPixelFormat *for
     if (decoder->hardware_format != AV_PIX_FMT_NONE) return AV_PIX_FMT_NONE;
     for (auto f = formats; *f != AV_PIX_FMT_NONE; ++f)
         if (*f == AV_PIX_FMT_YUV420P || *f == AV_PIX_FMT_YUVJ420P || *f == AV_PIX_FMT_NV12 ||
-            *f == AV_PIX_FMT_P010LE || *f == AV_PIX_FMT_YUV420P10LE) return *f;
+            *f == AV_PIX_FMT_P010LE || *f == AV_PIX_FMT_YUV420P10LE || *f == AV_PIX_FMT_NV24 || *f == AV_PIX_FMT_YUV444P || *f == AV_PIX_FMT_YUV444P10LE || *f == AV_PIX_FMT_P410LE) return *f;
     return AV_PIX_FMT_NONE;
 }
 
@@ -123,6 +123,7 @@ extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info,
         info->texture_width = av->width;
         info->texture_height = av->height;
         info->pts = av->pts;
+        info->transfer = av->color_trc; info->primaries = av->color_primaries;
         info->full_range = av->color_range == AVCOL_RANGE_JPEG;
         info->matrix = av->colorspace == AVCOL_SPC_BT470BG || av->colorspace == AVCOL_SPC_SMPTE170M ? 1 :
                        av->colorspace == AVCOL_SPC_BT2020_NCL ? 2 : 0;
@@ -140,6 +141,10 @@ extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info,
             switch (av->format) {
             case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P: info->format = 0; break;
             case AV_PIX_FMT_NV12: info->format = 1; break;
+            case AV_PIX_FMT_NV24: info->format = 4; break;
+            case AV_PIX_FMT_YUV444P: info->format = 5; break;
+            case AV_PIX_FMT_P410LE: info->format = 7; break;
+            case AV_PIX_FMT_YUV444P10LE: info->format = 8; break;
             case AV_PIX_FMT_P010LE: info->format = 2; break;
             case AV_PIX_FMT_YUV420P10LE: info->format = 3; break;
             default: throw std::runtime_error("Unsupported decoded pixel format");

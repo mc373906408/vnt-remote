@@ -116,7 +116,7 @@ fn build_native(manifest: &std::path::Path) {
         "cargo:rustc-link-search=native={}",
         sdk.join("lib").display()
     );
-    for name in ["vpl", "d3d11", "dxgi"] {
+    for name in ["vpl", "d3d11", "dxgi", "d3dcompiler"] {
         println!("cargo:rustc-link-lib={name}");
     }
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

@@ -64,6 +64,6 @@ mod tests {
         for value in [0, -1, 7, i32::MAX] {
             assert!(from_wire(value).is_err());
         }
-        assert_eq!(crate::PROTO_VER, 3);
+        assert_eq!(crate::PROTO_VER, 4);
     }
 }
