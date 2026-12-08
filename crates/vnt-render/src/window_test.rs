@@ -17,6 +17,53 @@ use windows::{
 mod motion;
 
 #[test]
+#[ignore = "requires Intel QSV and hardware D3D11VA; keeps one decoder across rate resets"]
+fn qsv_rate_changes_keep_the_existing_hardware_decoder_and_gpu_import_alive() {
+    use vnt_codec::{QualityTier, ReconfigureResult};
+    let gpu = Gpu::new().unwrap();
+    for codec in [vnt_proto::Codec::H264, vnt_proto::Codec::Hevc] {
+        let mut encoder = vnt_codec::create_encoder(codec, true).unwrap();
+        let mut params = vnt_codec::EncodeParams::new(1920, 1080, 60, 30000);
+        params.gop = 600;
+        encoder.configure(&params).unwrap();
+        assert!(encoder.name().starts_with("QSV"));
+        let mut decoder = Decoder::new(codec.as_str(), 1920, 1080, true, &gpu).unwrap();
+        let mut pixels = vec![128; 1920 * 1080 * 4];
+        let mut frame = 0;
+        let mut decoded = 0;
+        for kbps in [30000, 8000, 14000, 21000, 30000] {
+            params.bitrate_kbps = kbps;
+            assert!(!matches!(
+                encoder.reconfigure(&params, QualityTier::Speed).unwrap(),
+                ReconfigureResult::Rebuilt { .. }
+            ));
+            for _ in 0..30 {
+                pixels[0] = frame as u8;
+                let mut output = Vec::new();
+                encoder
+                    .encode(&pixels, frame * 1000 / 60, &mut output)
+                    .unwrap();
+                for packet in output {
+                    for result in decoder.decode(&packet.data, packet.pts_ms as u32).unwrap() {
+                        assert_ne!(result.info.hardware, 0);
+                        gpu.probe_import(Arc::new(result)).unwrap();
+                        decoded += 1;
+                    }
+                }
+                frame += 1;
+            }
+        }
+        for result in decoder.flush().unwrap() {
+            assert_ne!(result.info.hardware, 0);
+            gpu.probe_import(Arc::new(result)).unwrap();
+            decoded += 1;
+        }
+        assert_eq!(decoded, 150);
+        eprintln!("{codec:?}: {decoded} frames decoded and GPU-imported across four rate changes without a decoder replacement");
+    }
+}
+
+#[test]
 #[ignore = "opens a moving capture stimulus; requires vendor encoder and D3D11VA"]
 fn capture_vendor_encode_decode_present_and_color() {
     use std::time::Instant;

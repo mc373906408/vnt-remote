@@ -406,7 +406,11 @@ pub fn video_viewport(
                 .iter()
                 .any(|s| s.stream_id == target.stream_id && s.generation == target.generation)
         {
-            return Err("画面代次已变化".into());
+            // Viewports are asynchronous snapshots. A stream reset can reach
+            // Rust before the WebView sees its revision; the next snapshot
+            // will resubmit. Keep ownership checks strict, but ignore stale
+            // layout work without surfacing a failure or changing the view.
+            return Ok(());
         }
     }
     video

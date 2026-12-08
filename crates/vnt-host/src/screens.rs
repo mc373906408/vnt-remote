@@ -13,7 +13,7 @@ use tokio::{
     io::DuplexStream,
     sync::{mpsc, RwLock},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 use vnt_net::tcp::ControlChannel;
 use vnt_proto::{control::ControlMessage as Msg, pb, screen};
 
@@ -237,10 +237,10 @@ struct Worker {
     incoming: Option<mpsc::Receiver<Msg>>,
     media_incoming: Option<mpsc::Receiver<Msg>>,
     files_incoming: Option<mpsc::Receiver<Msg>>,
-    file_tx: Option<mpsc::Sender<Msg>>,
+    file_tx: Option<PollSender<Msg>>,
     outgoing: Option<mpsc::Sender<Msg>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    video_tx: Option<mpsc::Sender<Msg>>,
+    video_tx: Option<PollSender<Msg>>,
     video_task: Option<tokio::task::JoinHandle<()>>,
     open: bool,
     closing: bool,
@@ -268,6 +268,32 @@ impl Drop for Worker {
     }
 }
 impl Worker {
+    fn new(target: Target, bitrate_kbps: u32) -> Self {
+        Self {
+            target,
+            backend: None,
+            incoming: None,
+            media_incoming: None,
+            files_incoming: None,
+            file_tx: None,
+            outgoing: None,
+            tasks: Vec::new(),
+            video_tx: None,
+            video_task: None,
+            open: true,
+            closing: false,
+            background: false,
+            full_chroma_disabled: false,
+            rect: None,
+            opening: None,
+            last_frame: tokio::time::Instant::now(),
+            failed: Arc::new(AtomicBool::new(false)),
+            send_bitrate: Arc::new(AtomicU32::new(bitrate_kbps)),
+            unavailable_since: None,
+            retry: tokio::time::Instant::now(),
+        }
+    }
+
     fn stop_backend(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
@@ -308,18 +334,19 @@ async fn next_event(workers: &mut [Worker], next: &mut usize) -> (usize, Option<
             for offset in 0..workers.len() {
                 let i = (*next + offset) % workers.len();
                 let worker = &mut workers[i];
-                if lane == 2
-                    && worker
-                        .video_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.capacity() == 0)
-                    && worker.open
-                    && !worker.closing
-                {
-                    continue;
-                }
-                if lane == 1 && worker.file_tx.as_ref().is_some_and(|tx| tx.capacity() == 0) {
-                    continue;
+                // Reserve capacity with a waker. Merely checking capacity()
+                // parks this lane until unrelated control traffic or a timer.
+                let forward = match lane {
+                    1 => worker.file_tx.as_mut(),
+                    2 if worker.open && !worker.closing => worker.video_tx.as_mut(),
+                    _ => None,
+                };
+                if let Some(tx) = forward {
+                    match tx.poll_reserve(cx) {
+                        std::task::Poll::Pending => continue,
+                        std::task::Poll::Ready(Err(_)) => return std::task::Poll::Ready((i, None)),
+                        std::task::Poll::Ready(Ok(())) => {}
+                    }
                 }
                 let incoming = match lane {
                     0 => &mut worker.incoming,
@@ -433,7 +460,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }));
-    worker.file_tx = Some(file_tx);
+    worker.file_tx = Some(PollSender::new(file_tx));
     worker.media_incoming = Some(media_rx);
     worker.files_incoming = Some(files_rx);
     let (video_tx, mut video_rx) = mpsc::channel::<Msg>(2);
@@ -473,7 +500,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }));
-    worker.video_tx = Some(video_tx);
+    worker.video_tx = Some(PollSender::new(video_tx));
     worker.incoming = Some(incoming_rx);
     worker.outgoing = Some(tx);
     worker.backend = Some(backend);
@@ -528,29 +555,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     }
     let mut workers: Vec<_> = targets
         .into_iter()
-        .map(|target| Worker {
-            target,
-            backend: None,
-            incoming: None,
-            media_incoming: None,
-            files_incoming: None,
-            file_tx: None,
-            outgoing: None,
-            tasks: Vec::new(),
-            video_tx: None,
-            video_task: None,
-            open: true,
-            closing: false,
-            background: false,
-            full_chroma_disabled: false,
-            rect: None,
-            opening: None,
-            last_frame: tokio::time::Instant::now(),
-            failed: Arc::new(AtomicBool::new(false)),
-            send_bitrate: Arc::new(AtomicU32::new(hello.bitrate_kbps)),
-            unavailable_since: None,
-            retry: tokio::time::Instant::now(),
-        })
+        .map(|target| Worker::new(target, hello.bitrate_kbps))
         .collect();
     let owner = workers
         .iter()
@@ -805,10 +810,10 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     if matches!(msg,Msg::VideoFrame(_)) {
                         if !w.target.info.available{continue;}
                         w.last_frame=tokio::time::Instant::now();
-                        if let Some(tx)=&w.video_tx {
+                        if let Some(tx)=&mut w.video_tx {
                             // Never drop a reference frame locally: backpressure this
                             // worker while the other workers retain independent queues.
-                            tokio::select!{_ = transport.cancel.cancelled()=>break, result=tx.send(wrapped)=>{if result.is_err(){w.failed.store(true,Ordering::Release);}}}
+                            if tx.send_item(wrapped).is_err(){w.failed.store(true,Ordering::Release);}
                         }
                     } else {
                         writer.send_owned(wrapped).await.map_err(|e|e.to_string())?;
@@ -821,7 +826,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     writer.send_owned(msg).await.map_err(|e|e.to_string())?;
                 } else if i==owner && !matches!(msg,Msg::Pong(_)|Msg::Welcome(_)) {
                     if matches!(msg,Msg::ClipboardReply(_)|Msg::ClipboardImageChunk(_)){
-                        if let Some(tx)=&workers[i].file_tx{tx.try_send(msg).map_err(|_|"文件转发通道已关闭")?;}
+                        if let Some(tx)=&mut workers[i].file_tx{tx.send_item(msg).map_err(|_|"文件转发通道已关闭")?;}
                     }else if let (Some(udp),Msg::AudioFrame(frame))=(&transport.udp,&msg){
                         if let Some(target)=*transport.peer.read().await{let _=tokio::time::timeout(Duration::from_millis(10),vnt_net::udp::send_audio(udp,target,transport.session_id,frame,fec.as_ref())).await;}
                     }else{writer.send_owned(msg).await.map_err(|e|e.to_string())?;}
@@ -909,6 +914,107 @@ fn geometry(workers: &[Worker]) -> Vec<(u32, bool, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_worker() -> Worker {
+        let monitor = vnt_capture::synthetic_monitor(0, 100, 100);
+        let config = AppConfig::initial(std::slice::from_ref(&monitor));
+        Worker::new(targets(&config, &[monitor]).unwrap().remove(0), 8000)
+    }
+
+    #[tokio::test]
+    async fn draining_a_full_forwarding_queue_wakes_the_pending_lane_without_a_timer() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Wake, Waker},
+        };
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        for files in [false, true] {
+            let mut worker = test_worker();
+            let (output, mut sink) = mpsc::channel(1);
+            output.try_send(Msg::RequestKeyframe).unwrap();
+            let (input, source) = mpsc::channel(1);
+            if files {
+                worker.file_tx = Some(PollSender::new(output));
+                worker.files_incoming = Some(source);
+                input
+                    .try_send(Msg::ClipboardReply(Default::default()))
+                    .unwrap();
+            } else {
+                worker.video_tx = Some(PollSender::new(output));
+                worker.media_incoming = Some(source);
+                input.try_send(Msg::VideoFrame(Default::default())).unwrap();
+            }
+            let mut workers = [worker];
+            let mut next = 0;
+            let wake = Arc::new(Woken::default());
+            let waker = Waker::from(wake.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut event = Box::pin(next_event(&mut workers, &mut next));
+            assert!(event.as_mut().poll(&mut cx).is_pending());
+            wake.0.store(false, Ordering::Release);
+            assert!(matches!(sink.try_recv(), Ok(Msg::RequestKeyframe)));
+            assert!(
+                wake.0.load(Ordering::Acquire),
+                "capacity must wake the screen router"
+            );
+            let Poll::Ready((0, Some(message))) = event.as_mut().poll(&mut cx) else {
+                panic!("the queued message must become ready as soon as capacity returns");
+            };
+            drop(event);
+            let sender = if files {
+                workers[0].file_tx.as_mut()
+            } else {
+                workers[0].video_tx.as_mut()
+            }
+            .unwrap();
+            sender.send_item(message).unwrap();
+            assert!(if files {
+                matches!(sink.try_recv(), Ok(Msg::ClipboardReply(_)))
+            } else {
+                matches!(sink.try_recv(), Ok(Msg::VideoFrame(_)))
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saturated_video_lane_preserves_control_and_other_screens() {
+        let mut workers = [test_worker(), test_worker()];
+        let (video, mut sink) = mpsc::channel(1);
+        video.try_send(Msg::RequestKeyframe).unwrap();
+        workers[0].video_tx = Some(PollSender::new(video));
+        let (input, source) = mpsc::channel(1);
+        input.try_send(Msg::VideoFrame(Default::default())).unwrap();
+        workers[0].media_incoming = Some(source);
+        let (control, source) = mpsc::channel(1);
+        control.try_send(Msg::Ping(Default::default())).unwrap();
+        workers[0].incoming = Some(source);
+        let (other, source) = mpsc::channel(1);
+        other.try_send(Msg::VideoFrame(Default::default())).unwrap();
+        workers[1].media_incoming = Some(source);
+        let mut next = 0;
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (0, Some(Msg::Ping(_)))
+        ));
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (1, Some(Msg::VideoFrame(_)))
+        ));
+        sink.try_recv().unwrap();
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (0, Some(Msg::VideoFrame(_)))
+        ));
+    }
     #[tokio::test]
     async fn initial_failure_reports_the_backend_reason_to_the_controller() {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);

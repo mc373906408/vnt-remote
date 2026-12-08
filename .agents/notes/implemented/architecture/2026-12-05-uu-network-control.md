@@ -2,6 +2,8 @@
 
 Status: implemented
 
+Windows 混合模式的发送队列恢复唤醒由[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)补足；本篇的连接预算与公平准入约束继续有效。
+
 Mac 会话就绪和输入路径中的系统查询由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)收窄；本篇的网络状态、输入租约和拥塞控制保持原义。
 
 用户批准的协议 v4、Mac 异步媒体、文件剪贴板和 4:4:4 接入由 [uulan v4 实施](2026-12-08-uulan-v4-integration.md) 持有；本篇未被替代的约束继续有效。

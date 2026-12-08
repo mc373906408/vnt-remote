@@ -11,13 +11,14 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 pub struct ScreenGrabber {
     cursor_embedded:bool,
     native: super::native::NativePool,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
+    output: IDXGIOutput1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: Option<ID3D11Texture2D>,
@@ -73,7 +74,8 @@ impl ScreenGrabber {
             let duplication = output.DuplicateOutput(&device)?;
             Ok(Self {
                 cursor_embedded:true,
-                duplication,
+                duplication: Some(duplication),
+                output,
                 device,
                 context,
                 staging: None,
@@ -84,19 +86,31 @@ impl ScreenGrabber {
     }
     fn next_texture(&mut self) -> io::Result<Option<(ID3D11Texture2D, DxgiFrameGuard)>> {
         unsafe {
+            if self.duplication.is_none() {
+                self.duplication = Some(self.output.DuplicateOutput(&self.device)?);
+            }
+            let duplication = self.duplication.as_ref().unwrap();
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_resource = None;
 
             if let Err(error) =
-                self.duplication
-                    .AcquireNextFrame(250, &mut frame_info, &mut desktop_resource)
+                duplication.AcquireNextFrame(0, &mut frame_info, &mut desktop_resource)
             {
                 if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(None); // An idle desktop is not a failed capture session.
                 }
+                if error.code() == DXGI_ERROR_ACCESS_LOST {
+                    // DWM/fullscreen transitions invalidate duplication, not
+                    // necessarily the desktop, device or video format. Release
+                    // it and reopen on the next paced capture tick. Real desktop
+                    // switches remain scoped by DesktopCapture's before/after
+                    // checks; do not publish cached pixels across this boundary.
+                    self.invalidate_duplication();
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "DXGI duplication is reopening"));
+                }
                 return Err(error.into());
             }
-            let guard = DxgiFrameGuard(self.duplication.clone());
+            let guard = DxgiFrameGuard(duplication.clone());
             // DXGI reports whether the pointer is supplied separately. When it
             // is part of the desktop bitmap the controller must not draw it twice.
             if frame_info.LastMouseUpdateTime != 0 {self.cursor_embedded=!frame_info.PointerPosition.Visible.as_bool();}
@@ -107,6 +121,12 @@ impl ScreenGrabber {
             let desktop_texture: ID3D11Texture2D = desktop_resource.cast()?;
             Ok(Some((desktop_texture, guard)))
         }
+    }
+    fn invalidate_duplication(&mut self) {
+        self.duplication = None;
+        self.native = Default::default();
+        self.staging = None;
+        self.staging_key = (0, 0, 0);
     }
     pub fn next_native_frame(&mut self) -> io::Result<std::sync::Arc<super::NativeFrame>> {
         self.native.retire();
@@ -155,6 +175,68 @@ impl Drop for DxgiFrameGuard {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, time::{Duration, Instant}};
+
+    fn frame(grabber: &mut ScreenGrabber) -> Arc<super::super::NativeFrame> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match grabber.next_native_frame() {
+                Ok(frame) => return frame,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("DXGI recovery did not produce a frame: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real interactive Windows desktop and D3D11"]
+    fn duplication_reopens_without_reusing_pixels_from_the_invalidated_source() {
+        // Service capture binds its fresh worker to the active desktop before
+        // enumerating outputs. Reproduce that boundary in this libtest thread.
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+            fn SetThreadDesktop(desktop: isize) -> i32;
+            fn CloseDesktop(desktop: isize) -> i32;
+        }
+        struct Desktop(isize);
+        impl Drop for Desktop {
+            fn drop(&mut self) { unsafe { CloseDesktop(self.0); } }
+        }
+        let desktop = Desktop(unsafe { OpenInputDesktop(0, 0, 0x01FF) });
+        assert_ne!(desktop.0, 0, "{}", io::Error::last_os_error());
+        assert_ne!(unsafe { SetThreadDesktop(desktop.0) }, 0, "{}", io::Error::last_os_error());
+        let mut capture = Monitor::all().unwrap().into_iter().find_map(|monitor| {
+            match ScreenGrabber::new(&monitor) {
+                Ok(capture) => {
+                    eprintln!("DXGI acceptance on monitor {}", monitor.index());
+                    Some(capture)
+                }
+                Err(error) => {
+                    eprintln!("DXGI monitor {} unavailable: {error}", monitor.index());
+                    None
+                }
+            }
+        }).expect("an attached display supporting DXGI duplication");
+        let mut previous = frame(&mut capture);
+        for _ in 0..5 {
+            capture.invalidate_duplication();
+            assert!(capture.duplication.is_none());
+            assert_eq!(capture.native.latest().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            let recovered = frame(&mut capture);
+            assert!(!Arc::ptr_eq(&previous, &recovered));
+            assert!(recovered.width > 0 && recovered.height > 0);
+            assert!(!recovered.cpu_pixels().unwrap().is_empty());
+            previous = recovered;
         }
     }
 }

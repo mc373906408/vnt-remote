@@ -123,6 +123,33 @@ describe('native display state', () => {
     });
     expect(display.activeStreamId.value).toBe(2);
   });
+  it('ignores a viewport failure that completes after a newer screen snapshot', async () => {
+    let reject!: (reason: string) => void;
+    vi.mocked(remoteDisplay.viewport).mockImplementationOnce(
+      () => new Promise((_, fail) => (reject = fail)),
+    );
+    receive({ type: 'streamInfo', streamId: 1, generation: 2, width: 1280, height: 720 });
+    await nextTick();
+    receive({
+      type: 'screensState',
+      revision: 3,
+      activeStreamId: 1,
+      screens: [screen(1, 2), screen(2)],
+      detachedScreens: [],
+    });
+    reject('old viewport failed');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(display.lastError.value).toBe('');
+    expect(remoteDisplay.viewport).toHaveBeenLastCalledWith(
+      42,
+      { streamId: 1, generation: 2, revision: 3 },
+      expect.anything(),
+    );
+    vi.mocked(remoteDisplay.viewport).mockRejectedValueOnce('current viewport failed');
+    receive({ type: 'streamInfo', streamId: 1, generation: 3, width: 1280, height: 720 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(display.lastError.value).toBe('current viewport failed');
+  });
   it('hides the native surface on desktop pause and ignores callbacks after close', async () => {
     receive({ type: 'desktopState', ready: false, reason: 'locked' });
     await nextTick();

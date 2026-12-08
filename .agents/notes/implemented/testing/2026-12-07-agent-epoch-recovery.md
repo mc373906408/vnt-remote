@@ -2,6 +2,8 @@
 
 Status: implemented
 
+真实 Windows 采集失效、码率重建及 viewport 异步竞争由[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)持有；本篇继续约束线上公告代次的恢复判定。
+
 ## Problem
 
 自有仓库第三轮 [Checks 47843247269](https://github.com/mc373906408/vnt-remote/actions/runs/47843247269) 的 Windows 工作区测试有 153 项通过，`persistent_media_pipe_recovers_epochs_without_rehandshake` 在收到代次 1 的消息时，因实时采集快照已经是代次 2 而失败。主机延迟建立采集订阅，`DesktopCapture::attach` 会增加代次；此前发送的 Desktop 状态通知仍可以留在管道中。把通知的发布代次与接收时刻的可变状态比较，给合法的启动时序增加了不成立的同步要求。

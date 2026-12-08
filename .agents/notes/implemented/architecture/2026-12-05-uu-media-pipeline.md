@@ -2,6 +2,8 @@
 
 Status: implemented
 
+Windows duplication 原地恢复、QSV 码率 Reset 与转发容量唤醒见[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)，真实桌面切换与配置公告约束继续有效。
+
 Mac 的逐帧权限阻塞、编码器恢复与本机 uulan 对照由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)持有；它不改变实际显示计时与 Windows GPU 租约约束。
 
 独立色度、HDR 像素转换与高帧率参数由[色度与 HDR 契约](2026-12-08-independent-chroma-hdr.md)扩展；资源租约和无常态 CPU 回读约束继续适用。

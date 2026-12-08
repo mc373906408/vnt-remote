@@ -137,6 +137,21 @@ macOS 直接执行 Cargo 时需要设置 `MACOSX_DEPLOYMENT_TARGET=14.0`，与�
 
 原始日志、修复前和中间版本二进制、SHA-256、动画源码及对照脚本保留在 `target/uulan-fix-20261208/`。生命周期和权限策略的取舍见[主机吞吐修复](../.agents/notes/implemented/bug-fix/2026-12-08-macos-host-throughput.md)。
 
+## Windows 画面恢复与 TCP/混合模式对照
+
+`windows_live_stream` 需要显式 `VNT_SERVICE_DIAGNOSTICS=1`，仅收取视频、状态和统计，不注入输入或操作剪贴板。默认在 Windows 读取已安装服务配置，凭据只在进程内使用。设置 `VNT_DIAGNOSTIC_HOST`、`VNT_DIAGNOSTIC_PORT`、`VNT_DIAGNOSTIC_PASSWORD` 可改测独立主机；Mac 运行时必须提供端口和密码。`VNT_DIAGNOSTIC_SECONDS` 默认每种传输 35 秒，范围 5–120；`VNT_DIAGNOSTIC_STABLE=1` 要求预热 3 秒后无新视频配置、无采集暂停。它计量收到的压缩帧，不包含解码与显示。
+
+Windows 交互桌面可运行 `cargo run --release -p vnt-host --example windows_stream_probe`，同样需要上述显式开关、临时端口和密码。它使用生产 DesktopCapture 与真实硬件编码，240 秒后退出，关闭输入、音频和剪贴板，不安装服务或保存配置。`VNT_DIAGNOSTIC_MOTION=1` 打开自动关闭的移动测试窗口。主机退出期限包含探测与客户端测试时间；两种传输必须在期限内完成，不能把退出后的拒绝连接算作产品连接错误。
+
+2026-12-08 在 Intel Iris Plus 655 上使用 1920×1080 持续运动、HEVC 硬编、SDR 4:2:0、目标 60fps/30Mbps、FEC 关闭；每项连接 35 秒、预热 3 秒后的接收均值：
+
+| 收流路径           | TCP fps | TCP+UDP fps | 预热后重配／采集暂停 |
+| ------------------ | ------: | ----------: | -------------------: |
+| Windows 本机回环   |   57.03 |       58.31 |                  0/0 |
+| Windows→Mac 局域网 |   57.09 |       56.19 |                  0/0 |
+
+原始证据位于 `target/windows-stream-recovery-20261208/`。此前已安装版 35 秒诊断中混合模式出现采集失效和反复新代次；该基线没有相同的显式动画，也使用已安装的服务代理，不能直接据此计算新主机整体提升比例。修复边界、QSV 连续码率更新、硬解验证与 DXGI 专项验收限制见[Windows 画面恢复](../.agents/notes/implemented/bug-fix/2026-12-08-windows-stream-recovery.md)。
+
 ## 实机验收与解释
 
 桥接帧率不包含 WebView 解码、绘制或显示延迟；私有内存不包含 WebView 进程树。需单独检查原生应用显示 FPS、解码延迟和应用加 WebView 的总内存。抓屏与编码可并行，不能将平均耗时直接相加估算 FPS。

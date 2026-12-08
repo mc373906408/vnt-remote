@@ -580,4 +580,51 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "requires an Intel QSV adapter; verifies hardware rate changes without replacement"]
+    fn qsv_rate_adaptation_preserves_the_encoder_and_emits_valid_in_band_keyframes() {
+        for codec in [vnt_proto::Codec::H264, vnt_proto::Codec::Hevc] {
+            let mut params = EncodeParams::new(1920, 1080, 60, 30000);
+            params.gop = 600;
+            let mut encoder =
+                NativeEncoder::new(codec, &params, QualityTier::Speed, std::ptr::null_mut())
+                    .unwrap();
+            assert!(
+                encoder.name().starts_with("QSV"),
+                "this acceptance test requires Intel QSV"
+            );
+            let handle = encoder.handle;
+            let pixels = vec![128; params.width as usize * params.height as usize * 4];
+            let mut tracker = crate::dependencies::FrameTracker::new(codec);
+            let mut frame = 0;
+            for kbps in [30000, 8000, 14000, 21000, 30000] {
+                params.bitrate_kbps = kbps;
+                let applied = encoder.reconfigure(&params, QualityTier::Speed).unwrap();
+                assert!(
+                    !matches!(applied, ReconfigureResult::Rebuilt { .. }),
+                    "{codec:?} at {kbps}: {applied:?}"
+                );
+                assert_eq!(encoder.handle, handle);
+                for i in 0..30 {
+                    let mut output = Vec::new();
+                    let pts = frame * 1000 / 60;
+                    encoder.encode(&pixels, pts, &mut output).unwrap();
+                    assert_eq!(output.len(), 1);
+                    assert_eq!(output[0].pts_ms, pts);
+                    let dependency = tracker.frame(&output[0].data, output[0].keyframe);
+                    assert!(!dependency.unknown);
+                    if i == 0 {
+                        assert!(output[0].keyframe && dependency.independent);
+                    }
+                    assert_eq!(
+                        dependency.epoch, 1,
+                        "an in-band reset keeps the transport epoch"
+                    );
+                    frame += 1;
+                }
+                eprintln!("{codec:?} {kbps} kbps: {applied:?}, encoder retained, independently decodable keyframe");
+            }
+        }
+    }
 }
