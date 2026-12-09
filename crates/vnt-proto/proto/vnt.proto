@@ -442,6 +442,12 @@ message SessionEnd {
 }
 
 // S→C 周期统计（约 1s 一次）
+message EncoderStatus {
+  string name = 1; // 实际编码实例，不能用协商阶段的能力名称代替
+  bool hardware = 2;
+  string fallback_reason = 3; // 无回退时为空
+}
+
 message StatsReport {
   uint32 fps = 1;
   uint32 bitrate_kbps = 2;
@@ -452,6 +458,7 @@ message StatsReport {
   uint32 applied_fps = 7;
   uint32 applied_bitrate_kbps = 8;
   optional uint32 loss_permille = 9;
+  EncoderStatus encoder = 10; // 可缺省，兼容此前 v4 对端
 }
 
 // C→S, one report per second, including when no video arrives.

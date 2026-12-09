@@ -202,7 +202,8 @@ export function useNativeDisplay(
       lastError.value = stats.value.reason;
     } else if (
       message.type === 'screenStats' &&
-      Number(message.streamId) === activeStreamId.value
+      Number(message.streamId) === activeStreamId.value &&
+      (message.generation == null || Number(message.generation) === selected.value?.generation)
     ) {
       screenStats.value = message as unknown as ClientStats;
     } else if (message.type === 'videoReset') {
@@ -228,6 +229,7 @@ export function useNativeDisplay(
       frameReady.value = false;
       stats.value.pipeline = null;
       stats.value.input = null;
+      screenStats.value = null;
       updateViewport();
     },
     { flush: 'post' },

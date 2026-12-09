@@ -1927,43 +1927,46 @@ async fn handle_channel<
                 if capture_session.is_cancelled() {
                     return;
                 }
-                pipeline_loop(PipelineContext {
-                    full_chroma: matches!(
-                        video_format,
-                        pb::VideoFormat::VideoYuv4448 | pb::VideoFormat::VideoHdr44410
-                    ),
-                    hdr: matches!(
-                        video_format,
-                        pb::VideoFormat::VideoHdr42010 | pb::VideoFormat::VideoHdr44410
-                    ),
-                    format_downgrade,
-                    cursor_composition: cursor_negotiated,
-                    expected_monitor,
-                    region,
-                    service_desktop,
-                    portable,
-                    scale_target,
-                    color_depth,
-                    control_connected,
-                    udp_reconfigure,
-                    adapt_local_wait: transport == vnt_proto::Transport::Tcp && files_managed,
-                    codec,
-                    capture,
-                    fps,
-                    bitrate_kbps: bitrate,
-                    hardware_encode,
-                    capture_session,
-                    keyframe_gate,
-                    receiver_distress,
-                    feedback,
-                    background,
-                    sent_stats,
-                    control_tx: pipeline_control_tx,
-                    net_tx,
-                    abort_tx,
-                    pipeline_cancel,
-                    runtime,
-                });
+                pipeline_loop(
+                    PipelineContext {
+                        full_chroma: matches!(
+                            video_format,
+                            pb::VideoFormat::VideoYuv4448 | pb::VideoFormat::VideoHdr44410
+                        ),
+                        hdr: matches!(
+                            video_format,
+                            pb::VideoFormat::VideoHdr42010 | pb::VideoFormat::VideoHdr44410
+                        ),
+                        format_downgrade,
+                        cursor_composition: cursor_negotiated,
+                        expected_monitor,
+                        region,
+                        service_desktop,
+                        portable,
+                        scale_target,
+                        color_depth,
+                        control_connected,
+                        udp_reconfigure,
+                        adapt_local_wait: transport == vnt_proto::Transport::Tcp && files_managed,
+                        codec,
+                        capture,
+                        fps,
+                        bitrate_kbps: bitrate,
+                        hardware_encode,
+                        capture_session,
+                        keyframe_gate,
+                        receiver_distress,
+                        feedback,
+                        background,
+                        sent_stats,
+                        control_tx: pipeline_control_tx,
+                        net_tx,
+                        abort_tx,
+                        pipeline_cancel,
+                        runtime,
+                    },
+                    video::create_encoder,
+                );
             }) {
             Ok(h) => h,
             Err(e) => {
@@ -2420,7 +2423,14 @@ struct PipelineContext {
     runtime: tokio::runtime::Handle,
 }
 
-fn pipeline_loop(context: PipelineContext) {
+fn pipeline_loop(
+    context: PipelineContext,
+    create_encoder: impl Fn(
+        vnt_proto::Codec,
+        bool,
+        &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn VideoEncoder>, vnt_codec::EncodeError>,
+) {
     let _timer = vnt_net::timing::TimerResolution::acquire();
     let PipelineContext {
         mut full_chroma,
@@ -2482,7 +2492,7 @@ fn pipeline_loop(context: PipelineContext) {
     let capture_wake = subscription.cancel_handle();
     let encoder_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || capture_wake.wake());
     let mut encoder: Box<dyn VideoEncoder> =
-        match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+        match create_encoder(codec, hardware_encode, &encoder_wake) {
             Ok(e) => e,
             Err(e) => {
                 fatal!("创建编码器失败: {e}");
@@ -2533,6 +2543,40 @@ fn pipeline_loop(context: PipelineContext) {
     let mut colors = crate::color_depth::Quantizer::new(color_depth);
     let session_clock = Instant::now();
     let mut desktop_generation = 0;
+    macro_rules! announce_config {
+        ($width:expr, $height:expr, $fps:expr) => {{
+            if !control_connected.load(Ordering::Acquire) {
+                udp_reconfigure.store(true, Ordering::Release);
+            }
+            if control_tx
+                .try_send(stream_config(
+                    service_desktop.is_some(),
+                    desktop_generation,
+                    pb::StreamReset {
+                        codec: codec.to_proto() as i32,
+                        video_format: match (hdr, full_chroma) {
+                            (false, false) => pb::VideoFormat::VideoYuv4208,
+                            (false, true) => pb::VideoFormat::VideoYuv4448,
+                            (true, false) => pb::VideoFormat::VideoHdr42010,
+                            (true, true) => pb::VideoFormat::VideoHdr44410,
+                        } as i32,
+                        video_format_reason: runtime_format_reason.clone(),
+                        epoch: dependencies.epoch() + 1,
+                        width: $width,
+                        height: $height,
+                        fps: $fps,
+                        decoder_config: Vec::new(),
+                    },
+                ))
+                .is_err()
+            {
+                fatal!("流参数更新无法送达，结束会话");
+                break;
+            }
+            config_revision += 1;
+            dependencies.reset(config_revision);
+        }};
+    }
     macro_rules! deliver {
         ($packets:expr) => {{
             let mut downstream_closed = false;
@@ -2615,7 +2659,7 @@ fn pipeline_loop(context: PipelineContext) {
             hdr = false;
             subscription.set_hdr(false);
             subscription.set_full_chroma(false);
-            match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+            match create_encoder(codec, hardware_encode, &encoder_wake) {
                 Ok(fresh) => {
                     encoder = fresh;
                 }
@@ -2738,7 +2782,7 @@ fn pipeline_loop(context: PipelineContext) {
             };
             if frame_generation != desktop_generation {
                 desktop_generation = frame_generation;
-                match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+                match create_encoder(codec, hardware_encode, &encoder_wake) {
                     Ok(fresh) => {
                         encoder = fresh;
                         output_permits.clear();
@@ -2845,7 +2889,7 @@ fn pipeline_loop(context: PipelineContext) {
             let generation = portable.generation.load(Ordering::Acquire);
             if generation as u64 != desktop_generation {
                 desktop_generation = generation as u64;
-                match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+                match create_encoder(codec, hardware_encode, &encoder_wake) {
                     Ok(fresh) => {
                         encoder = fresh;
                         output_permits.clear();
@@ -2882,23 +2926,25 @@ fn pipeline_loop(context: PipelineContext) {
             .map(|p| p.width != frame.width || p.height != frame.height)
             .unwrap_or(true);
         if dims_changed {
-            if !control_connected.load(Ordering::Acquire) {
-                udp_reconfigure.store(true, Ordering::Release);
-            }
             let target = congestion.target();
             let mut params =
                 vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
             params.full_chroma = full_chroma;
             params.hdr = hdr;
-            let mut configured =
-                configure_for_frame(encoder.as_mut(), &params, &mut configure_failures);
+            let mut configured = configure_for_frame(&params, &mut configure_failures, || {
+                #[cfg(windows)]
+                if let Some(native) = &source_frame.native {
+                    return encoder.configure_for_source(&params, native);
+                }
+                encoder.configure(&params)
+            });
             if (full_chroma || hdr) && !matches!(configured, Ok(true)) {
                 downgrade!();
             }
             // Drivers can reject valid even region dimensions (for example very small crops).
             // Preserve the negotiated codec and exact visible rectangle with a software encoder.
             if region.is_some() && matches!(configured, Ok(false)) && encoder.is_hardware() {
-                if let Ok(mut software) = video::create_encoder(codec, false, &encoder_wake) {
+                if let Ok(mut software) = create_encoder(codec, false, &encoder_wake) {
                     if software.configure(&params).is_ok() {
                         tracing::info!(
                             encoder = software.name(),
@@ -2950,40 +2996,10 @@ fn pipeline_loop(context: PipelineContext) {
             congestion.applied_successfully(target);
             // First capture may already differ from the monitor dimensions in
             // Welcome (a display mode switch can race the handshake).
-            if control_tx
-                .try_send(stream_config(
-                    service_desktop.is_some(),
-                    desktop_generation,
-                    pb::StreamReset {
-                        codec: codec.to_proto() as i32,
-                        video_format: if hdr {
-                            if full_chroma {
-                                3
-                            } else {
-                                2
-                            }
-                        } else if full_chroma {
-                            1
-                        } else {
-                            0
-                        },
-                        video_format_reason: runtime_format_reason.clone(),
-                        epoch: dependencies.epoch() + 1,
-                        width: frame.width,
-                        height: frame.height,
-                        fps: cur_fps,
-                        decoder_config: Vec::new(),
-                    },
-                ))
-                .is_err()
-            {
-                fatal!("流参数更新无法送达，结束会话");
-                break;
-            }
+            announce_config!(frame.width, frame.height, cur_fps);
+            encoder.take_stream_restart();
             output_permits.clear();
             frame_timings.clear();
-            config_revision += 1;
-            dependencies.reset(config_revision);
             if let Some(old) = cur_params.take() {
                 tracing::info!(
                     "分辨率变化 {}x{} → {}x{}",
@@ -3020,40 +3036,10 @@ fn pipeline_loop(context: PipelineContext) {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
                     if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
-                        if control_tx
-                            .try_send(stream_config(
-                                service_desktop.is_some(),
-                                desktop_generation,
-                                pb::StreamReset {
-                                    codec: codec.to_proto() as i32,
-                                    video_format: if hdr {
-                                        if full_chroma {
-                                            3
-                                        } else {
-                                            2
-                                        }
-                                    } else if full_chroma {
-                                        1
-                                    } else {
-                                        0
-                                    },
-                                    video_format_reason: runtime_format_reason.clone(),
-                                    epoch: dependencies.epoch() + 1,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    fps: target.fps,
-                                    decoder_config: Vec::new(),
-                                },
-                            ))
-                            .is_err()
-                        {
-                            fatal!("流参数更新无法送达，结束会话");
-                            break;
-                        }
+                        announce_config!(frame.width, frame.height, target.fps);
+                        encoder.take_stream_restart();
                         output_permits.clear();
                         frame_timings.clear();
-                        config_revision += 1;
-                        dependencies.reset(config_revision);
                         keyframe_gate.request_urgent();
                     }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
@@ -3186,6 +3172,16 @@ fn pipeline_loop(context: PipelineContext) {
             }
             continue;
         }
+        if encoder.take_stream_restart() {
+            // The replacement may already have produced its first keyframe.
+            // Keep this submission's permit and timing under the new epoch.
+            announce_config!(frame.width, frame.height, cur_fps);
+            output_permits.retain(|pts, _| *pts == pts_ms);
+            frame_timings.retain(|(pts, _, _)| *pts == pts_ms);
+            if !packets.iter().any(|packet| packet.keyframe) {
+                keyframe_gate.request_urgent();
+            }
+        }
         encode_failures = 0;
         stats_inputs += 1;
         stats_capture_ms += frame.capture_ms as u64;
@@ -3219,6 +3215,11 @@ fn pipeline_loop(context: PipelineContext) {
                     applied_fps: congestion.applied().fps,
                     applied_bitrate_kbps: congestion.applied().kbps,
                     loss_permille: congestion.loss_permille(now),
+                    encoder: Some(pb::EncoderStatus {
+                        name: encoder.name().to_owned(),
+                        hardware: encoder.is_hardware(),
+                        fallback_reason: encoder.fallback_reason().to_owned(),
+                    }),
                 }));
             }
             let cap_dropped = subscription.dropped_frames();
@@ -3424,11 +3425,11 @@ struct EncodeParamsNow {
 /// 每帧尝试一次；模式切换期间丢弃尺寸不匹配的帧，最多跨后续帧重试两次。
 /// 只有成功配置后，调用方才能更新尺寸并发送 StreamReset。
 fn configure_for_frame(
-    encoder: &mut dyn VideoEncoder,
     params: &vnt_codec::EncodeParams,
     failures: &mut u8,
+    configure: impl FnOnce() -> Result<(), vnt_codec::EncodeError>,
 ) -> Result<bool, vnt_codec::EncodeError> {
-    match encoder.configure(params) {
+    match configure() {
         Ok(()) => {
             *failures = 0;
             Ok(true)
@@ -3663,15 +3664,15 @@ mod configure_tests {
         let p = EncodeParams::new(1280, 720, 30, 4000);
         let mut failures = 0;
         for _ in 0..2 {
-            assert!(!configure_for_frame(&mut encoder, &p, &mut failures).unwrap());
+            assert!(!configure_for_frame(&p, &mut failures, || encoder.configure(&p)).unwrap());
             assert_eq!(encoder.configured_width, 640);
         }
-        assert!(configure_for_frame(&mut encoder, &p, &mut failures).unwrap());
+        assert!(configure_for_frame(&p, &mut failures, || encoder.configure(&p)).unwrap());
         assert_eq!(encoder.configured_width, 1280);
         assert_eq!(failures, 0);
         // A later display switch gets a fresh retry budget and its own parameters.
         let next = EncodeParams::new(1920, 1080, 30, 4000);
-        assert!(!configure_for_frame(&mut encoder, &next, &mut failures).unwrap());
+        assert!(!configure_for_frame(&next, &mut failures, || encoder.configure(&next)).unwrap());
         assert_eq!(encoder.attempts, [1280, 1280, 1280, 1920]);
     }
 
@@ -3685,17 +3686,153 @@ mod configure_tests {
         let mut failures = 0;
         for width in [1280, 1920] {
             let p = EncodeParams::new(width, 720, 30, 4000);
-            assert!(!configure_for_frame(&mut encoder, &p, &mut failures).unwrap());
+            assert!(!configure_for_frame(&p, &mut failures, || encoder.configure(&p)).unwrap());
         }
-        let error = configure_for_frame(
-            &mut encoder,
-            &EncodeParams::new(2560, 1440, 30, 4000),
-            &mut failures,
-        )
-        .unwrap_err();
+        let p = EncodeParams::new(2560, 1440, 30, 4000);
+        let error = configure_for_frame(&p, &mut failures, || encoder.configure(&p)).unwrap_err();
         assert!(error.to_string().contains("display mode switching"));
         assert_eq!(encoder.attempts.len(), 3);
         assert_eq!(encoder.configured_width, 640);
+    }
+}
+
+#[cfg(test)]
+mod encoder_restart_tests {
+    use super::*;
+    use vnt_codec::{EncodeError, EncodeParams, EncodedPacket};
+
+    #[derive(Default)]
+    struct SwitchingEncoder {
+        submissions: u32,
+        restarted: bool,
+    }
+
+    impl VideoEncoder for SwitchingEncoder {
+        fn codec(&self) -> vnt_proto::Codec {
+            vnt_proto::Codec::H264
+        }
+        fn is_hardware(&self) -> bool {
+            self.submissions < 2
+        }
+        fn name(&self) -> &str {
+            if self.is_hardware() {
+                "native test"
+            } else {
+                "software test"
+            }
+        }
+        fn fallback_reason(&self) -> &str {
+            if self.is_hardware() {
+                ""
+            } else {
+                "native encoder failed"
+            }
+        }
+        fn take_stream_restart(&mut self) -> bool {
+            std::mem::take(&mut self.restarted)
+        }
+        fn configure(&mut self, _: &EncodeParams) -> Result<(), EncodeError> {
+            Ok(())
+        }
+        fn encode(
+            &mut self,
+            _: &[u8],
+            pts_ms: u64,
+            out: &mut Vec<EncodedPacket>,
+        ) -> Result<(), EncodeError> {
+            self.submissions += 1;
+            self.restarted = self.submissions == 2;
+            out.push(EncodedPacket {
+                data: vec![1],
+                pts_ms,
+                keyframe: self.submissions <= 2,
+                encode_end_us: None,
+            });
+            Ok(())
+        }
+        fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_keyframe_uses_announced_epoch_and_reports_active_encoder() {
+        let (control_tx, mut control_rx) = mpsc::channel(32);
+        let (net_tx, mut net_rx) = mpsc::channel(2);
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let resources = SessionResources {
+            capture_session: SessionCapture::default(),
+            pipeline_cancel: CancellationToken::new(),
+            tasks: Vec::new(),
+        };
+        let context = PipelineContext {
+            full_chroma: false,
+            hdr: false,
+            format_downgrade: Default::default(),
+            cursor_composition: true,
+            expected_monitor: None,
+            region: None,
+            service_desktop: None,
+            portable: None,
+            scale_target: None,
+            color_depth: 24,
+            control_connected: Arc::new(AtomicBool::new(true)),
+            udp_reconfigure: Default::default(),
+            adapt_local_wait: false,
+            codec: vnt_proto::Codec::H264,
+            capture: SharedCapture::synthetic(64, 64),
+            fps: 30,
+            bitrate_kbps: 8000,
+            hardware_encode: true,
+            capture_session: resources.capture_session.clone(),
+            keyframe_gate: Default::default(),
+            receiver_distress: Default::default(),
+            feedback: Default::default(),
+            background: Default::default(),
+            sent_stats: Default::default(),
+            control_tx,
+            net_tx,
+            abort_tx,
+            pipeline_cancel: resources.pipeline_cancel.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let worker = std::thread::spawn(move || {
+            pipeline_loop(context, |_, _, _| Ok(Box::new(SwitchingEncoder::default())));
+        });
+
+        let verified = tokio::time::timeout(Duration::from_secs(5), async {
+            for revision in 1..=2 {
+                let frame = net_rx.recv().await.unwrap();
+                let ControlMessage::StreamReset(config) = control_rx.try_recv().unwrap() else {
+                    panic!("expected configuration before encoding output");
+                };
+                assert!(frame.keyframe);
+                assert_eq!(frame.config_revision, revision);
+                let dependencies = frame.dependencies.unwrap();
+                assert_eq!(dependencies.epoch, config.epoch);
+                assert_eq!(dependencies.frame_id, 1);
+                assert!(dependencies.timing.is_some());
+            }
+            let status = loop {
+                tokio::select! {
+                    message = control_rx.recv() => {
+                        let ControlMessage::StatsReport(report) = message.unwrap() else {
+                            panic!("unexpected extra stream reset");
+                        };
+                        break report.encoder.unwrap();
+                    }
+                    frame = net_rx.recv() => assert_eq!(frame.unwrap().config_revision, 2),
+                }
+            };
+            assert_eq!(status.name, "software test");
+            assert!(!status.hardware);
+            assert_eq!(status.fallback_reason, "native encoder failed");
+        })
+        .await;
+        drop(resources);
+        worker.join().unwrap();
+        verified.unwrap();
+        assert!(!*abort_rx.borrow());
     }
 }
 

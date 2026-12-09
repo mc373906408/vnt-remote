@@ -207,6 +207,7 @@ export interface ClientTraffic {
 }
 
 export interface ClientStats {
+  encoder?: { name: string; hardware: boolean; fallbackReason: string } | null;
   sessionId: number;
   rttMs: number;
   serverFps: number | null;

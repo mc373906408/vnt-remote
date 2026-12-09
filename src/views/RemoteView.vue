@@ -247,6 +247,10 @@ const formatReason = computed(
   () => decoder.streamInfo.value?.videoFormatReason || props.session.videoFormatReason || '',
 );
 const streamFps = computed(() => decoder.streamInfo.value?.fps ?? props.session.fps);
+const actualEncoder = computed(() => decoder.screenStats.value?.encoder);
+const encoderName = computed(() => actualEncoder.value?.name ?? props.session.encoderName);
+const encoderHardware = computed(() => actualEncoder.value?.hardware ?? props.session.hardware);
+const encoderFallbackReason = computed(() => actualEncoder.value?.fallbackReason ?? '');
 const liveFps = computed(() => (closedReason.value ? 0 : decoder.stats.value.displayedFps));
 function formatTrafficSpeed(bytesPerSecond: number) {
   return bytesPerSecond >= 1_000_000
@@ -407,9 +411,14 @@ onUnmounted(() => {
         <span v-if="viewOnly" class="rchip view" title="被控端未允许控制：本窗口只能观看">
           观看模式
         </span>
-        <span class="rchip ok chip-codec">
+        <span
+          class="rchip chip-codec"
+          :class="encoderFallbackReason ? 'warn' : 'ok'"
+          :title="encoderFallbackReason || encoderName"
+        >
           <b>{{ (decoder.streamInfo.value?.codec ?? session.codec).toUpperCase() }}</b> ·
-          {{ session.hardware ? '硬件编码' : '软件编码' }}
+          {{ encoderHardware ? '硬件编码' : '软件编码'
+          }}{{ encoderFallbackReason ? ' · 兼容回退' : '' }}
         </span>
         <span
           class="rchip"
@@ -505,7 +514,16 @@ onUnmounted(() => {
     </header>
 
     <div ref="stageRef" class="stage" tabindex="0" @contextmenu="onStageContextMenu">
-      <div ref="canvasRef" class="video-surface"></div>
+      <div
+        ref="canvasRef"
+        class="video-surface"
+        :class="{
+          'hide-local-cursor':
+            !viewOnly &&
+            (session.mouseMode ?? 'absolute') === 'absolute' &&
+            decoder.frameReady.value,
+        }"
+      ></div>
 
       <!-- 全屏浮条：自动隐藏，顶部边缘唤出；指标样式与标题栏一致。
            stop 全部冒泡：stage 上的监听会把点击/滚轮转发给远端 -->
@@ -746,7 +764,11 @@ onUnmounted(() => {
             </div>
             <div>
               <dt>编码器</dt>
-              <dd class="num">{{ session.encoderName }}</dd>
+              <dd class="num">{{ encoderName }}</dd>
+            </div>
+            <div v-if="encoderFallbackReason">
+              <dt>编码回退</dt>
+              <dd>{{ encoderFallbackReason }}</dd>
             </div>
             <div>
               <dt>本机解码器</dt>
@@ -1215,6 +1237,9 @@ onUnmounted(() => {
   max-height: 100%;
   background: transparent;
   outline: none;
+}
+.stage .video-surface.hide-local-cursor {
+  cursor: none;
 }
 
 /* ---------- 全屏居中浮条 ---------- */

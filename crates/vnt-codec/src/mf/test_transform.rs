@@ -5,6 +5,121 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::E_NOTIMPL;
 
+#[windows_core::implement(ICodecAPI)]
+struct RateApi {
+    modifiable: windows_core::HRESULT,
+    accept: bool,
+    readback: Option<u32>,
+    sets: Arc<Mutex<usize>>,
+}
+
+impl ICodecAPI_Impl for RateApi_Impl {
+    fn IsSupported(&self, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn IsModifiable(&self, _: *const GUID) -> windows_core::HRESULT {
+        self.modifiable
+    }
+    fn GetValue(&self, _: *const GUID) -> windows_core::Result<VARIANT> {
+        self.readback
+            .map(variant_u32)
+            .ok_or_else(|| E_NOTIMPL.into())
+    }
+    fn SetValue(&self, _: *const GUID, _: *const VARIANT) -> windows_core::Result<()> {
+        *self.sets.lock().unwrap() += 1;
+        if self.accept {
+            Ok(())
+        } else {
+            Err(E_NOTIMPL.into())
+        }
+    }
+    fn GetParameterRange(
+        &self,
+        _: *const GUID,
+        _: *mut VARIANT,
+        _: *mut VARIANT,
+        _: *mut VARIANT,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetParameterValues(
+        &self,
+        _: *const GUID,
+        _: *mut *mut VARIANT,
+        _: *mut u32,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetDefaultValue(&self, _: *const GUID) -> windows_core::Result<VARIANT> {
+        Err(E_NOTIMPL.into())
+    }
+    fn RegisterForEvent(&self, _: *const GUID, _: isize) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn UnregisterForEvent(&self, _: *const GUID) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetAllDefaults(&self) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetValueWithNotify(
+        &self,
+        _: *const GUID,
+        _: *const VARIANT,
+        _: *mut *mut GUID,
+        _: *mut u32,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetAllDefaultsWithNotify(&self, _: *mut *mut GUID, _: *mut u32) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetAllSettings(
+        &self,
+        _: windows_core::Ref<'_, windows::Win32::System::Com::IStream>,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetAllSettings(
+        &self,
+        _: windows_core::Ref<'_, windows::Win32::System::Com::IStream>,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SetAllSettingsWithNotify(
+        &self,
+        _: windows_core::Ref<'_, windows::Win32::System::Com::IStream>,
+        _: *mut *mut GUID,
+        _: *mut u32,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+#[test]
+fn rate_update_requires_writable_support_and_matching_driver_readback() {
+    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    for (modifiable, accept, readback, expected, calls) in [
+        (S_FALSE, true, Some(8_000_000), false, 0),
+        (E_NOTIMPL, true, Some(8_000_000), false, 0),
+        (S_OK, true, Some(8_000_000), false, 1),
+        (S_OK, false, Some(6_006_000), false, 1),
+        (S_OK, true, None, false, 1),
+        (S_OK, true, Some(6_006_000), true, 1),
+    ] {
+        let sets = Arc::new(Mutex::new(0));
+        let api: ICodecAPI = RateApi {
+            modifiable,
+            accept,
+            readback,
+            sets: sets.clone(),
+        }
+        .into();
+        assert_eq!(update_bitrate(&api, 6006), expected);
+        assert_eq!(*sets.lock().unwrap(), calls);
+    }
+}
+
 #[derive(Default)]
 struct Script {
     rejections: usize,
@@ -289,6 +404,8 @@ fn encoder(rejections: usize, asynchronous: bool) -> (MfEncoder, Arc<Mutex<Scrip
             name: "scripted MFT".into(),
             transform: SendPtr(transform),
             codec_api: None,
+            bitrate_writable: false,
+            stream_restarted: false,
             gen,
             need_input_tokens: 0,
             have_output: 0,

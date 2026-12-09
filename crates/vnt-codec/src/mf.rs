@@ -128,6 +128,26 @@ fn variant_bool(b: bool) -> VARIANT {
     var
 }
 
+fn update_bitrate(api: &ICodecAPI, kbps: u32) -> bool {
+    unsafe {
+        // S_FALSE is a successful HRESULT, but explicitly means read-only.
+        // Some Intel MFTs also return success from SetValue while keeping the
+        // old rate. Never publish an applied budget without reading it back.
+        if api.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) != windows::Win32::Foundation::S_OK
+            || api
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(kbps * 1000))
+                .is_err()
+        {
+            return false;
+        }
+        api.GetValue(&CODECAPI_AVEncCommonMeanBitRate)
+            .is_ok_and(|value| {
+                value.Anonymous.Anonymous.vt == VT_UI4
+                    && value.Anonymous.Anonymous.Anonymous.ulVal == kbps * 1000
+            })
+    }
+}
+
 /// 枚举的媒体类型可能携带默认分辨率的裁剪、步长和样本长度。
 /// 调整尺寸时必须一起替换，否则不同厂商会按旧布局读取 NV12。
 fn set_frame_layout(mt: &IMFMediaType, p: &EncodeParams, raw: bool) -> windows_core::Result<()> {
@@ -244,13 +264,18 @@ fn attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
 
 /// 探测本机 MF 编码能力（硬件 AV1/HEVC/H264 + 微软软件 H264）。
 pub fn probe_caps() -> Vec<EncoderCap> {
+    probe_caps_for(&[
+        vnt_proto::Codec::Av1,
+        vnt_proto::Codec::Hevc,
+        vnt_proto::Codec::H264,
+    ])
+}
+
+/// Only enumerate formats without a verified native encoder. An empty list never starts MF.
+pub(crate) fn probe_caps_for(codecs: &[vnt_proto::Codec]) -> Vec<EncoderCap> {
     let mut caps = Vec::new();
-    for (codec, hw) in [
-        (vnt_proto::Codec::Av1, true),
-        (vnt_proto::Codec::Hevc, true),
-        (vnt_proto::Codec::H264, true),
-    ] {
-        if enum_names(codec, hw)
+    for &codec in codecs {
+        if enum_names(codec, true)
             .iter()
             .any(|n| !n.contains("Microsoft"))
         {
@@ -264,9 +289,10 @@ pub fn probe_caps() -> Vec<EncoderCap> {
             });
         }
     }
-    if enum_names(vnt_proto::Codec::H264, false)
-        .iter()
-        .any(|n| n.contains("Microsoft"))
+    if codecs.contains(&vnt_proto::Codec::H264)
+        && enum_names(vnt_proto::Codec::H264, false)
+            .iter()
+            .any(|n| n.contains("Microsoft"))
     {
         caps.push(EncoderCap {
             hevc_hdr: false,
@@ -394,6 +420,8 @@ pub struct MfEncoder {
     name: String,
     transform: SendPtr<IMFTransform>,
     codec_api: Option<SendPtr<ICodecAPI>>,
+    bitrate_writable: bool,
+    stream_restarted: bool,
     /// 异步 MFT 事件接口（同线程轮询消费）。
     gen: Option<SendPtr<IMFMediaEventGenerator>>,
     /// 待消费的 NeedInput 令牌数。
@@ -506,25 +534,33 @@ static MFT_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 impl MfEncoder {
     /// 按能力优先级创建：硬件 → 微软软件 H264。
     pub fn new(codec: vnt_proto::Codec) -> Result<Self, EncodeError> {
+        Self::new_selected(codec, true)
+    }
+
+    pub(crate) fn new_selected(
+        codec: vnt_proto::Codec,
+        hardware: bool,
+    ) -> Result<Self, EncodeError> {
         com_init_on_this_thread();
         ensure_mf_started();
         let _guard = MFT_CREATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let hw = enum_activates(codec, true)
-            .into_iter()
-            .find(|(n, _)| !n.contains("Microsoft"));
-        let (name, activate, hardware) = match hw {
-            Some((n, a)) => (n, a, true),
-            None => {
-                if codec != vnt_proto::Codec::H264 {
-                    return Err(EncodeError::Create(format!("无可用 {codec:?} 硬件编码器")));
-                }
-                enum_activates(codec, false)
-                    .into_iter()
-                    .find(|(n, _)| n.contains("Microsoft"))
-                    .map(|(n, a)| (n, a, false))
-                    .ok_or_else(|| EncodeError::Create(format!("无可用 {codec:?} MFT 编码器")))?
-            }
+        let hardware_encoder = if hardware {
+            enum_activates(codec, true)
+                .into_iter()
+                .find(|(name, _)| !name.contains("Microsoft"))
+                .map(|(name, activate)| (name, activate, true))
+        } else {
+            None
+        };
+        let (name, activate, hardware) = match hardware_encoder {
+            Some(encoder) => encoder,
+            None if codec == vnt_proto::Codec::H264 => enum_activates(codec, false)
+                .into_iter()
+                .find(|(name, _)| name.contains("Microsoft"))
+                .map(|(name, activate)| (name, activate, false))
+                .ok_or_else(|| EncodeError::Create(format!("无可用 {codec:?} MFT 编码器")))?,
+            None => return Err(EncodeError::Create(format!("无可用 {codec:?} 硬件编码器"))),
         };
 
         let activated = unsafe { activate.ActivateObject::<IMFTransform>() };
@@ -564,6 +600,8 @@ impl MfEncoder {
             name,
             transform: SendPtr(transform),
             codec_api,
+            bitrate_writable: false,
+            stream_restarted: false,
             gen,
             need_input_tokens: 0,
             have_output: 0,
@@ -611,6 +649,9 @@ impl MfEncoder {
             }
         }
         self.refresh_output_info()?;
+        self.bitrate_writable = self.codec_api.as_ref().is_some_and(|api| unsafe {
+            api.IsModifiable(&CODECAPI_AVEncCommonMeanBitRate) == windows::Win32::Foundation::S_OK
+        });
         self.params = Some(*p);
         self.force_idr = true; // 新编码器首帧要求 IDR
         self.first_sample = true;
@@ -1132,19 +1173,15 @@ impl VideoEncoder for MfEncoder {
                 // Runtime changes must actually be acknowledged by the
                 // driver. Optional initialization hints may fail silently,
                 // but claiming a new applied bitrate cannot.
-                if let Some(api) = &self.codec_api {
-                    let result = unsafe {
-                        api.SetValue(
-                            &CODECAPI_AVEncCommonMeanBitRate,
-                            &variant_u32(p.bitrate_kbps * 1000),
-                        )
-                    };
-                    if result.is_ok() {
-                        self.params = Some(*p);
-                        return Ok(());
-                    }
-                    log::debug!("MFT 不支持码率热更新，使用新实例配置: {result:?}");
+                if self
+                    .codec_api
+                    .as_ref()
+                    .is_some_and(|api| update_bitrate(api, p.bitrate_kbps))
+                {
+                    self.params = Some(*p);
+                    return Ok(());
                 }
+                log::debug!("MFT 码率热更新不可用或回读不符，使用新实例配置");
                 // No usable CodecAPI (or changed GOP): negotiate a replacement
                 // below. Failure preserves the old encoder and its parameters.
             }
@@ -1159,8 +1196,25 @@ impl VideoEncoder for MfEncoder {
         // 成功后销毁旧 MFT，旧尺寸的在途样本随之丢弃（上层发送 StreamReset）。
         let mut replacement = Self::new(self.codec)?;
         replacement.gpu_disabled = self.gpu_disabled;
+        let reuse_gpu = self
+            .params
+            .is_some_and(|old| old.width == p.width && old.height == p.height && old.fps == p.fps)
+            && self.gpu.is_some();
+        if reuse_gpu {
+            // Bind before type negotiation, as on the initial GPU path. Keep
+            // ownership on the old encoder until all replacement setup succeeds.
+            unsafe {
+                replacement.transform.ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER,
+                    self.gpu.as_ref().unwrap().manager.as_raw() as usize,
+                )?;
+            }
+        }
         replacement.configure_initial(p)?;
         replacement.configuration_serial = self.configuration_serial + 1;
+        if reuse_gpu {
+            replacement.gpu = self.gpu.take();
+        }
         *self = replacement;
         Ok(())
     }
@@ -1168,9 +1222,12 @@ impl VideoEncoder for MfEncoder {
     fn runtime_capabilities(&self) -> crate::RuntimeCapabilities {
         crate::RuntimeCapabilities {
             gpu_transform: self.hardware && !self.gpu_disabled,
-            bitrate_reconfigure: self.codec_api.is_some(),
+            bitrate_reconfigure: self.bitrate_writable,
             quality_tiers: false,
         }
+    }
+    fn take_stream_restart(&mut self) -> bool {
+        std::mem::take(&mut self.stream_restarted)
     }
     fn reconfigure(
         &mut self,
@@ -1223,6 +1280,8 @@ impl VideoEncoder for MfEncoder {
         if (frame.width, frame.height) != (p.width, p.height) {
             return Ok(false);
         }
+        let stream_restarted = self.stream_restarted || !self.first_sample;
+        let previous_len = out.len();
         let result = (|| {
             if self.gpu.as_ref().is_none_or(|g| !g.same_device(frame)) {
                 let gpu = gpu::GpuInput::new(frame, &p)?;
@@ -1244,6 +1303,7 @@ impl VideoEncoder for MfEncoder {
                 }
                 replacement.gpu = Some(gpu);
                 replacement.configure_initial(&p)?;
+                replacement.stream_restarted = stream_restarted;
                 *self = replacement;
                 log::info!("{}：GPU BGRA → NV12 → MFT，无像素回读", self.name);
             }
@@ -1265,6 +1325,8 @@ impl VideoEncoder for MfEncoder {
             let mut replacement = Self::new(self.codec)?;
             replacement.gpu_disabled = true;
             replacement.configure_initial(&p)?;
+            replacement.stream_restarted = stream_restarted;
+            out.truncate(previous_len);
             *self = replacement;
             return Ok(false);
         }

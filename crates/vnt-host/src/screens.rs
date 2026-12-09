@@ -711,6 +711,10 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                             }
                         }
                     }
+                    // Only this router may derive an encoder budget from
+                    // authenticated arrival feedback. Never relay a client-
+                    // supplied internal estimate to a capture worker.
+                    Msg::TransportEstimate(_)=>{}
                     Msg::SessionEnd(_)=>break,
                     Msg::Ping(p)=>{last_heartbeat=tokio::time::Instant::now(); for w in &workers {w.send(Msg::Ping(p));} writer.send_owned(Msg::Pong(pb::Pong{timestamp_ms:p.timestamp_ms})).await.map_err(|e|e.to_string())?;}
                     Msg::ScreenCommand(command)=>{
@@ -807,8 +811,10 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
                     if let Msg::DesktopState(status)=&msg {w.target.info.available=status.ready;w.target.info.reason=status.reason.clone();if status.ready{w.unavailable_since=None;}else{w.unavailable_since.get_or_insert(tokio::time::Instant::now());}revision+=1;}
                     let wrapped=screen::wrap(w.target.info.stream_id,w.target.info.generation,msg.clone());
-                    if matches!(msg,Msg::VideoFrame(_)) {
-                        if !w.target.info.available{continue;}
+                    if let Msg::VideoFrame(frame) = &msg {
+                        if !w.target.info.available || frame.dependencies.as_ref().is_some_and(|d| d.epoch != w.target.info.epoch) {
+                            continue;
+                        }
                         w.last_frame=tokio::time::Instant::now();
                         if let Some(tx)=&mut w.video_tx {
                             // Never drop a reference frame locally: backpressure this

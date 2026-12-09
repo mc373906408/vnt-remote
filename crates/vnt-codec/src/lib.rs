@@ -1,7 +1,8 @@
 //! 视频编码：统一 [`VideoEncoder`] 抽象。
 //!
 //! Windows 后端：
-//! - `mf`：Media Foundation MFT（硬件 AV1/HEVC/H264 优先，微软软件 H264 兜底）
+//! - `native`：优先按适配器使用 NVENC / QSV / AMF，失败后才创建兼容后端
+//! - `mf`：Media Foundation MFT 兼容回退
 //! - `svt_av1`：SVT-AV1 纯软件兜底（无硬件 AV1 时）
 //! - `openh264`：纯软件 H264 兜底
 //! - `kvazaar`：纯软件 HEVC 兜底
@@ -188,9 +189,28 @@ pub trait VideoEncoder: Send {
     fn codec(&self) -> vnt_proto::Codec;
     fn is_hardware(&self) -> bool;
     fn name(&self) -> &str;
+    /// Empty for the requested backend; otherwise describes the active compatibility path.
+    fn fallback_reason(&self) -> &str {
+        ""
+    }
+
+    /// An in-band encoder replacement invalidates the old reference chain.
+    /// Output from the retired instance must be discarded by the encoder.
+    fn take_stream_restart(&mut self) -> bool {
+        false
+    }
 
     /// 配置/重配（分辨率变化时再次调用，内部重建编码器状态）。
     fn configure(&mut self, params: &EncodeParams) -> Result<(), EncodeError>;
+
+    #[cfg(windows)]
+    fn configure_for_source(
+        &mut self,
+        params: &EncodeParams,
+        _frame: &NativeFrame,
+    ) -> Result<(), EncodeError> {
+        self.configure(params)
+    }
 
     /// 编码一帧 BGRA；输出追加到 `out`（可能 0~N 包，低延迟模式一般恰 1 包）。
     fn encode(
@@ -206,7 +226,7 @@ pub trait VideoEncoder: Send {
 
 /// 探测本机可用编码能力（有序：硬件 AV1/HEVC/H264 → 软件 H264/HEVC/AV1）。
 ///
-/// MF 能力会实际尝试创建一次：枚举到但 ActivateObject 失败的编码器
+/// 原生硬编未通过样本验证的格式才探测 MF：枚举到但 ActivateObject 失败的编码器
 /// （驱动异常等）不上报，避免协商出一个建不出来的格式。是否采纳硬件
 /// 能力由调用方决定（被控端"硬件编码"开关）：关闭时过滤掉
 /// `hardware == true` 的条目即可，协商自然落到软件兜底。
@@ -215,10 +235,20 @@ pub fn probe_caps() -> Vec<EncoderCap> {
     #[cfg(windows)]
     {
         caps.extend(native::probe_caps());
-        for cap in mf::probe_caps() {
-            match mf::MfEncoder::new(cap.codec) {
+        let missing = [
+            vnt_proto::Codec::Av1,
+            vnt_proto::Codec::Hevc,
+            vnt_proto::Codec::H264,
+        ]
+        .into_iter()
+        .filter(|codec| !caps.iter().any(|cap| cap.hardware && cap.codec == *codec))
+        .collect::<Vec<_>>();
+        for mut cap in mf::probe_caps_for(&missing) {
+            match mf::MfEncoder::new_selected(cap.codec, cap.hardware) {
                 Ok(mut encoder) => {
                     if sample_support(&mut encoder) {
+                        cap.hardware = encoder.is_hardware();
+                        cap.name = encoder.name().to_owned();
                         caps.push(cap)
                     } else {
                         log::warn!("MF 编码器样本验证失败，不上报: {cap:?}")
@@ -340,7 +370,8 @@ fn sample_support(encoder: &mut dyn VideoEncoder) -> bool {
 
 /// 创建编码器：`hardware` 为被控端"硬件编码"开关。
 ///
-/// 开启时优先硬件 MF，失败回退同格式软件后端；
+/// Windows 开启时在 configure 阶段先创建原生 NVENC/QSV/AMF，失败后才创建 MF，
+/// MF 也不可用时回退同格式软件；macOS 使用 VideoToolbox。
 /// 关闭时直接使用软件后端（H264 → openh264，AV1 → SVT，HEVC → Kvazaar）。
 ///
 /// **回退不得改变已协商的格式**：openh264 仅用于 H264 请求、svt-av1 仅用于
@@ -352,7 +383,7 @@ pub fn create_encoder(
     #[cfg(windows)]
     {
         if hardware {
-            return Ok(Box::new(native::WindowsEncoder::new(codec)?));
+            return Ok(Box::new(native::WindowsEncoder::new(codec)));
         }
         match codec {
             vnt_proto::Codec::H264 => {

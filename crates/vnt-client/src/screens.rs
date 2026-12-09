@@ -3,6 +3,18 @@ use vnt_proto::{control::ControlMessage as Msg, pb, screen};
 
 pub type State = Arc<Mutex<pb::ScreensState>>;
 
+pub fn stats(stream_id: u32, generation: u32, stats: &pb::StatsReport) -> serde_json::Value {
+    let encoder = stats.encoder.as_ref().map(|e| {
+        serde_json::json!({"name": e.name, "hardware": e.hardware, "fallbackReason": e.fallback_reason})
+    });
+    serde_json::json!({"type":"screenStats","streamId":stream_id,"generation":generation,
+        "serverFps":stats.fps,"serverBitrateKbps":stats.bitrate_kbps,
+        "captureMs":stats.capture_ms,"encodeMs":stats.encode_ms,
+        "targetFps":stats.target_fps,"targetBitrateKbps":stats.target_bitrate_kbps,
+        "appliedFps":stats.applied_fps,"appliedBitrateKbps":stats.applied_bitrate_kbps,
+        "lossPermille":stats.loss_permille,"encoder":encoder})
+}
+
 pub fn info(info: &pb::ScreenInfo) -> serde_json::Value {
     serde_json::json!({"streamId":info.stream_id,"name":info.name,"width":info.width,"height":info.height,
         "fps":info.fps,"codec":vnt_proto::Codec::from_proto(info.codec()).map(|c|c.as_str()).unwrap_or("h264"),
@@ -77,6 +89,22 @@ pub fn cache_stream(cache: &crate::bridge::StreamInfoCache, id: u32, message: se
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_encoder_status_keeps_scope_and_optional_legacy_status() {
+        let mut report = pb::StatsReport::default();
+        assert!(stats(2, 3, &report)["encoder"].is_null());
+        report.encoder = Some(pb::EncoderStatus {
+            name: "MF HEVC".into(),
+            hardware: true,
+            fallback_reason: "原生硬件编码不可用".into(),
+        });
+        let value = stats(2, 3, &report);
+        assert_eq!(value["streamId"], 2);
+        assert_eq!(value["generation"], 3);
+        assert_eq!(value["encoder"]["name"], "MF HEVC");
+        assert_eq!(value["encoder"]["hardware"], true);
+        assert_eq!(value["encoder"]["fallbackReason"], "原生硬件编码不可用");
+    }
     #[test]
     fn input_rejects_stale_screen_generation_and_ownership_revision() {
         let state = Arc::new(Mutex::new(pb::ScreensState {

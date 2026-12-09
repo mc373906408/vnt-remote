@@ -75,6 +75,29 @@ describe('native display state', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+  it('shows runtime fallback only for the current stream generation and clears it on switch', async () => {
+    const fallback = { name: 'MF HEVC', hardware: true, fallbackReason: '原生硬件编码不可用' };
+    receive({ type: 'screenStats', streamId: 1, generation: 1, encoder: fallback });
+    expect(display.screenStats.value?.encoder).toEqual(fallback);
+    receive({ type: 'screenStats', streamId: 2, generation: 1, encoder: null });
+    expect(display.screenStats.value?.encoder).toEqual(fallback);
+    receive({ type: 'streamInfo', streamId: 1, generation: 2 });
+    await nextTick();
+    expect(display.screenStats.value).toBeNull();
+    receive({ type: 'screenStats', streamId: 1, generation: 1, encoder: fallback });
+    expect(display.screenStats.value).toBeNull();
+    const native = { name: 'QSV / VPL D3D11', hardware: true, fallbackReason: '' };
+    receive({ type: 'screenStats', streamId: 1, generation: 2, encoder: native });
+    expect(display.screenStats.value?.encoder).toEqual(native);
+    receive({
+      type: 'screensState',
+      revision: 3,
+      activeStreamId: 2,
+      screens: [screen(1, 2), screen(2)],
+    });
+    await nextTick();
+    expect(display.screenStats.value).toBeNull();
+  });
   it('uses physical viewport coordinates and rejects old stream statistics', async () => {
     expect(remoteDisplay.viewport).toHaveBeenLastCalledWith(
       42,

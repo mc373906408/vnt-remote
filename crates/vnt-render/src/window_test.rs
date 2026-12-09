@@ -17,6 +17,161 @@ use windows::{
 mod motion;
 
 #[test]
+#[ignore = "opens a moving desktop stimulus; requires an interactive desktop and MF hardware"]
+fn mf_capture_decode_present_at_30fps_across_wire_budget_changes() {
+    use std::time::Instant;
+    use vnt_codec::{EncodeParams, QualityTier, ReconfigureResult, VideoEncoder};
+    let codec = match std::env::var("VNT_MF_BENCH_CODEC").as_deref() {
+        Ok("h264") => vnt_proto::Codec::H264,
+        Ok("hevc") | Err(_) => vnt_proto::Codec::Hevc,
+        other => panic!("unsupported MF test codec: {other:?}"),
+    };
+    let _timer = motion::Timer::new();
+    let mut encoder = vnt_codec::mf::MfEncoder::new(codec).unwrap();
+    assert!(
+        encoder.is_hardware(),
+        "MF test must not silently use software"
+    );
+    let _motion = motion::Stimulus::new().unwrap();
+    let source = vnt_capture::SharedCapture::monitor(0);
+    let mut capture = source.subscribe(30).unwrap();
+    let first = capture.recv().unwrap();
+    let (width, height) = (first.width, first.height);
+    let mut params = EncodeParams::new(width, height, 30, 8000);
+    encoder.configure(&params).unwrap();
+    let gpu = Gpu::new().unwrap();
+    let mut decoder = Decoder::new(codec.as_str(), width, height, true, &gpu).unwrap();
+    let window = Window::new();
+    unsafe {
+        let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+    }
+    let mut display = unsafe { Display::new(gpu.clone(), window.surface()) }.unwrap();
+    let viewport = Viewport {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 240,
+        window_width: 320,
+        window_height: 240,
+        visible: true,
+    };
+    let mut results = Vec::new();
+    let mut pts = 0;
+    let mut last_decoded_pts = None;
+    let mut previous_present = None;
+    let mut timings = std::collections::BTreeMap::new();
+    for kbps in [8000, 6006, 8000] {
+        params.bitrate_kbps = kbps;
+        let reconfigure_started = Instant::now();
+        let reconfigured = encoder.reconfigure(&params, QualityTier::Speed).unwrap();
+        if matches!(reconfigured, ReconfigureResult::Rebuilt { .. }) {
+            decoder = Decoder::new(codec.as_str(), width, height, true, &gpu).unwrap();
+            timings.clear();
+        }
+        let reconfigure_ms = reconfigure_started.elapsed().as_secs_f64() * 1000.;
+        let mut first_present_gap = None;
+        let mut started = Instant::now();
+        let mut samples = Vec::new();
+        let mut presented = 0;
+        let mut bytes = 0;
+        let mut max_gap = Duration::ZERO;
+        let mut last_presented = None;
+        for index in 0..330 {
+            if index == 30 {
+                started = Instant::now();
+            }
+            let frame = capture.recv().expect("capture stopped");
+            let native = frame.native.as_ref().expect("capture fell back to CPU");
+            let begin = Instant::now();
+            timings.insert(pts, (frame.captured_at, begin, 0u64));
+            let mut packets = Vec::new();
+            assert!(
+                encoder.encode_native(native, pts, &mut packets).unwrap(),
+                "MF GPU input unavailable on this adapter"
+            );
+            assert!(!native.has_cpu_pixels(), "MF path read back capture pixels");
+            pts += 1000 / 30;
+            for packet in packets {
+                let timing = timings
+                    .get_mut(&packet.pts_ms)
+                    .expect("unknown encoder PTS");
+                timing.2 = timing.1.elapsed().as_micros() as u64;
+                if index >= 30 {
+                    bytes += packet.data.len();
+                }
+                for decoded in decoder.decode(&packet.data, packet.pts_ms as u32).unwrap() {
+                    assert_ne!(decoded.info.hardware, 0, "decoder fell back to software");
+                    assert!(
+                        last_decoded_pts.is_none_or(|last| decoded.info.pts > last),
+                        "decoder output was reordered or repeated"
+                    );
+                    last_decoded_pts = Some(decoded.info.pts);
+                    let (captured_at, _, encode_us) = timings
+                        .remove(&(decoded.info.pts as u64))
+                        .expect("unknown decoder PTS");
+                    let decoded = Arc::new(decoded);
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while !display.draw(decoded.clone(), viewport).unwrap() {
+                        assert!(Instant::now() < deadline, "presentation stopped");
+                        window.pump();
+                    }
+                    let now = Instant::now();
+                    if index == 0 {
+                        first_present_gap = previous_present.map(|last| now - last);
+                    }
+                    previous_present = Some(now);
+                    if index >= 30 {
+                        if let Some(last) = last_presented {
+                            max_gap = max_gap.max(now - last);
+                        }
+                        last_presented = Some(now);
+                        presented += 1;
+                        samples.push((encode_us, captured_at.elapsed().as_micros() as u64));
+                    }
+                }
+            }
+            window.pump();
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(
+            presented >= 270,
+            "MF lost more than 10% of the submitted steady frames: {presented}"
+        );
+        assert!(
+            max_gap < Duration::from_millis(500),
+            "MF presentation stalled: {max_gap:?}"
+        );
+        let p95 = |column: usize| {
+            let mut values: Vec<_> = samples
+                .iter()
+                .map(|&(encode, total)| if column == 0 { encode } else { total })
+                .collect();
+            values.sort_unstable();
+            values[(values.len() * 95).div_ceil(100) - 1] as f64 / 1000.
+        };
+        results.push(serde_json::json!({"budgetKbps":kbps,"presented":presented,"reconfigure":format!("{reconfigured:?}"),
+            "reconfigureMs":reconfigure_ms,"firstPresentGapMs":first_present_gap.map(|gap: Duration|gap.as_secs_f64()*1000.),
+            "seconds":seconds,"presentSubmitFps":f64::from(presented)/seconds,
+            "actualKbps":bytes as f64 * 8. / 1000. / seconds,
+            "encodeP95Ms":p95(0),"captureToSubmitP95Ms":p95(1),
+            "maxPresentGapMs":max_gap.as_secs_f64()*1000.}));
+    }
+    eprintln!(
+        "MF_BUDGET_PRESENT {}",
+        serde_json::json!({"codec":codec.as_str(),
+        "encoder":encoder.name(),"width":width,"height":height,"fps":30,
+        "method":"MF GPU input, D3D11VA, GPU present; no network or physical scanout measurement",
+        "physicalDisplayTime":null,"results":&results})
+    );
+    for result in results {
+        assert!(
+            result["actualKbps"].as_f64().unwrap() <= result["budgetKbps"].as_f64().unwrap() * 1.15,
+            "MF acknowledged a rate update but did not honor the payload budget: {result}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires Intel QSV and hardware D3D11VA; keeps one decoder across rate resets"]
 fn qsv_rate_changes_keep_the_existing_hardware_decoder_and_gpu_import_alive() {
     use vnt_codec::{QualityTier, ReconfigureResult};
