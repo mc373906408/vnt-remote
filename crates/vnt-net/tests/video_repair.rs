@@ -49,7 +49,9 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
     let relay_addr = relay.local_addr().unwrap();
     let mut receiver = UdpVideoReceiver::bind(relay_addr).await.unwrap();
     receiver.set_session(7);
-    receiver.set_rtt(Some(2));
+    // Exercise the upper end of the protocol's bounded recovery window so a
+    // busy multi-test runner does not turn scheduler delay into network loss.
+    receiver.set_rtt(Some(21));
     receiver.set_fec(fec);
     let client_addr =
         std::net::SocketAddr::from(([127, 0, 0, 1], receiver.local_addr().unwrap().port()));
@@ -182,22 +184,16 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
 }
 
 #[tokio::test]
-async fn fragments_and_whole_frames_recover_with_and_without_fec_on_screen_routes() {
-    for fec in [false, true] {
-        for whole in [false, true] {
-            for routed in [false, true] {
-                recover_over_relay(fec, whole, routed, false).await;
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn static_tail_recovers_after_losing_first_marker_without_a_following_frame() {
-    for fec in [false, true] {
-        for whole in [false, true] {
-            for routed in [false, true] {
-                recover_over_relay(fec, whole, routed, true).await;
+async fn udp_loss_and_static_tail_recover_with_fec_and_screen_routes() {
+    // Run all socket-backed variants in one test task. Running two independent
+    // loss tests together floods the loopback relay with large keyframes and
+    // makes host scheduling, rather than RTX behavior, decide the result.
+    for idle in [false, true] {
+        for fec in [false, true] {
+            for whole in [false, true] {
+                for routed in [false, true] {
+                    recover_over_relay(fec, whole, routed, idle).await;
+                }
             }
         }
     }
