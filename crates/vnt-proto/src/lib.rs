@@ -22,7 +22,7 @@ pub mod udp;
 pub mod validation;
 
 /// Input sequencing and datagram movement; both peers must use this version.
-pub const PROTO_VER: u32 = 3;
+pub const PROTO_VER: u32 = 4;
 
 /// 默认端口（TCP 与 UDP 各监听一份）。
 pub const DEFAULT_PORT: u16 = 29875;
@@ -115,11 +115,12 @@ pub fn platform_capabilities() -> u32 {
     CAP_TEXT
         | CAP_CURSOR
         | CAP_IMAGE
-        | if cfg!(windows) {
-            CAP_FILES | CAP_RESOLUTION
+        | if cfg!(any(windows, target_os = "macos")) {
+            CAP_FILES
         } else {
             0
         }
+        | if cfg!(windows) { CAP_RESOLUTION } else { 0 }
 }
 
 /// Platform-independent application notifications. Never include credentials.

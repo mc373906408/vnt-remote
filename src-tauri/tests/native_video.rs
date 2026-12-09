@@ -46,7 +46,7 @@ fn transparent_webview_over_native_video() {
         }),
         Arc::new(|_, _| {}),
     );
-    session.text(serde_json::json!({"type":"streamInfo","streamId":1,"generation":1,"codec":"h264","width":192,"height":128,"fps":60}));
+    session.text(serde_json::json!({"type":"streamInfo","videoFormat":0,"epoch":1,"streamId":1,"generation":1,"codec":"h264","width":192,"height":128,"fps":60}));
     session
         .attach(
             "test".into(),

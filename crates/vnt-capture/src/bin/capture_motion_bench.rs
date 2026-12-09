@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(2)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(30)
-        .clamp(1, 120);
+        .clamp(1, 144);
     let selected = args.get(3).map(String::as_str).unwrap_or("all");
     let _timer = motion::Timer::new();
     let _motion = motion::Stimulus::new()?;

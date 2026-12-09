@@ -1,8 +1,21 @@
 //! Cancellable backpressure for the encoder thread.
 use super::VideoOut;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Every creation path (including desktop recovery and format fallback) must
+/// retain independent output. A VT encoder without a waker becomes synchronous.
+pub(super) fn create_encoder(
+    codec: vnt_proto::Codec,
+    hardware: bool,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn vnt_codec::VideoEncoder>, vnt_codec::EncodeError> {
+    let mut encoder = vnt_codec::create_encoder(codec, hardware)?;
+    encoder.set_waker(wake.clone());
+    Ok(encoder)
+}
 
 pub(super) fn reserve_output(
     runtime: &tokio::runtime::Handle,
@@ -25,6 +38,44 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use vnt_capture::CapturedFrame;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires VideoToolbox hardware; synthetic pixels, no screen access"]
+    fn recreated_hardware_encoder_wakes_and_delivers_a_static_tail() {
+        for codec in [vnt_proto::Codec::H264, vnt_proto::Codec::Hevc] {
+            for _generation in 0..2 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = tx.send(());
+                });
+                let mut encoder = create_encoder(codec, true, &wake).unwrap();
+                assert!(encoder.is_hardware() && encoder.independent_output());
+                let params = vnt_codec::EncodeParams::new(320, 240, 60, 1000);
+                encoder.configure(&params).unwrap();
+                assert_eq!(
+                    encoder
+                        .reconfigure(&params, vnt_codec::QualityTier::Balanced)
+                        .unwrap(),
+                    vnt_codec::ReconfigureResult::Unchanged,
+                );
+                let mut packets = Vec::new();
+                encoder
+                    .encode(&vec![128; 320 * 240 * 4], 17, &mut packets)
+                    .unwrap();
+                assert!(
+                    packets.is_empty(),
+                    "submission must not synchronously consume output"
+                );
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("static tail lost its completion wake");
+                encoder.poll_output(&mut packets).unwrap();
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].pts_ms, 17);
+                assert!(packets[0].keyframe && packets[0].encode_end_us.is_some());
+            }
+        }
+    }
 
     fn output(pts_ms: u32) -> VideoOut {
         VideoOut {

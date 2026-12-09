@@ -2,11 +2,21 @@
 
 Status: implemented
 
+Windows duplication 原地恢复、QSV 码率 Reset 与转发容量唤醒见[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)，真实桌面切换与配置公告约束继续有效。
+
+Mac 的逐帧权限阻塞、编码器恢复与本机 uulan 对照由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)持有；它不改变实际显示计时与 Windows GPU 租约约束。
+
+独立色度、HDR 像素转换与高帧率参数由[色度与 HDR 契约](2026-12-08-independent-chroma-hdr.md)扩展；资源租约和无常态 CPU 回读约束继续适用。
+
 macOS 原生采集、编码与 Metal 显示见[原生后端笔记](../../proposed/architecture/2026-12-05-native-metal-cleanup.md)；两端共用下述模块边界、生命周期和统计约束。
 
 macOS 的呈现回调等待由 [Metal 提交修复](../bug-fix/2026-12-06-metal-present-pacing.md)调整，GPU 租约和共享统计语义继续遵循本篇。
 
 macOS 系统 drawable 配置由[三表面交接](../bug-fix/2026-12-06-metal-drawable-pool.md)持有，异步关闭的线程与资源顺序由[窗口关闭生命周期](../bug-fix/2026-12-06-macos-window-close.md)持有。
+
+开源 uulan 的采集/编码调度差异与待验证候选由[源码研究](2026-12-08-uulan-research.md)持有。
+
+用户批准的协议 v4、Mac 异步媒体、文件剪贴板和 4:4:4 接入由 [uulan v4 实施](2026-12-08-uulan-v4-integration.md) 持有；本篇未被替代的约束继续有效。
 
 ## Problem
 

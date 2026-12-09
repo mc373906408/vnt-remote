@@ -1,4 +1,4 @@
-<script setup lang="ts" generic="T extends string | number">
+<script setup lang="ts" generic="T extends string | number | boolean">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 
 const props = defineProps<{
@@ -158,7 +158,7 @@ onBeforeUnmount(close);
         :style="position"
         @mousedown.prevent
       >
-        <template v-for="(option, index) in options" :key="option.value">
+        <template v-for="(option, index) in options" :key="String(option.value)">
           <div
             v-if="option.group && (index === 0 || option.group !== options[index - 1]?.group)"
             class="select-group"

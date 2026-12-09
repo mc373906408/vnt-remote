@@ -944,8 +944,9 @@ async fn session(
     } else if vnt_proto::color_depth::from_wire(hello.color_depth).is_none()
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
-        || !(1..=120).contains(&hello.fps)
-        || !(100..=200000).contains(&hello.bitrate_kbps)
+        || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || !(1..=144).contains(&hello.fps)
+        || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || transport.is_err()
         || !crate::resolution::validate(
             hello.resolution_mode,
@@ -1400,6 +1401,14 @@ async fn session(
                         if let Some(u)=user.as_mut(){let _=send(&mut u.channel,&ControlMessage::ResetInput(reset)).await;}
                         if let Some(w)=media.as_mut(){send(&mut w.channel,&ControlMessage::ResetInput(reset)).await?;}
                     }
+                    ControlMessage::VideoFormatDowngrade(mut request) => {
+                        if let Some(source) = video_epoch.source_epoch(generation as u64, request.epoch) {
+                            request.epoch = source; hello.hevc444 = false; hello.hevc_hdr = false; hello.hevc_hdr444 = false;
+                            if let Some(w) = media.as_mut() {
+                                send(&mut w.channel, &ControlMessage::VideoFormatDowngrade(request)).await?;
+                            }
+                        }
+                    }
                     ControlMessage::ScreenThrottle(state) => {
                         background = state.background;
                         if let Some(w) = media.as_mut() {
@@ -1582,7 +1591,10 @@ async fn session(
                         last_video_stats = std::time::Instant::now();
                         send(&mut remote, &ControlMessage::StatsReport(report)).await?
                     }
-                    Ok(Some(msg @ ControlMessage::StreamReset(_))) => {
+                    Ok(Some(ControlMessage::StreamReset(mut config))) => {
+                        if config.video_format == 0 { hello.hevc444 = false; hello.hevc_hdr = false; hello.hevc_hdr444 = false; }
+                        config.epoch = video_epoch.configure(generation as u64, config.epoch);
+                        let msg = ControlMessage::StreamReset(config);
                         if !control_online && transport != vnt_proto::Transport::Tcp { udp_config_pending = true; }
                         if let Some(sender) = udp_video.as_mut() {
                             sender.reset(udp.clone(), id).await;
@@ -1669,6 +1681,7 @@ async fn session(
                         send(
                             &mut remote,
                             &ControlMessage::StreamReset(pb::StreamReset {
+                                video_format_reason: wel.video_format_reason.clone(), codec: wel.codec, video_format: wel.video_format, epoch: video_epoch.configure(generation as u64, 1),
                                 width: wel.width,
                                 height: wel.height,
                                 fps: wel.fps,

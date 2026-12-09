@@ -29,7 +29,7 @@ const showDetails = ref(false);
 function exportDiagnostics() {
   const data = {
     recordedAt: new Date().toISOString(),
-    protocol: 3,
+    protocol: 4,
     stream: decoder.inputTarget.value,
     renderer: decoder.stats.value,
     network: adaptiveStats.value,
@@ -231,6 +231,21 @@ const clipboard = useClipboard(
 
 const streamWidth = computed(() => decoder.streamInfo.value?.width ?? props.session.width);
 const streamHeight = computed(() => decoder.streamInfo.value?.height ?? props.session.height);
+const actualFormat = computed(
+  () => decoder.streamInfo.value?.videoFormat ?? props.session.videoFormat ?? 0,
+);
+const formatLabel = computed(() =>
+  actualFormat.value === 3
+    ? 'HDR · 10-bit · 4:4:4'
+    : actualFormat.value === 2
+      ? 'HDR · 10-bit · 4:2:0'
+      : actualFormat.value === 1
+        ? 'SDR · 4:4:4'
+        : 'SDR · 4:2:0',
+);
+const formatReason = computed(
+  () => decoder.streamInfo.value?.videoFormatReason || props.session.videoFormatReason || '',
+);
 const streamFps = computed(() => decoder.streamInfo.value?.fps ?? props.session.fps);
 const liveFps = computed(() => (closedReason.value ? 0 : decoder.stats.value.displayedFps));
 function formatTrafficSpeed(bytesPerSecond: number) {
@@ -393,9 +408,15 @@ onUnmounted(() => {
           观看模式
         </span>
         <span class="rchip ok chip-codec">
-          <b>{{ session.codec.toUpperCase() }}</b> ·
+          <b>{{ (decoder.streamInfo.value?.codec ?? session.codec).toUpperCase() }}</b> ·
           {{ session.hardware ? '硬件编码' : '软件编码' }}
         </span>
+        <span
+          class="rchip"
+          :class="{ warn: !!formatReason }"
+          :title="formatReason || '实际传输格式'"
+          >{{ formatLabel }}</span
+        >
         <span class="live-fps" title="每秒实际显示帧数"
           ><b>{{ liveFps }}</b> fps</span
         >
@@ -446,6 +467,16 @@ onUnmounted(() => {
         role="status"
         >{{ remoteNotice }}</span
       >
+      <button
+        v-if="clipboard.canSave.value && clipboard.fileOffer.value && !viewOnly"
+        class="rbtn"
+        type="button"
+        :disabled="clipboard.saving.value || !!closedReason"
+        :title="clipboard.fileOffer.value.name"
+        @click="clipboard.saveFiles"
+      >
+        {{ clipboard.saving.value ? '保存中…' : '剪贴板文件另存为…' }}
+      </button>
       <button
         class="rbtn details-toggle"
         :class="{ on: showDetails }"
@@ -511,6 +542,12 @@ onUnmounted(() => {
         />
         <div class="metrics num">
           <span v-if="viewOnly" class="rchip view">观看模式</span>
+          <span
+            class="rchip"
+            :class="{ warn: !!formatReason }"
+            :title="formatReason || '实际传输格式'"
+            >{{ formatLabel }}</span
+          >
           <span class="live-fps" title="每秒实际显示帧数"
             ><b>{{ liveFps }}</b> fps</span
           >
@@ -534,6 +571,16 @@ onUnmounted(() => {
           @click="sendSas"
         >
           Ctrl+Alt+Del
+        </button>
+        <button
+          v-if="clipboard.canSave.value && clipboard.fileOffer.value && !viewOnly"
+          class="rbtn"
+          type="button"
+          :disabled="clipboard.saving.value || !!closedReason"
+          :title="clipboard.fileOffer.value.name"
+          @click="clipboard.saveFiles"
+        >
+          {{ clipboard.saving.value ? '保存中…' : '剪贴板文件另存为…' }}
         </button>
         <button
           class="rbtn details-toggle"
@@ -576,6 +623,44 @@ onUnmounted(() => {
         aria-live="polite"
       >
         {{ remoteNotice }}
+      </div>
+
+      <div
+        v-if="clipboard.transfers.value.length || clipboard.saveError.value"
+        class="clipboard-progress"
+        @pointerdown.stop
+        @pointerup.stop
+        @pointermove.stop
+        @click.stop
+        @wheel.stop
+        @keydown.stop
+        @keyup.stop
+        @mousedown.stop
+        @mouseup.stop
+      >
+        <p v-if="clipboard.saveError.value" role="alert">{{ clipboard.saveError.value }}</p>
+        <div v-for="transfer in clipboard.transfers.value" :key="transfer.transferId">
+          <span
+            >{{ transfer.name }} ·
+            {{
+              transfer.state === 'done'
+                ? '已完成'
+                : transfer.state === 'active'
+                  ? `${Math.round((100 * transfer.completedBytes) / Math.max(1, transfer.totalBytes))}%`
+                  : transfer.state === 'cancelled'
+                    ? '已取消'
+                    : '失败'
+            }}</span
+          >
+          <button
+            v-if="transfer.state === 'active'"
+            class="rbtn"
+            type="button"
+            @click="clipboard.cancel(transfer.transferId)"
+          >
+            取消
+          </button>
+        </div>
       </div>
 
       <!-- 连接详情透明浮窗。stop 防止事件透传到远端 -->
@@ -669,6 +754,14 @@ onUnmounted(() => {
                 {{ decoder.stats.value.decoderName || '初始化中' }} ·
                 {{ decoder.stats.value.hardwareDecode ? '硬解' : '软解' }}
               </dd>
+            </div>
+            <div>
+              <dt>实际视频格式</dt>
+              <dd>{{ formatLabel }}</dd>
+            </div>
+            <div v-if="formatReason">
+              <dt>格式回退</dt>
+              <dd>{{ formatReason }}</dd>
             </div>
             <div v-if="decoder.stats.value.reason">
               <dt>解码状态</dt>
@@ -846,6 +939,27 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.clipboard-progress {
+  position: absolute;
+  bottom: 18px;
+  right: 18px;
+  z-index: 10;
+  max-width: min(420px, 80vw);
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--panel, rgba(25, 29, 37, 0.94));
+  color: var(--text, #fff);
+}
+.clipboard-progress > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.clipboard-progress p {
+  margin: 0 0 6px;
+}
+
 .pipeline-table {
   width: 100%;
   border-collapse: collapse;

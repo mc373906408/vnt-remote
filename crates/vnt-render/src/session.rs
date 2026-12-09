@@ -18,6 +18,8 @@ use std::{
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
+    pub video_format: i32,
+    pub epoch: u64,
     pub stream_id: u32,
     pub generation: u32,
     pub codec: String,
@@ -42,7 +44,19 @@ struct Queue {
     epoch: u64,
 }
 impl Queue {
+    /// Decoder and presenter may fail concurrently; only the first failure
+    /// owns the reliable downgrade request. Closing also invalidates queued work.
+    fn close(&mut self) -> bool {
+        let was_open = !self.closed;
+        self.closed = true;
+        self.packets.clear();
+        was_open
+    }
+
     fn push(&mut self, packet: Packet) -> bool {
+        if self.closed {
+            return false;
+        }
         let aged = self
             .packets
             .front()
@@ -164,13 +178,18 @@ impl Stream {
         let (q, output, status, cfg) =
             (queue.clone(), latest.clone(), stats.clone(), config.clone());
         let worker = std::thread::Builder::new().name(format!("video-decode-{}", config.stream_id)).spawn(move || {
+            let downgrade = |reason: String| {
+                let notify = q.0.lock().unwrap().close();
+                *output.lock().unwrap() = None;
+                if notify { event(serde_json::json!({"type":"videoFormatDowngrade","streamId":cfg.stream_id,"generation":cfg.generation,"epoch":cfg.epoch,"reason":reason})); }
+            };
             let mut decoder = None;
             let mut use_hardware = hardware;
             let mut hardware_failures = 0;
             let mut sequence = 0;
             let mut gpu=devices.current();
             let mut arrivals=VecDeque::new();
-            loop {
+            'decode: loop {
                 let (packet, reset, epoch) = {
                     let mut state = q.0.lock().unwrap();
                     while state.packets.is_empty() && !state.closed && !state.reset { state = q.1.wait(state).unwrap(); }
@@ -186,6 +205,7 @@ impl Stream {
                     let opened = Decoder::new(&cfg.codec, cfg.width, cfg.height, use_hardware, &gpu);
                     match opened {
                         Ok(d) => decoder = Some(d),
+                        Err(error) if cfg.video_format != 0 => { downgrade(error.to_string()); break; }
                         Err(error) if use_hardware => {
                             use_hardware = false;
                             status.lock().unwrap().reason = format!("硬解初始化失败，使用软件解码：{error}");
@@ -206,6 +226,15 @@ impl Stream {
                 if arrivals.len()>32 {arrivals.pop_front();}
                 match decoder.as_mut().unwrap().decode(&packet.data, packet.pts) {
                     Ok(frames) => {
+                        if cfg.video_format != 0 && frames.iter().any(|f| !f.info.matches_format(cfg.video_format)) {
+                            downgrade("硬件解码未保持协商的视频格式或 HDR 色彩信息".into()); break;
+                        }
+                        let frames: Vec<_> = frames.into_iter().map(Arc::new).collect();
+                        if cfg.video_format != 0 && sequence == 0 {
+                            if let Some(frame) = frames.first() {
+                                if let Err(error) = gpu.probe_import(frame.clone()) { downgrade(error.to_string()); break 'decode; }
+                            }
+                        }
                         let state=q.0.lock().unwrap();
                         if state.closed || state.epoch!=epoch {continue;}
                         let mut s = status.lock().unwrap();
@@ -215,7 +244,7 @@ impl Stream {
                             let (_,received,trace,decode_started_us)=arrivals.iter().position(|(pts,..)|*pts as i64==frame.info.pts)
                                 .and_then(|index|arrivals.remove(index)).unwrap_or((packet.pts,packet.received,Default::default(),0));
                             let trace=crate::telemetry::DecodedTrace{frame:trace,decode_started_us,decoded_us:vnt_proto::transport::now_us()};
-                            let old = output.lock().unwrap().replace((Arc::new(frame), received, Instant::now(), sequence,trace));
+                            let old = output.lock().unwrap().replace((frame, received, Instant::now(), sequence,trace));
                             if old.is_some_and(|(_,_,_,sequence,_)|sequence>presented.load(Ordering::Acquire)) {
                                 s.dropped_decoded += 1; s.metrics.drop_frame("supersededDecoded",1);
                             }
@@ -223,6 +252,7 @@ impl Stream {
                         wake.notify();
                     }
                     Err(error) => {
+                        if cfg.video_format != 0 { downgrade(error.to_string()); break; }
                         status.lock().unwrap().metrics.drop_frame("decodeFailure",1);
                         decoder = None; arrivals.clear(); *output.lock().unwrap() = None;
                         if use_hardware { hardware_failures += 1; if sequence==0 || hardware_failures >= 2 { use_hardware = false; } }
@@ -552,6 +582,7 @@ impl Session {
             let mut last_cursor=0;
             let mut samples = VecDeque::new();
             let mut last_epoch=0;
+            let mut last_config_epoch=0;
             let mut cleared=false;
             let mut display_failures=0;
             let mut wake_version=0;
@@ -581,7 +612,7 @@ impl Session {
                         Err(error)=>{event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"reason":error.to_string()}));break;}
                     }
                 }
-                let (frame, stats, generation, queue, epoch, fps, cursor_revision) = {
+                let (frame, stats, generation, queue, epoch, config_epoch, fps, cursor_revision) = {
                     let map = streams.lock().unwrap();
                     let Some(stream) = map.get(&id) else {
                         current=None;
@@ -591,12 +622,13 @@ impl Session {
                     };
                     let q = stream.queue.0.lock().unwrap();
                     let frame = stream.latest.lock().unwrap().clone();
-                    (frame, stream.stats.clone(), stream.config.generation, q.packets.len(), q.epoch, stream.config.fps, stream.cursor.revision)
+                    (frame, stream.stats.clone(), stream.config.generation, q.packets.len(), q.epoch, stream.config.epoch, stream.config.fps, stream.cursor.revision)
                 };
-                if previous.0 != id || previous.1 != generation || last_epoch!=epoch {
+                if previous.0 != id || previous.1 != generation || last_epoch!=epoch || last_config_epoch!=config_epoch {
                     current=None; previous=(id,generation,0);last_frames=0;last_displayed=0;last_bytes=0;samples.clear();
                     if last_epoch!=epoch {let s=stats.lock().unwrap();last_frames=s.frames;last_displayed=s.displayed;last_bytes=s.bytes;}
                     last_epoch=epoch;
+                    last_config_epoch=config_epoch;
                 }
                 if frame.is_some() { current=frame; }
                 if (!viewport.visible || current.is_none()) && (!cleared || last_viewport!=viewport) {
@@ -616,7 +648,7 @@ impl Session {
                                 let map=streams.lock().unwrap();
                                 let stream=map.get(&id)?;
                                 let q=stream.queue.0.lock().unwrap();
-                                if stream.config.generation!=generation || q.epoch!=epoch {return None;}
+                                if stream.config.generation!=generation || stream.config.epoch!=config_epoch || q.epoch!=epoch || q.closed {return None;}
                                 let frame=stream.latest.lock().unwrap().clone().or_else(||current.clone())?;
                                 acquired=Some(Instant::now());
                                 stream.acquired.store(frame.3,Ordering::Release);
@@ -649,6 +681,20 @@ impl Session {
                                 }
                                 Ok(false) => {retry_present=true;},
                                 Err(e) => {
+                                    let failed = {
+                                        let map = streams.lock().unwrap();
+                                        map.get(&id).filter(|s| s.config.generation == generation && s.config.epoch == config_epoch && s.config.video_format != 0).map(|s| {
+                                            let mut q = s.queue.0.lock().unwrap();
+                                            let notify = q.close();
+                                            s.queue.1.notify_all(); *s.latest.lock().unwrap() = None;
+                                            (notify, s.config.epoch)
+                                        })
+                                    };
+                                    if let Some((notify, epoch)) = failed {
+                                        current = None;
+                                        if notify { event(serde_json::json!({"type":"videoFormatDowngrade","streamId":id,"generation":generation,"epoch":epoch,"reason":e.to_string()})); }
+                                        continue;
+                                    }
                                     display_failures+=1;
                                     if display_failures>=3 {
                                         event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"streamId":id,"generation":generation,"reason":format!("无法恢复原生显示：{e}")}));break;
@@ -799,6 +845,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[test]
+    #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
+    fn mismatched_extended_format_requests_one_scoped_downgrade_and_reopens_420() {
+        for format in [1, 2, 3] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let session = Session::new(
+                Gpu::new().unwrap(),
+                vec!["hevc".into()],
+                Arc::new(move |event| {
+                    if matches!(
+                        event["type"].as_str(),
+                        Some("videoFormatDowngrade" | "rendererError")
+                    ) {
+                        let _ = tx.send(event);
+                    }
+                }),
+                Arc::new(|_, _| {}),
+            );
+            let config = |epoch, format| serde_json::json!({"type":"streamInfo","streamId":7,"generation":4,"epoch":epoch,"videoFormat":format,"codec":"hevc","width":192,"height":128,"fps":30});
+            let data = Bytes::from_static(include_bytes!("../fixtures/hevc.bin"));
+            session.text(config(11, format));
+            session.packet(7, 4, true, 0, data.clone());
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(event["type"], "videoFormatDowngrade");
+            assert_eq!(event["streamId"], 7);
+            assert_eq!(event["generation"], 4);
+            assert_eq!(event["epoch"], 11);
+            assert!(
+                session.streams.lock().unwrap()[&7]
+                    .queue
+                    .0
+                    .lock()
+                    .unwrap()
+                    .closed
+            );
+            session.packet(7, 4, true, 1, data.clone());
+            assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+            assert!(session.streams.lock().unwrap()[&7]
+                .latest
+                .lock()
+                .unwrap()
+                .is_none());
+            session.text(config(12, 0));
+            session.packet(7, 4, true, 2, data);
+            until(|| {
+                session.streams.lock().unwrap()[&7]
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .frames
+                    > 0
+            });
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
     fn native_stream_recovery_generation_and_resolution() {
@@ -814,7 +917,7 @@ mod tests {
                 let _ = tx.send((id, generation));
             }),
         );
-        let config = |generation, width, height| serde_json::json!({"type":"streamInfo","streamId":1,"generation":generation,"codec":"h264","width":width,"height":height,"fps":60});
+        let config = |generation, width, height| serde_json::json!({"type":"streamInfo","videoFormat":0,"epoch":1,"streamId":1,"generation":generation,"codec":"h264","width":width,"height":height,"fps":60});
         session.text(config(1, 192, 128));
         let data = Bytes::from_static(include_bytes!("../fixtures/h264.bin"));
         session.packet(1, 1, true, 0, data.clone());

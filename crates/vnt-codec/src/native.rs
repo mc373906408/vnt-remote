@@ -7,6 +7,8 @@ use std::{
 
 #[repr(C)]
 struct Params {
+    full_chroma: u32,
+    hdr: u32,
     width: u32,
     height: u32,
     fps: u32,
@@ -94,6 +96,8 @@ impl NativeEncoder {
     ) -> Result<Self, EncodeError> {
         params.validate()?;
         let p = Params {
+            full_chroma: u32::from(params.full_chroma),
+            hdr: u32::from(params.hdr),
             width: params.width,
             height: params.height,
             fps: params.fps,
@@ -169,7 +173,27 @@ impl NativeEncoder {
                 "Native encoder produced no bounded output".into(),
             ));
         }
+        if self.params.hdr
+            && key != 0
+            && !(if self.params.full_chroma {
+                crate::dependencies::is_hevc_hdr444
+            } else {
+                crate::dependencies::is_hevc_hdr10
+            })(unsafe { std::slice::from_raw_parts(data, length) })
+        {
+            return Err(EncodeError::Encode("硬件编码未保持 10-bit HDR".into()));
+        }
+        if self.params.full_chroma
+            && !self.params.hdr
+            && key != 0
+            && !crate::dependencies::is_hevc_444_8(unsafe {
+                std::slice::from_raw_parts(data, length)
+            })
+        {
+            return Err(EncodeError::Encode("NVENC 未保持 8-bit 4:4:4".into()));
+        }
         out.push(EncodedPacket {
+            encode_end_us: None,
             keyframe: key != 0,
             pts_ms: timestamp,
             data: unsafe { std::slice::from_raw_parts(data, length) }.to_vec(),
@@ -214,7 +238,9 @@ impl VideoEncoder for NativeEncoder {
         if *params == self.params && quality == self.quality {
             return Ok(ReconfigureResult::Unchanged);
         }
-        if params.width == self.params.width
+        if params.hdr == self.params.hdr
+            && params.full_chroma == self.params.full_chroma
+            && params.width == self.params.width
             && params.height == self.params.height
             && params.fps == self.params.fps
             && params.gop == self.params.gop
@@ -435,7 +461,9 @@ impl VideoEncoder for WindowsEncoder {
             Ok(false)
         };
         match result {
-            Err(error) if self.native_active => {
+            Err(error)
+                if self.native_active && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
+            {
                 self.attempted_capture = device as usize;
                 log::warn!(
                     "Vendor/shared GPU path failed: {error}; explicit CPU readback fallback"
@@ -453,7 +481,9 @@ impl VideoEncoder for WindowsEncoder {
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
         match self.active.encode(pixels, pts, out) {
-            Err(error) if self.native_active => {
+            Err(error)
+                if self.native_active && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
+            {
                 log::warn!("Vendor encode failed: {error}");
                 self.recover()?;
                 self.active.encode(pixels, pts, out)
@@ -506,6 +536,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
             });
             if supported {
                 caps.push(EncoderCap {
+                    hevc_hdr: false,
+                    hevc_hdr444: false,
+                    hevc444: false,
                     codec,
                     hardware: true,
                     name: encoder.name.clone(),
@@ -545,6 +578,53 @@ mod tests {
                 "{} {:?}: 120 frames, {}",
                 encoder.name, codec, encoder.identity
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an Intel QSV adapter; verifies hardware rate changes without replacement"]
+    fn qsv_rate_adaptation_preserves_the_encoder_and_emits_valid_in_band_keyframes() {
+        for codec in [vnt_proto::Codec::H264, vnt_proto::Codec::Hevc] {
+            let mut params = EncodeParams::new(1920, 1080, 60, 30000);
+            params.gop = 600;
+            let mut encoder =
+                NativeEncoder::new(codec, &params, QualityTier::Speed, std::ptr::null_mut())
+                    .unwrap();
+            assert!(
+                encoder.name().starts_with("QSV"),
+                "this acceptance test requires Intel QSV"
+            );
+            let handle = encoder.handle;
+            let pixels = vec![128; params.width as usize * params.height as usize * 4];
+            let mut tracker = crate::dependencies::FrameTracker::new(codec);
+            let mut frame = 0;
+            for kbps in [30000, 8000, 14000, 21000, 30000] {
+                params.bitrate_kbps = kbps;
+                let applied = encoder.reconfigure(&params, QualityTier::Speed).unwrap();
+                assert!(
+                    !matches!(applied, ReconfigureResult::Rebuilt { .. }),
+                    "{codec:?} at {kbps}: {applied:?}"
+                );
+                assert_eq!(encoder.handle, handle);
+                for i in 0..30 {
+                    let mut output = Vec::new();
+                    let pts = frame * 1000 / 60;
+                    encoder.encode(&pixels, pts, &mut output).unwrap();
+                    assert_eq!(output.len(), 1);
+                    assert_eq!(output[0].pts_ms, pts);
+                    let dependency = tracker.frame(&output[0].data, output[0].keyframe);
+                    assert!(!dependency.unknown);
+                    if i == 0 {
+                        assert!(output[0].keyframe && dependency.independent);
+                    }
+                    assert_eq!(
+                        dependency.epoch, 1,
+                        "an in-band reset keeps the transport epoch"
+                    );
+                    frame += 1;
+                }
+                eprintln!("{codec:?} {kbps} kbps: {applied:?}, encoder retained, independently decodable keyframe");
+            }
         }
     }
 }

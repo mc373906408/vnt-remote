@@ -84,7 +84,13 @@ message TransportFeedback {
 message TransportEstimate { uint32 video_kbps = 1; }
 
 // 服务端可用的编码能力（运行时探测：MF 硬件编码器 / 软件编码器）
+enum VideoFormat { VIDEO_YUV420_8 = 0; VIDEO_YUV444_8 = 1; VIDEO_HDR420_10 = 2; VIDEO_HDR444_10 = 3; }
+enum ChromaSampling { CHROMA_UNSPECIFIED = 0; CHROMA_420 = 1; CHROMA_444 = 2; }
+
 message EncoderCap {
+  bool hevc_hdr444 = 6; // Verified Main 4:4:4 10-bit PQ/BT.2020 encode
+  bool hevc_hdr = 5; // Verified hardware Main10 PQ/BT.2020 encode sample
+  bool hevc444 = 4; // Verified hardware 8-bit 4:4:4 encode sample
   Codec codec = 1;
   bool hardware = 2;
   string name = 3; // 编码器名称（如 "MF: NVIDIA H264 Encoder MFT"）
@@ -113,12 +119,17 @@ enum OperatingSystem {
 }
 
 message Hello {
+  bool hevc_hdr444 = 23; // Verified hardware 10-bit 4:4:4 decode and GPU import
+  ChromaSampling chroma_sampling = 20;
+  bool hdr = 21; // User preference, independent from chroma and quality mode
+  bool hevc_hdr = 22; // Actual Main10 PQ decode and GPU import verified
+  bool hevc444 = 19; // Actual hardware decode and GPU import verified, hardware decoding enabled
   OperatingSystem system = 16;
   repeated Codec hardware_codecs = 15; // 可硬件解码且已启用硬件解码的编码列表；无硬件能力时为空
   uint32 color_depth = 14; // Required: 15, 16, 24, 32; zero is invalid
   DesktopEffects desktop_effects = 13; // Required session settings
   uint32 capabilities = 12; // v1: text=1, image=2, files=4, physical resolution=8
-  QualityMode quality_mode = 17;
+  reserved 17; // Removed quality mode; bitrate and frame rate define the target.
   MouseMode mouse_mode = 18;
   uint32 fec_version = 11; // zero disables FEC; version 1 protects UDP media only
   ResolutionMode resolution_mode = 8;
@@ -129,11 +140,10 @@ message Hello {
   repeated Codec codecs = 3; // 客户端可解码列表（按偏好降序）
   ClientInfo client = 4;
   uint32 fps = 5; // Controller requested frame rate
-  uint32 bitrate_kbps = 6; // Controller requested bitrate
+  uint32 bitrate_kbps = 6; // Controller target: whole Mbps, 1000..500000 kbps
   bool audio_enabled = 7; // 固定于本次连接，不支持运行时切换
 }
 
-enum QualityMode { QUALITY_SMOOTH = 0; QUALITY_CLEAR = 1; }
 enum MouseMode { MOUSE_ABSOLUTE = 0; MOUSE_RELATIVE = 1; }
 
 message DesktopEffects {
@@ -159,6 +169,8 @@ enum HostEdition {
 
 // S→C 握手成功
 message Welcome {
+  string video_format_reason = 24;
+  VideoFormat video_format = 23;
   OperatingSystem system = 22;
   uint32 color_depth = 21; // Confirmed session color depth; must match the requested depth
   uint32 capabilities = 20; // negotiated intersection of endpoint capabilities
@@ -196,6 +208,9 @@ message ScreenPacket {
   uint64 revision = 4; // Input ownership revision; telemetry uses zero.
 }
 message ScreenInfo {
+  string video_format_reason = 13;
+  VideoFormat video_format = 11;
+  uint64 epoch = 12;
   uint32 stream_id = 1;
   string name = 2;
   uint32 width = 3;
@@ -329,7 +344,13 @@ message UdpBindAck {
 }
 
 // S→C 视频流参数变化（分辨率改变/编码器重建），客户端需重新配置解码器
+message VideoFormatDowngrade { uint64 epoch = 1; } // Reliable, screen generation scoped
+
 message StreamReset {
+  string video_format_reason = 8;
+  Codec codec = 5;
+  VideoFormat video_format = 6;
+  uint64 epoch = 7;
   uint32 width = 1;
   uint32 height = 2;
   uint32 fps = 3;

@@ -9,12 +9,6 @@
 
 static NSString *displayName(CGDirectDisplayID display);
 
-static BOOL sessionIsUnlocked(NSDictionary *session) {
-    // The SDK constant's value is "kCGSSessionOnConsoleKey" (with two S's).
-    // Use the constant so an unlocked console session is not mistaken for logout.
-    return [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue]
-        && ![session[@"CGSSessionScreenIsLocked"] boolValue];
-}
 @interface VNTPanel : NSPanel
 @end
 @implementation VNTPanel
@@ -153,7 +147,13 @@ char *vnt_json(int op, const char *input) {
         case 5: {
             NSPasteboard *p = NSPasteboard.generalPasteboard;
             if ([p.types containsObject:@"com.vnt.remote.origin"]) { result = @{@"kind": @"ours"}; break; }
-            if ([p.types containsObject:NSPasteboardTypeFileURL]) { result = @{@"kind": @"other"}; break; }
+            if ([p.types containsObject:NSPasteboardTypeFileURL]) {
+                NSArray<NSURL *> *urls = [p readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+                if (urls.count > 4096) { result = @{@"error": @"文件数量超过剪贴板上限"}; break; }
+                NSMutableArray *paths = [NSMutableArray new];
+                for (NSURL *url in urls) if (url.isFileURL && url.path) [paths addObject:url.path];
+                result = paths.count ? @{@"kind": @"files", @"paths": paths} : @{@"kind": @"other"}; break;
+            }
             NSData *image = [p dataForType:NSPasteboardTypePNG];
             if (!image && [p.types containsObject:NSPasteboardTypeTIFF]) {
                 NSData *tiff = [p dataForType:NSPasteboardTypeTIFF];
@@ -201,15 +201,8 @@ char *vnt_json(int op, const char *input) {
             if (status != errSecSuccess) result = @{@"error": [NSString stringWithFormat:@"Keychain 访问失败：%d", (int)status]};
             break;
         }
-        case 9: {
-            CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-            NSDictionary *s = CFBridgingRelease(session);
-            result = @((BOOL)(sessionIsUnlocked(s) && CGPreflightScreenCaptureAccess()));
-            break;
-        }
         case 10: { CGEventRef e = CGEventCreate(NULL); CGPoint p = CGEventGetLocation(e); CFRelease(e); result = @{@"x": @(p.x), @"y": @(p.y)}; break; }
         case 11: {
-            if (!CGPreflightScreenCaptureAccess()) { result = @{@"error":@"请先授予屏幕录制权限"}; break; }
             __block id selection = NSNull.null;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSMutableArray<NSWindow *> *panels = [NSMutableArray array];
@@ -252,6 +245,102 @@ bool vnt_clipboard_image(const uint8_t *bytes, size_t length, uint32_t sequence,
     }
 }
 
+// A provider owns its Rust context until pasteboard use and background reads end.
+@interface VNTFileProvider : NSObject <NSPasteboardItemDataProvider>
+@property (assign) void *context;
+@property (assign) char *(*fetch)(void *);
+@property (assign) void (*releaseString)(char *);
+@property (assign) bool (*valid)(void *);
+@property (assign) void (*destroy)(void *);
+@property NSArray<NSPasteboardItem *> *items;
+@property BOOL finished;
+- (void)checkValidity;
+@end
+@implementation VNTFileProvider
+- (void)dealloc { if (_destroy) _destroy(_context); }
+- (void)checkValidity {
+    if (self.finished) return;
+    if (!self.valid(self.context)) { self.items = nil; self.finished=YES; return; }
+    __weak VNTFileProvider *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [weakSelf checkValidity]; });
+}
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    if (![type isEqualToString:NSPasteboardTypeFileURL] || !self.valid(self.context)) return;
+    NSUInteger index = [self.items indexOfObjectIdenticalTo:item];
+    if (index == NSNotFound) return;
+    NSCondition *condition = [NSCondition new];
+    __block BOOL done = NO;
+    __block NSArray *paths = nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = self.fetch(self.context);
+        NSArray *decoded = nil;
+        if (raw) {
+            NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+            id value = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            if ([value isKindOfClass:NSArray.class]) decoded = value;
+            self.releaseString(raw);
+        }
+        [condition lock]; paths = decoded; done = YES; [condition broadcast]; [condition unlock];
+    });
+    // Finder's synchronous data request must keep this process's main run loop
+    // alive while the file channel works on its own runtime threads.
+    while (true) {
+        [condition lock]; BOOL finished = done;
+        if (!finished && !NSThread.isMainThread) [condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        [condition unlock];
+        if (finished) break;
+        if (!self.valid(self.context)) return;
+        if (NSThread.isMainThread) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    if (self.valid(self.context) && index < paths.count && [paths[index] isKindOfClass:NSString.class]) {
+        NSURL *url = [NSURL fileURLWithPath:paths[index]];
+        [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
+    }
+}
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard { self.finished=YES; self.items = nil; }
+@end
+bool vnt_clipboard_files(const char *board, const char *names, uint32_t sequence, void *context,
+                        char *(*fetch)(void *), void (*release_string)(char *), bool (*valid)(void *), void (*destroy)(void *)) {
+    @autoreleasepool {
+        VNTFileProvider *provider = [VNTFileProvider new];
+        provider.context=context; provider.fetch=fetch; provider.releaseString=release_string; provider.valid=valid; provider.destroy=destroy;
+        NSData *data = [NSData dataWithBytes:names length:strlen(names)];
+        id decoded = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![decoded isKindOfClass:NSArray.class] || ![decoded count] || [decoded count] > 4096) return false;
+        NSPasteboard *p = board ? [NSPasteboard pasteboardWithName:[NSString stringWithUTF8String:board]] : NSPasteboard.generalPasteboard;
+        NSMutableArray *items = [NSMutableArray new];
+        for (NSString *name in decoded) {
+            if (![name isKindOfClass:NSString.class]) return false;
+            NSPasteboardItem *item = [NSPasteboardItem new];
+            [item setString:@"vnt" forType:@"com.vnt.remote.origin"];
+            [item setString:@"" forType:@"org.nspasteboard.TransientType"];
+            if (![item setDataProvider:provider forTypes:@[NSPasteboardTypeFileURL]]) return false;
+            [items addObject:item];
+        }
+        if (p.changeCount != sequence || !valid(context)) return false;
+        provider.items = items;
+        [p clearContents];
+        BOOL written = [p writeObjects:items];
+        if (!written) provider.items = nil;
+        else [provider checkValidity];
+        return written;
+    }
+}
+char *vnt_choose_folder(void) {
+    @autoreleasepool {
+        __block NSString *path = nil;
+        void (^choose)(void) = ^{
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseDirectories=YES; panel.canChooseFiles=NO; panel.canCreateDirectories=YES;
+            panel.allowsMultipleSelection=NO; panel.prompt=@"保存到此文件夹";
+            panel.message=@"选择远程剪贴板文件的保存位置";
+            if ([panel runModal] == NSModalResponseOK) path = panel.URL.path;
+        };
+        if (NSThread.isMainThread) choose(); else dispatch_sync(dispatch_get_main_queue(), choose);
+        return path ? strdup(path.UTF8String) : NULL;
+    }
+}
+
 void *vnt_capture_open(void);
 void vnt_capture_close(void *capture);
 int vnt_capture_copy(void *capture,void *source,void **output);
@@ -266,6 +355,10 @@ int vnt_capture_copy(void *capture,void *source,void **output);
 @property uint32_t height;
 @property BOOL failed;
 @property BOOL audioOnly;
+@property BOOL fullChroma;
+@property BOOL hdr;
+@property uint32_t fps;
+@property SCStreamConfiguration *configuration;
 @end
 @implementation VNTStream
 - (void)dealloc { if (_pixel) CVPixelBufferRelease(_pixel); if(_copier)vnt_capture_close(_copier); }
@@ -317,7 +410,8 @@ int vnt_capture_copy(void *capture,void *source,void **output);
 @end
 void *vnt_stream_open(uint32_t display, bool audio) {
     @autoreleasepool {
-        if (!CGPreflightScreenCaptureAccess()) return NULL;
+        // The app checks permission at startup. SCK reports capture failures;
+        // restarting a capture must not repeat the blocking permission preflight.
         dispatch_semaphore_t ready = dispatch_semaphore_create(0);
         __block SCShareableContent *content = nil;
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) { content = value; dispatch_semaphore_signal(ready); }];
@@ -332,8 +426,8 @@ void *vnt_stream_open(uint32_t display, bool audio) {
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(selected.displayID);
         if (!mode) return NULL;
         config.width = CGDisplayModeGetPixelWidth(mode); config.height = CGDisplayModeGetPixelHeight(mode); CGDisplayModeRelease(mode);
-        config.pixelFormat = kCVPixelFormatType_32BGRA; config.showsCursor = YES;
-        config.minimumFrameInterval = CMTimeMake(1, 60); config.queueDepth = 3;
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2; config.showsCursor = YES;
+        config.minimumFrameInterval = CMTimeMake(1, 60); config.queueDepth = 3; s.fps=60;s.configuration=config;
         config.capturesAudio = audio; config.sampleRate = 48000; config.channelCount = 2; config.excludesCurrentProcessAudio = YES;
         s.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:s];
         NSError *error = nil;
@@ -347,6 +441,44 @@ void *vnt_stream_open(uint32_t display, bool audio) {
         return (__bridge_retained void *)s;
     }
 }
+bool vnt_hdr_capture_supported(void) {
+#if defined(__arm64__)
+    if(@available(macOS 15.0,*))return true;
+#endif
+    return false;
+}
+bool vnt_stream_config(void *raw,bool full_chroma,bool hdr,uint32_t fps) {
+    @autoreleasepool {
+        VNTStream *s=(__bridge VNTStream *)raw;
+        if(s.audioOnly || fps<1 || fps>144)return false;
+        if(s.fullChroma==full_chroma && s.hdr==hdr && s.fps==fps)return true;
+        SCStreamConfiguration *config=s.configuration;
+        if(hdr) {
+#if defined(__arm64__)
+            if(@available(macOS 15.0,*)) {
+                config.captureDynamicRange=SCCaptureDynamicRangeHDRCanonicalDisplay;
+                config.pixelFormat=kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+                config.colorSpaceName=kCGColorSpaceITUR_2100_PQ;
+                config.colorMatrix=kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            } else return false;
+#else
+            return false;
+#endif
+        } else {
+            if(@available(macOS 15.0,*))config.captureDynamicRange=SCCaptureDynamicRangeSDR;
+            config.colorSpaceName=kCGColorSpaceITUR_709;
+            config.colorMatrix=kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+            config.pixelFormat=full_chroma?kCVPixelFormatType_32BGRA:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        }
+        config.minimumFrameInterval=CMTimeMake(1,fps);
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);__block BOOL ok=NO;
+        [s.stream updateConfiguration:config completionHandler:^(NSError *error){ok=!error;dispatch_semaphore_signal(done);}];
+        if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) || !ok)return false;
+        [s.condition lock];if(s.pixel){CVPixelBufferRelease(s.pixel);s.pixel=NULL;}[s.condition unlock];
+        s.fullChroma=full_chroma;s.hdr=hdr;s.fps=fps;return true;
+    }
+}
+uint32_t vnt_pixel_format(void *raw){return CVPixelBufferGetPixelFormatType((CVPixelBufferRef)raw);}
 void vnt_stream_close(void *p) {
     @autoreleasepool {
         VNTStream *s = CFBridgingRelease(p); SCStream *stream = s.stream; s.stream = nil;
@@ -383,16 +515,50 @@ int vnt_stream_native(void *p,void **pixel,uint32_t *width,uint32_t *height,uint
     }
 }
 void vnt_pixel_release(void *pixel) { CVPixelBufferRelease(pixel); }
+static double hdr_pq_nits(double v) {
+    double p=pow(fmax(v,0),32.0/2523);
+    return 10000*pow(fmax(p-3424.0/4096,0)/fmax(2413.0/128-2392.0/128*p,.00001),16384.0/2610);
+}
+static uint8_t hdr_sdr_channel(double nits) {
+    double x=fmax(nits,0)/203, v=fmin(1,x*(1+x/24.267)/(1+x));
+    v=v<=.0031308?12.92*v:1.055*pow(v,1/2.4)-.055;
+    return (uint8_t)lround(fmin(1,fmax(0,v))*255);
+}
 bool vnt_pixel_read(void *raw,uint8_t *output,size_t capacity) {
     CVPixelBufferRef pixel=raw;size_t w=CVPixelBufferGetWidth(pixel),h=CVPixelBufferGetHeight(pixel);
-    if(CVPixelBufferGetPixelFormatType(pixel)!=kCVPixelFormatType_32BGRA || w*h*4>capacity)return false;
+    OSType format=CVPixelBufferGetPixelFormatType(pixel);
+    if(w*h*4>capacity || (format!=kCVPixelFormatType_32BGRA && format!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format!=kCVPixelFormatType_444YpCbCr10BiPlanarFullRange))return false;
     if(CVPixelBufferLockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly))return false;
-    const uint8_t *base=CVPixelBufferGetBaseAddress(pixel);size_t stride=CVPixelBufferGetBytesPerRow(pixel);
-    if(base)for(size_t y=0;y<h;++y)memcpy(output+y*w*4,base+y*stride,w*4);
-    CVPixelBufferUnlockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly);return base!=NULL;
+    bool valid=false;
+    if(format==kCVPixelFormatType_32BGRA){
+        const uint8_t *base=CVPixelBufferGetBaseAddress(pixel);size_t stride=CVPixelBufferGetBytesPerRow(pixel);
+        if(base)for(size_t y=0;y<h;++y)memcpy(output+y*w*4,base+y*stride,w*4);valid=base!=NULL;
+    }else if(format==kCVPixelFormatType_444YpCbCr10BiPlanarFullRange){
+        const uint8_t *yp=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uvp=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
+        size_t ys=CVPixelBufferGetBytesPerRowOfPlane(pixel,0),us=CVPixelBufferGetBytesPerRowOfPlane(pixel,1);
+        if(yp && uvp)for(size_t y=0;y<h;++y)for(size_t x=0;x<w;++x){
+            const uint16_t *luma=(const uint16_t *)(yp+y*ys),*uv=(const uint16_t *)(uvp+y*us);
+            double l=(luma[x]>>6)/1023.0,u=((int)(uv[x*2]>>6)-512)/1023.0,v=((int)(uv[x*2+1]>>6)-512)/1023.0;
+            double r=hdr_pq_nits(l+1.4746*v),b=hdr_pq_nits(l+1.8814*u),g=hdr_pq_nits(l-.164553*u-.571353*v);
+            uint8_t *p=output+(y*w+x)*4;
+            p[0]=hdr_sdr_channel(-.0182*r-.1006*g+1.1187*b);p[1]=hdr_sdr_channel(-.1246*r+1.1329*g-.0083*b);p[2]=hdr_sdr_channel(1.6605*r-.5876*g-.0728*b);p[3]=255;
+        }
+        valid=yp && uvp;
+    }else{
+        const uint8_t *yplane=CVPixelBufferGetBaseAddressOfPlane(pixel,0),*uv=CVPixelBufferGetBaseAddressOfPlane(pixel,1);
+        size_t ys=CVPixelBufferGetBytesPerRowOfPlane(pixel,0),us=CVPixelBufferGetBytesPerRowOfPlane(pixel,1);
+        if(yplane && uv)for(size_t y=0;y<h;++y)for(size_t x=0;x<w;++x){
+            int l=298*((int)yplane[y*ys+x]-16),u=(int)uv[(y/2)*us+(x/2)*2]-128,v=(int)uv[(y/2)*us+(x/2)*2+1]-128;
+            uint8_t *p=output+(y*w+x)*4;p[0]=MAX(0,MIN(255,(l+541*u+128)>>8));p[1]=MAX(0,MIN(255,(l-55*u-136*v+128)>>8));p[2]=MAX(0,MIN(255,(l+459*v+128)>>8));p[3]=255;
+        }
+        valid=yplane && uv;
+    }
+    CVPixelBufferUnlockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly);return valid;
 }
 bool vnt_input(uint32_t display, int kind, double a, double b, bool down) {
-    if (!AXIsProcessTrusted() || !CGDisplayIsActive(display)) return false;
+    // Accessibility permission is validated when the host starts. CGEventPost
+    // still obeys the OS permission; do not preflight on every mouse/key event.
+    if (!CGDisplayIsActive(display)) return false;
     CGEventRef current = CGEventCreate(NULL); CGPoint point = CGEventGetLocation(current); CFRelease(current);
     static pthread_mutex_t inputLock = PTHREAD_MUTEX_INITIALIZER;
     static bool keys[128] = {0}, buttons[5] = {0};

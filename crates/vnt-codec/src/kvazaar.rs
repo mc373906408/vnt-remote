@@ -93,6 +93,9 @@ impl VideoEncoder for KvazaarEncoder {
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), EncodeError> {
+        if p.full_chroma || p.hdr {
+            return Err(EncodeError::Unsupported);
+        }
         p.validate()?;
         if self.params != Some(*p) {
             let handle = Handle::new(p)?;
@@ -156,6 +159,7 @@ impl VideoEncoder for KvazaarEncoder {
         // SAFETY: the bridge returns len initialized bytes on success.
         let data = unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec();
         out.push(EncodedPacket {
+            encode_end_us: None,
             keyframe: keyframe != 0,
             pts_ms,
             data,
@@ -252,6 +256,8 @@ mod tests {
             EncodeParams::new(128, 128, 30, 1000),
             EncodeParams::new(128, 128, 24, 1000),
             EncodeParams {
+                full_chroma: false,
+                hdr: false,
                 gop: 2,
                 ..EncodeParams::new(128, 128, 24, 1000)
             },

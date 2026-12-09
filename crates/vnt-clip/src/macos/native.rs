@@ -3,6 +3,10 @@ use std::sync::{
     mpsc, Arc,
 };
 pub trait FileOperation: Send + Sync {
+    fn ready(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
     fn read(&self, index: u32, offset: u64, length: u32) -> Result<Vec<u8>, String>;
     fn close(&self, index: u32);
     fn finish(&self, ok: bool, reason: &str);
@@ -50,11 +54,16 @@ impl NativeClipboard {
     }
     pub fn files(
         &self,
-        _: Arc<vnt_proto::pb::ClipboardOffer>,
-        _: Arc<dyn FileProvider>,
-        _: u32,
+        manifest: Arc<vnt_proto::pb::ClipboardOffer>,
+        provider: Arc<dyn FileProvider>,
+        sequence: u32,
     ) -> Result<(), String> {
-        Err("macOS 首版不支持文件剪贴板".into())
+        // Large batches remain available through the explicit Save command.
+        if manifest.total_bytes > crate::files::PASTE_LIMIT {
+            return Ok(());
+        }
+        let cache = Arc::new(crate::files::CachedFiles::new(manifest, provider));
+        vnt_macos::clipboard_files(&cache.names(), sequence, cache)
     }
     pub fn image(
         &self,
@@ -84,5 +93,14 @@ impl NativeClipboard {
             return Err("本机剪贴板已更新或文本写入失败".into());
         }
         Ok(())
+    }
+}
+
+impl vnt_macos::ClipboardFiles for crate::files::CachedFiles {
+    fn paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        self.paste().map(|f| f.paths.clone())
+    }
+    fn available(&self) -> bool {
+        self.available()
     }
 }

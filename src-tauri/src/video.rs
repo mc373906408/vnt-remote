@@ -46,6 +46,18 @@ pub async fn negotiate(params: &mut crate::client::ConnectParams) -> Result<(), 
         caps.iter()
             .any(|c| c["codec"] == codec.as_str() && c["hardware"] == true)
     });
+    params.hevc444 = params.hardware_codecs.iter().any(|c| c == "hevc")
+        && caps
+            .iter()
+            .any(|c| c["codec"] == "hevc" && c["hevc444"] == true);
+    params.hevc_hdr444 = params.hardware_codecs.iter().any(|c| c == "hevc")
+        && caps
+            .iter()
+            .any(|c| c["codec"] == "hevc" && c["hevcHdr444"] == true);
+    params.hevc_hdr = params.hardware_codecs.iter().any(|c| c == "hevc")
+        && caps
+            .iter()
+            .any(|c| c["codec"] == "hevc" && c["hevcHdr"] == true);
     if params.codecs.is_empty() {
         return Err("本机没有可用的视频解码器".into());
     }
@@ -149,7 +161,35 @@ impl VideoSession {
                 ));
             }
         });
-        let renderer = vnt_render::Session::new(gpu()?, hardware, event.clone(), request);
+        let format_sender = control.clone();
+        let notify = event.clone();
+        let renderer_event = Arc::new(move |value: serde_json::Value| {
+            if value["type"] == "videoFormatDowngrade" {
+                if let (Some(stream), Some(generation), Some(epoch)) = (
+                    value["streamId"].as_u64(),
+                    value["generation"].as_u64(),
+                    value["epoch"].as_u64(),
+                ) {
+                    if let Some(tx) = format_sender.lock().unwrap().as_ref() {
+                        let tx = tx.clone();
+                        // Reliable control backpressure must not lose the sole downgrade request.
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tx
+                                .send(vnt_proto::screen::wrap(
+                                    stream as u32,
+                                    generation as u32,
+                                    vnt_proto::control::ControlMessage::VideoFormatDowngrade(
+                                        vnt_proto::pb::VideoFormatDowngrade { epoch },
+                                    ),
+                                ))
+                                .await;
+                        });
+                    }
+                }
+            }
+            notify(value);
+        });
+        let renderer = vnt_render::Session::new(gpu()?, hardware, renderer_event, request);
         let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
         let (queue, render) = (inbox.clone(), renderer.clone());
         let worker = std::thread::Builder::new()
@@ -366,7 +406,11 @@ pub fn video_viewport(
                 .iter()
                 .any(|s| s.stream_id == target.stream_id && s.generation == target.generation)
         {
-            return Err("画面代次已变化".into());
+            // Viewports are asynchronous snapshots. A stream reset can reach
+            // Rust before the WebView sees its revision; the next snapshot
+            // will resubmit. Keep ownership checks strict, but ignore stale
+            // layout work without surfacing a failure or changing the view.
+            return Ok(());
         }
     }
     video

@@ -38,7 +38,7 @@ use vnt_net::datagram::Datagram as UdpSocket;
 use vnt_net::tcp::ControlChannel;
 use vnt_proto::control::{decode_udp_bind_frame, ControlMessage};
 mod input;
-use vnt_proto::negotiate::negotiate_with_decoder_hardware;
+use vnt_proto::negotiate::negotiate_format;
 use vnt_proto::pb;
 
 #[derive(Debug, Clone)]
@@ -218,6 +218,12 @@ impl SessionCapture {
         }
     }
 
+    fn wake(&self) {
+        if let Some(handle) = &self.0.lock().unwrap().handle {
+            handle.wake();
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.0.lock().unwrap().cancelled
     }
@@ -314,7 +320,9 @@ async fn start_with_source(
     portable: Option<Arc<portable::Portable>>,
     source: Option<SharedCapture>,
 ) -> Result<ServerHandle, String> {
-    if !(1..=120).contains(&cfg.fps) || !(100..=200_000).contains(&cfg.bitrate_kbps) {
+    if !(1..=144).contains(&cfg.fps)
+        || !vnt_proto::validation::valid_target_bitrate(cfg.bitrate_kbps)
+    {
         return Err("帧率或码率超出支持范围".into());
     }
     // Establish the process clock before capturing a frame. Otherwise the first
@@ -1038,8 +1046,9 @@ async fn handle_channel<
     if vnt_proto::color_depth::from_wire(hello.color_depth).is_none()
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
-        || !(1..=120).contains(&hello.fps)
-        || !(100..=200_000).contains(&hello.bitrate_kbps)
+        || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || !(1..=144).contains(&hello.fps)
+        || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || !crate::resolution::validate(
             hello.resolution_mode,
             hello.target_width,
@@ -1214,8 +1223,16 @@ async fn handle_channel<
                 .and_then(vnt_proto::Codec::from_proto)
         })
         .collect();
-    let Some(cap) = negotiate_with_decoder_hardware(&caps, &client_codecs, &client_hardware_codecs)
-    else {
+    let Some((cap, video_format)) = negotiate_format(
+        &caps,
+        &client_codecs,
+        &client_hardware_codecs,
+        hello.chroma_sampling(),
+        hello.hdr,
+        hello.hevc_hdr && cfg.hardware_encode,
+        hello.hevc_hdr444 && cfg.hardware_encode,
+        hello.hevc444 && cfg.hardware_encode,
+    ) else {
         let _ = channel
             .send(&ControlMessage::Denied(pb::Denied {
                 reason: format!("无共同支持的编解码（客户端可解: {client_codecs:?}）"),
@@ -1301,7 +1318,6 @@ async fn handle_channel<
         String::new()
     };
     let color_depth = vnt_proto::color_depth::from_wire(hello.color_depth).unwrap();
-    let quality_mode = pb::QualityMode::try_from(hello.quality_mode).unwrap_or_default();
     let scale_target = (resolution_mode == 1).then_some((hello.target_width, hello.target_height));
     let (source_width, source_height) = cfg
         .region
@@ -1334,6 +1350,12 @@ async fn handle_channel<
             proto_ver: vnt_proto::PROTO_VER,
             session_id,
             bind_token,
+            video_format_reason: vnt_proto::negotiate::format_reason(
+                hello.chroma_sampling(),
+                hello.hdr,
+                video_format,
+            ),
+            video_format: video_format as i32,
             codec: cap.codec.to_proto().into(),
             width: output_width,
             height: output_height,
@@ -1374,6 +1396,7 @@ async fn handle_channel<
     let receiver_distress = Arc::new(AtomicU32::new(0));
     let feedback = Arc::new(FeedbackInbox::default());
     let background = Arc::new(AtomicBool::new(false));
+    let format_downgrade = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let sent_stats = Arc::new(SentStats(
         Default::default(),
         (transport == vnt_proto::Transport::Tcp).then(|| writer.traffic()),
@@ -1860,6 +1883,7 @@ async fn handle_channel<
         let receiver_distress = receiver_distress.clone();
         let feedback = feedback.clone();
         let background = background.clone();
+        let format_downgrade = format_downgrade.clone();
         let pipeline_control_tx = control_tx.clone();
         let pipeline_peer = udp_peer.clone();
         let control_connected = control_connected.clone();
@@ -1889,6 +1913,15 @@ async fn handle_channel<
                     return;
                 }
                 pipeline_loop(PipelineContext {
+                    full_chroma: matches!(
+                        video_format,
+                        pb::VideoFormat::VideoYuv4448 | pb::VideoFormat::VideoHdr44410
+                    ),
+                    hdr: matches!(
+                        video_format,
+                        pb::VideoFormat::VideoHdr42010 | pb::VideoFormat::VideoHdr44410
+                    ),
+                    format_downgrade,
                     cursor_composition: cursor_negotiated,
                     expected_monitor,
                     region,
@@ -1896,7 +1929,6 @@ async fn handle_channel<
                     portable,
                     scale_target,
                     color_depth,
-                    quality_mode,
                     control_connected,
                     udp_reconfigure,
                     adapt_local_wait: transport == vnt_proto::Transport::Tcp && files_managed,
@@ -2109,6 +2141,10 @@ async fn handle_channel<
                 {
                     break "输入队列拥塞".into();
                 }
+            }
+            Ok(Some(ControlMessage::VideoFormatDowngrade(request))) if worker => {
+                format_downgrade.store(request.epoch, Ordering::Release);
+                capture_session.wake();
             }
             Ok(Some(ControlMessage::ScreenThrottle(state))) => {
                 if background.swap(state.background, Ordering::AcqRel) && !state.background {
@@ -2332,6 +2368,9 @@ impl VideoOut {
 /// 采集端退出（排空残余帧后）或下行通道关闭同样立即退出，
 /// 防止无消费者时空转。
 struct PipelineContext {
+    full_chroma: bool,
+    hdr: bool,
+    format_downgrade: Arc<std::sync::atomic::AtomicU64>,
     cursor_composition: bool,
     expected_monitor: Option<String>,
     region: Option<vnt_capture::ScreenRegion>,
@@ -2339,7 +2378,6 @@ struct PipelineContext {
     portable: Option<Arc<portable::Portable>>,
     scale_target: Option<(u32, u32)>,
     color_depth: u32,
-    quality_mode: pb::QualityMode,
     control_connected: Arc<AtomicBool>,
     udp_reconfigure: Arc<AtomicBool>,
     // Agent IPC always uses TCP framing, including when the Broker paces UDP.
@@ -2370,6 +2408,9 @@ struct PipelineContext {
 fn pipeline_loop(context: PipelineContext) {
     let _timer = vnt_net::timing::TimerResolution::acquire();
     let PipelineContext {
+        mut full_chroma,
+        mut hdr,
+        format_downgrade,
         cursor_composition,
         expected_monitor,
         region,
@@ -2377,7 +2418,6 @@ fn pipeline_loop(context: PipelineContext) {
         portable,
         scale_target,
         color_depth,
-        quality_mode,
         control_connected,
         udp_reconfigure,
         adapt_local_wait,
@@ -2415,19 +2455,27 @@ fn pipeline_loop(context: PipelineContext) {
         }
     };
 
+    subscription.set_full_chroma(full_chroma);
+    subscription.set_hdr(hdr);
+    let require_hdr_capture = !capture.is_synthetic();
+    let mut hdr_wait_since: Option<Instant> = None;
+    let mut runtime_format_reason = String::new();
     if !capture_session.attach(subscription.cancel_handle()) {
         return;
     }
 
-    let mut encoder: Box<dyn VideoEncoder> = match vnt_codec::create_encoder(codec, hardware_encode)
-    {
-        Ok(e) => e,
-        Err(e) => {
-            fatal!("创建编码器失败: {e}");
-            drop(subscription);
-            return;
-        }
-    };
+    let capture_wake = subscription.cancel_handle();
+    let encoder_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || capture_wake.wake());
+    let mut encoder: Box<dyn VideoEncoder> =
+        match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+            Ok(e) => e,
+            Err(e) => {
+                fatal!("创建编码器失败: {e}");
+                drop(subscription);
+                return;
+            }
+        };
+    let mut output_permits = HashMap::<u64, (mpsc::OwnedPermit<VideoOut>, Instant)>::new();
     let mut cur_params: Option<EncodeParamsNow> = None;
     tracing::info!(
         encoder = encoder.name(),
@@ -2437,12 +2485,12 @@ fn pipeline_loop(context: PipelineContext) {
     );
     // 发送拥塞自适应：队列持续打满 / 接收端长时间拿不到 IDR 时降码率
     let mut congestion = SendCongestion::new(bitrate_kbps, fps);
-    congestion.set_mode(quality_mode);
     let mut cur_quality = None;
     let mut cur_bitrate = bitrate_kbps;
     let mut cur_fps = fps;
     let mut next_encode_at: Option<Instant> = None;
     let mut first_capture_pts = None;
+    let mut capture_eof = false;
     let mut encode_failures = 0;
     let mut configure_failures = 0;
     let mut video_seq: u16 = 0;
@@ -2453,7 +2501,7 @@ fn pipeline_loop(context: PipelineContext) {
     let mut last_stats = std::time::Instant::now();
     let mut stats_frames: u32 = 0;
     let mut stats_inputs: u32 = 0;
-    let mut stats_encode_ms: u64 = 0;
+    let mut stats_encode_us: u64 = 0;
     let mut stats_capture_ms: u64 = 0;
     let mut stats_dropped: u64 = 0; // 已见淘汰帧总数（帧队列 dropped_frames 水位）
     let mut stats_send_wait = Duration::ZERO;
@@ -2470,7 +2518,169 @@ fn pipeline_loop(context: PipelineContext) {
     let mut colors = crate::color_depth::Quantizer::new(color_depth);
     let session_clock = Instant::now();
     let mut desktop_generation = 0;
+    macro_rules! deliver {
+        ($packets:expr) => {{
+            let mut downstream_closed = false;
+            for p in $packets {
+                if service_desktop
+                    .as_ref()
+                    .is_some_and(|d| !d.accepts(desktop_generation))
+                {
+                    break;
+                }
+                let pts = (p.pts_ms.min(u32::MAX as u64)) as u32;
+                if p.data.len() > vnt_proto::udp::MAX_FRAME_BYTES {
+                    fatal!("编码帧超过传输上限");
+                    downstream_closed = true;
+                    break;
+                }
+                let seq = video_seq;
+                video_seq = video_seq.wrapping_add(1);
+                let permit = match output_permits.remove(&p.pts_ms) {
+                    Some((permit, _)) => permit,
+                    None => {
+                        let Some((permit, waited)) =
+                            video::reserve_output(&runtime, &net_tx, &pipeline_cancel)
+                        else {
+                            downstream_closed = true;
+                            break;
+                        };
+                        stats_send_wait += waited;
+                        if adapt_local_wait {
+                            congestion.on_send_wait(Instant::now(), waited);
+                        }
+                        permit
+                    }
+                };
+                let mut dependency = dependencies.frame(&p.data, p.keyframe);
+                if let Some((_, mut timing, embedded)) = frame_timings
+                    .iter()
+                    .position(|(pts, _, _)| *pts == p.pts_ms)
+                    .and_then(|index| frame_timings.remove(index))
+                {
+                    timing.encode_end_us = p
+                        .encode_end_us
+                        .unwrap_or_else(vnt_proto::transport::now_us)
+                        .max(timing.encode_start_us);
+                    stats_encode_us += timing.encode_end_us - timing.encode_start_us;
+                    dependency.cursor_embedded = embedded;
+                    dependency.timing = Some(timing);
+                } else {
+                    dependency.cursor_embedded = true;
+                }
+                permit.send(VideoOut {
+                    dependencies: Some(dependency),
+                    config_revision,
+                    desktop_generation,
+                    seq,
+                    keyframe: p.keyframe,
+                    pts_ms: pts,
+                    data: p.data,
+                });
+                stats_queue_peak = stats_queue_peak.max(net_tx.max_capacity() - net_tx.capacity());
+                if p.keyframe {
+                    stats_keyframes += 1;
+                    keyframe_gate.mark_emitted(Instant::now());
+                }
+            }
+            !downstream_closed
+        }};
+    }
+    // Rebuild once in 4:2:0. The next successful configuration publishes a new
+    // epoch before any output; old async callbacks and reserved permits are retired.
+    macro_rules! downgrade {
+        () => {{
+            runtime_format_reason = if hdr {
+                "HDR 链路运行失败，已回退 SDR 4:2:0"
+            } else {
+                "4:4:4 链路运行失败，已回退 4:2:0"
+            }
+            .into();
+            full_chroma = false;
+            hdr = false;
+            subscription.set_hdr(false);
+            subscription.set_full_chroma(false);
+            match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+                Ok(fresh) => {
+                    encoder = fresh;
+                }
+                Err(error) => {
+                    fatal!("4:2:0 编码器创建失败: {error}");
+                    break;
+                }
+            }
+            output_permits.clear();
+            frame_timings.clear();
+            cur_params = None;
+            configure_failures = 0;
+            encode_failures = 0;
+            keyframe_gate.request_urgent();
+            tracing::warn!("{runtime_format_reason}");
+            continue;
+        }};
+    }
     loop {
+        let requested_epoch = format_downgrade.swap(0, Ordering::AcqRel);
+        if (full_chroma || hdr) && requested_epoch != 0 && requested_epoch == dependencies.epoch() {
+            downgrade!();
+        }
+        let mut completed = Vec::new();
+        if let Err(error) = encoder.poll_output(&mut completed) {
+            if full_chroma || hdr {
+                downgrade!();
+            }
+            fatal!("异步编码输出失败: {error}");
+            break;
+        }
+        stats_frames += completed.len() as u32;
+        if !deliver!(completed) {
+            break;
+        }
+        if output_permits
+            .values()
+            .any(|(_, started)| started.elapsed() >= Duration::from_secs(5))
+        {
+            if full_chroma || hdr {
+                downgrade!();
+            }
+            fatal!("异步编码输出超时");
+            break;
+        }
+        if capture_eof {
+            if output_permits.is_empty() {
+                break;
+            }
+            if matches!(
+                subscription.wait_output(Duration::from_secs(5)),
+                vnt_capture::CaptureEvent::Closed
+            ) {
+                break;
+            }
+            continue;
+        }
+        let delay = encoder.submission_delay();
+        if delay != Some(Duration::ZERO) {
+            let wait = delay
+                .unwrap_or(Duration::from_secs(5))
+                .min(Duration::from_secs(5));
+            if matches!(
+                subscription.recv_event(false, Some(wait)),
+                vnt_capture::CaptureEvent::Closed
+            ) {
+                if capture_session.is_cancelled() || subscription.cancel_handle().is_cancelled() {
+                    break;
+                }
+                // EOF may still leave the newest raw frame in the mailbox.
+                // Wait for encoder capacity before consuming that final frame.
+                if matches!(
+                    subscription.wait_output(wait),
+                    vnt_capture::CaptureEvent::Closed
+                ) {
+                    break;
+                }
+            }
+            continue;
+        }
         // Wait *before* taking a raw frame. The capture mailbox keeps only the
         // newest pixels while the network is busy; encoded references survive.
         let Some((permit, waited)) = video::reserve_output(&runtime, &net_tx, &pipeline_cancel)
@@ -2484,8 +2694,19 @@ fn pipeline_loop(context: PipelineContext) {
         if adapt_local_wait {
             congestion.on_send_wait(Instant::now(), waited);
         }
-        let Some(mut source_frame) = subscription.recv() else {
-            break;
+        let mut source_frame = match subscription.recv_event(
+            true,
+            (!output_permits.is_empty()).then_some(Duration::from_secs(5)),
+        ) {
+            vnt_capture::CaptureEvent::Frame(frame) => frame,
+            vnt_capture::CaptureEvent::Wake => continue,
+            vnt_capture::CaptureEvent::Closed => {
+                if capture_session.is_cancelled() || subscription.cancel_handle().is_cancelled() {
+                    break;
+                }
+                capture_eof = true;
+                continue;
+            }
         };
         // 原始帧只被本管线持有：编码后（或提前 continue/break 时）随之释放，
         // 不归还采集端、不做缓冲复用
@@ -2502,8 +2723,12 @@ fn pipeline_loop(context: PipelineContext) {
             };
             if frame_generation != desktop_generation {
                 desktop_generation = frame_generation;
-                match vnt_codec::create_encoder(codec, hardware_encode) {
-                    Ok(fresh) => encoder = fresh,
+                match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+                    Ok(fresh) => {
+                        encoder = fresh;
+                        output_permits.clear();
+                        frame_timings.clear();
+                    }
                     Err(error) => {
                         fatal!("恢复编码器失败: {error}");
                         break;
@@ -2540,6 +2765,31 @@ fn pipeline_loop(context: PipelineContext) {
                 .is_some_and(|m| &m.name != name)
         }) {
             continue;
+        }
+        #[cfg(target_os = "macos")]
+        if full_chroma
+            && source_frame
+                .native
+                .as_ref()
+                .is_some_and(|native| native.is_subsampled())
+        {
+            continue; // Wait for the capture pool's BGRA transition, never upscale 4:2:0 into 4:4:4.
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if hdr && require_hdr_capture {
+            if source_frame
+                .native
+                .as_ref()
+                .is_none_or(|native| !native.is_hdr())
+            {
+                if hdr_wait_since.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_secs(2)
+                {
+                    downgrade!();
+                }
+                continue;
+            }
+            hdr_wait_since = None;
         }
         let now = Instant::now();
         if let Some(budget) = feedback.budget() {
@@ -2580,8 +2830,12 @@ fn pipeline_loop(context: PipelineContext) {
             let generation = portable.generation.load(Ordering::Acquire);
             if generation as u64 != desktop_generation {
                 desktop_generation = generation as u64;
-                match vnt_codec::create_encoder(codec, hardware_encode) {
-                    Ok(fresh) => encoder = fresh,
+                match video::create_encoder(codec, hardware_encode, &encoder_wake) {
+                    Ok(fresh) => {
+                        encoder = fresh;
+                        output_permits.clear();
+                        frame_timings.clear();
+                    }
                     Err(error) => {
                         fatal!("恢复编码器失败: {error}");
                         break;
@@ -2617,13 +2871,19 @@ fn pipeline_loop(context: PipelineContext) {
                 udp_reconfigure.store(true, Ordering::Release);
             }
             let target = congestion.target();
-            let params = vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            let mut params =
+                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            params.full_chroma = full_chroma;
+            params.hdr = hdr;
             let mut configured =
                 configure_for_frame(encoder.as_mut(), &params, &mut configure_failures);
+            if (full_chroma || hdr) && !matches!(configured, Ok(true)) {
+                downgrade!();
+            }
             // Drivers can reject valid even region dimensions (for example very small crops).
             // Preserve the negotiated codec and exact visible rectangle with a software encoder.
             if region.is_some() && matches!(configured, Ok(false)) && encoder.is_hardware() {
-                if let Ok(mut software) = vnt_codec::create_encoder(codec, false) {
+                if let Ok(mut software) = video::create_encoder(codec, false, &encoder_wake) {
                     if software.configure(&params).is_ok() {
                         tracing::info!(
                             encoder = software.name(),
@@ -2666,6 +2926,9 @@ fn pipeline_loop(context: PipelineContext) {
                 }
                 Err(error) => {
                     congestion.attempted(now);
+                    if full_chroma || hdr {
+                        downgrade!();
+                    }
                     tracing::warn!("画质档位应用失败，保留当前编码器: {error}");
                 }
             }
@@ -2677,6 +2940,20 @@ fn pipeline_loop(context: PipelineContext) {
                     service_desktop.is_some(),
                     desktop_generation,
                     pb::StreamReset {
+                        codec: codec.to_proto() as i32,
+                        video_format: if hdr {
+                            if full_chroma {
+                                3
+                            } else {
+                                2
+                            }
+                        } else if full_chroma {
+                            1
+                        } else {
+                            0
+                        },
+                        video_format_reason: runtime_format_reason.clone(),
+                        epoch: dependencies.epoch() + 1,
                         width: frame.width,
                         height: frame.height,
                         fps: cur_fps,
@@ -2688,6 +2965,8 @@ fn pipeline_loop(context: PipelineContext) {
                 fatal!("流参数更新无法送达，结束会话");
                 break;
             }
+            output_permits.clear();
+            frame_timings.clear();
             config_revision += 1;
             dependencies.reset(config_revision);
             if let Some(old) = cur_params.take() {
@@ -2718,10 +2997,50 @@ fn pipeline_loop(context: PipelineContext) {
         {
             let target = congestion.target();
             congestion.attempted(now);
-            let params = vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            let mut params =
+                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            params.full_chroma = full_chroma;
+            params.hdr = hdr;
             match encoder.reconfigure(&params, congestion.quality()) {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
+                    if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
+                        if control_tx
+                            .try_send(stream_config(
+                                service_desktop.is_some(),
+                                desktop_generation,
+                                pb::StreamReset {
+                                    codec: codec.to_proto() as i32,
+                                    video_format: if hdr {
+                                        if full_chroma {
+                                            3
+                                        } else {
+                                            2
+                                        }
+                                    } else if full_chroma {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                    video_format_reason: runtime_format_reason.clone(),
+                                    epoch: dependencies.epoch() + 1,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    fps: target.fps,
+                                    decoder_config: Vec::new(),
+                                },
+                            ))
+                            .is_err()
+                        {
+                            fatal!("流参数更新无法送达，结束会话");
+                            break;
+                        }
+                        output_permits.clear();
+                        frame_timings.clear();
+                        config_revision += 1;
+                        dependencies.reset(config_revision);
+                        keyframe_gate.request_urgent();
+                    }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
                         && !matches!(
                             result,
@@ -2742,9 +3061,14 @@ fn pipeline_loop(context: PipelineContext) {
                     cur_bitrate = target.kbps;
                     congestion.applied_successfully(target);
                 }
-                Err(e) => tracing::warn!(
-                    "自适应重配失败，保留 {cur_fps}fps/{cur_bitrate}kbps，至少 1 秒后重试: {e}"
-                ),
+                Err(e) => {
+                    if full_chroma || hdr {
+                        downgrade!();
+                    }
+                    tracing::warn!(
+                        "自适应重配失败，保留 {cur_fps}fps/{cur_bitrate}kbps，至少 1 秒后重试: {e}"
+                    );
+                }
             }
         }
 
@@ -2806,14 +3130,20 @@ fn pipeline_loop(context: PipelineContext) {
             },
             source_frame.cursor_embedded,
         ));
+        output_permits.insert(pts_ms, (permit, Instant::now()));
         let encode_result = (|| {
             #[cfg(any(windows, target_os = "macos"))]
-            if color_depth == 24 {
+            if color_depth == 24 || hdr {
                 if let Some(native) = &source_frame.native {
                     if encoder.encode_native_region(native, frame.crop, pts_ms, &mut packets)? {
                         return Ok(());
                     }
                 }
+            }
+            if hdr && require_hdr_capture {
+                return Err(vnt_codec::EncodeError::Encode(
+                    "HDR 必须保留原生采集路径".into(),
+                ));
             }
             let cropped = cropper
                 .process(&source_frame, region.as_ref())
@@ -2826,9 +3156,12 @@ fn pipeline_loop(context: PipelineContext) {
                 .map_err(|e| vnt_codec::EncodeError::Encode(e.to_string()))?;
             encoder.encode(colors.process(pixels), pts_ms, &mut packets)
         })();
-        let encode_end_us = vnt_proto::transport::now_us();
-        let encode_ms = t0.elapsed().as_millis() as u64;
         if let Err(e) = encode_result {
+            output_permits.remove(&pts_ms);
+            frame_timings.retain(|(pts, _, _)| *pts != pts_ms);
+            if full_chroma || hdr {
+                downgrade!();
+            }
             tracing::warn!("编码失败: {e}");
             keyframe_gate.request_urgent(); // A failed output may have broken the reference chain.
             encode_failures += 1;
@@ -2841,73 +3174,15 @@ fn pipeline_loop(context: PipelineContext) {
         encode_failures = 0;
         stats_inputs += 1;
         stats_capture_ms += frame.capture_ms as u64;
-        stats_encode_ms += encode_ms;
         // 按实际取到的输出计帧率：异步编码的输出可能延迟到下一轮才取走，
         // 数提交帧数会让上报帧率偏离真实送达速率
         stats_frames += packets.len() as u32;
 
-        let mut downstream_closed = false;
-        let mut permit = Some(permit);
-        for p in packets {
-            if service_desktop
-                .as_ref()
-                .is_some_and(|d| !d.accepts(desktop_generation))
-            {
-                break;
-            }
-            let pts = (p.pts_ms.min(u32::MAX as u64)) as u32;
-            if p.data.len() > vnt_proto::udp::MAX_FRAME_BYTES {
-                fatal!("编码帧超过传输上限");
-                downstream_closed = true;
-                break;
-            }
-            let seq = video_seq;
-            video_seq = video_seq.wrapping_add(1);
-            let permit = match permit.take() {
-                Some(permit) => permit,
-                None => {
-                    let Some((permit, waited)) =
-                        video::reserve_output(&runtime, &net_tx, &pipeline_cancel)
-                    else {
-                        downstream_closed = true;
-                        break;
-                    };
-                    stats_send_wait += waited;
-                    if adapt_local_wait {
-                        congestion.on_send_wait(Instant::now(), waited);
-                    }
-                    permit
-                }
-            };
-            let mut dependency = dependencies.frame(&p.data, p.keyframe);
-            if let Some((_, mut timing, embedded)) = frame_timings
-                .iter()
-                .position(|(pts, _, _)| *pts == p.pts_ms)
-                .and_then(|index| frame_timings.remove(index))
-            {
-                timing.encode_end_us = encode_end_us;
-                dependency.cursor_embedded = embedded;
-                dependency.timing = Some(timing);
-            } else {
-                dependency.cursor_embedded = true;
-            }
-            permit.send(VideoOut {
-                dependencies: Some(dependency),
-                config_revision,
-                desktop_generation,
-                seq,
-                keyframe: p.keyframe,
-                pts_ms: pts,
-                data: p.data,
-            });
-            stats_queue_peak = stats_queue_peak.max(net_tx.max_capacity() - net_tx.capacity());
-            if p.keyframe {
-                stats_keyframes += 1;
-                keyframe_gate.mark_emitted(Instant::now());
-            }
-        }
-        if downstream_closed {
+        if !deliver!(packets) {
             break;
+        }
+        if !encoder.independent_output() {
+            output_permits.remove(&pts_ms);
         }
 
         // The lease also returns pixels on every continue/error/exit path.
@@ -2922,7 +3197,7 @@ fn pipeline_loop(context: PipelineContext) {
                 let _ = control_tx.try_send(ControlMessage::StatsReport(pb::StatsReport {
                     fps: (sent_frames as f64 / secs) as u32,
                     bitrate_kbps: (sent_bytes as f64 * 8.0 / 1000.0 / secs) as u32,
-                    encode_ms: (stats_encode_ms / stats_inputs.max(1) as u64) as u32,
+                    encode_ms: (stats_encode_us / stats_frames.max(1) as u64 / 1000) as u32,
                     capture_ms: (stats_capture_ms / stats_inputs.max(1) as u64) as u32,
                     target_fps: congestion.target().fps,
                     target_bitrate_kbps: congestion.target().kbps,
@@ -2959,12 +3234,12 @@ fn pipeline_loop(context: PipelineContext) {
                 encoded_fps = stats_frames as f64 / secs,
                 sent_fps = sent_frames as f64 / secs,
                 capture_ms = stats_capture_ms / stats_inputs.max(1) as u64,
-                encode_ms = stats_encode_ms / stats_inputs.max(1) as u64,
+                encode_ms = stats_encode_us / stats_frames.max(1) as u64 / 1000,
                 "视频发送诊断"
             );
             stats_frames = 0;
             stats_inputs = 0;
-            stats_encode_ms = 0;
+            stats_encode_us = 0;
             stats_capture_ms = 0;
             stats_dropped = cap_dropped;
             stats_send_wait = Duration::ZERO;

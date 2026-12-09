@@ -56,17 +56,37 @@ pub fn valid_link_feedback(report: &pb::LinkFeedback) -> bool {
         })
         && report.sequence > 0
         && (500..=5000).contains(&report.interval_ms)
-        && frames <= u64::from(report.interval_ms) * 120 / 1000 + 32
-        && report.received_bytes <= 200_000 * u64::from(report.interval_ms) / 8 + 8 * 1024 * 1024
+        && frames <= u64::from(report.interval_ms) * 144 / 1000 + 32
+        && report.received_bytes <= 500_000 * u64::from(report.interval_ms) / 8 + 8 * 1024 * 1024
         && report.rtt_ms.is_none_or(|rtt| rtt <= 60_000)
         && report.frame_gap_ms.is_none_or(|gap| gap <= 60_000)
         && (report.received_frames != 0 || report.received_bytes == 0)
+}
+
+pub fn valid_video_format(codec: i32, format: i32) -> bool {
+    matches!(
+        pb::Codec::try_from(codec),
+        Ok(pb::Codec::H264 | pb::Codec::Hevc | pb::Codec::Av1)
+    ) && (format == 0 || ((1..=3).contains(&format) && codec == pb::Codec::Hevc as i32))
+}
+
+pub fn valid_stream_reset(reset: &pb::StreamReset) -> bool {
+    reset.epoch != 0
+        && valid_video_format(reset.codec, reset.video_format)
+        && valid_video_size(reset.width, reset.height)
+        && (1..=144).contains(&reset.fps)
 }
 
 pub fn valid_video_size(width: u32, height: u32) -> bool {
     (1..=MAX_VIDEO_DIMENSION).contains(&width)
         && (1..=MAX_VIDEO_DIMENSION).contains(&height)
         && u64::from(width) * u64::from(height) <= MAX_VIDEO_PIXELS
+}
+
+/// User-selected target: whole Mbps from 1 to 500, expressed as kbps on wire.
+/// Runtime congestion estimates and encoder rates keep finer granularity.
+pub fn valid_target_bitrate(kbps: u32) -> bool {
+    (1000..=500_000).contains(&kbps) && kbps.is_multiple_of(1000)
 }
 
 pub fn valid_input(event: &pb::InputEvent) -> bool {
@@ -107,6 +127,16 @@ pub fn valid_input(event: &pb::InputEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_bitrate_is_whole_mbps_between_one_and_five_hundred() {
+        for mbps in 1..=500 {
+            assert!(valid_target_bitrate(mbps * 1000));
+        }
+        for kbps in [0, 100, 999, 1001, 14500, 499999, 500001, u32::MAX] {
+            assert!(!valid_target_bitrate(kbps));
+        }
+    }
 
     #[test]
     fn feedback_bounds_reject_invalid_counts_durations_and_untrusted_extremes() {

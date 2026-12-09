@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  loadChromaSamplingPref,
+  saveChromaSamplingPref,
+  loadHdrPref,
+  saveHdrPref,
   loadTargetResolutionPref,
   saveTargetResolutionPref,
   loadColorDepthPref,
@@ -157,4 +161,22 @@ it('defaults target size to the screen and persists a lower resolution independe
   expect(loadTargetResolutionPref()).toBe('1280x720');
   store.set('vnt.targetResolution', 'invalid');
   expect(loadTargetResolutionPref()).toBe('screen');
+});
+
+it('persists chroma and HDR independently without a quality mode', () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => void store.set(key, value),
+  });
+  expect(loadChromaSamplingPref()).toBe('420');
+  expect(loadHdrPref()).toBe(false);
+  saveChromaSamplingPref('444');
+  saveHdrPref(true);
+  expect(loadChromaSamplingPref()).toBe('444');
+  expect(loadHdrPref()).toBe(true);
+  saveChromaSamplingPref('420');
+  expect(loadHdrPref()).toBe(true);
+  saveHdrPref(false);
+  expect(loadChromaSamplingPref()).toBe('420');
 });

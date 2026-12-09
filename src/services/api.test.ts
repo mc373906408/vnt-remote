@@ -86,7 +86,8 @@ describe('codec fallback connection', () => {
         {
           params: {
             colorDepth: 24,
-            qualityMode: 'smooth',
+            chromaSampling: '420',
+            hdr: false,
             mouseMode: 'absolute',
             showWallpaper: true,
             dragFullWindows: false,
@@ -119,7 +120,8 @@ describe('per-connection transport', () => {
       mockInvoke.mockReset();
       const params = {
         colorDepth: 24 as const,
-        qualityMode: 'smooth' as const,
+        chromaSampling: '420' as const,
+        hdr: false,
         mouseMode: 'absolute' as const,
         showWallpaper: true,
         dragFullWindows: false,
@@ -198,7 +200,8 @@ describe('selected audio endpoint', () => {
     mockInvoke.mockReset();
     const params = {
       colorDepth: 24 as const,
-      qualityMode: 'smooth' as const,
+      chromaSampling: '420' as const,
+      hdr: false,
       mouseMode: 'absolute' as const,
       showWallpaper: true,
       dragFullWindows: false,
@@ -246,7 +249,8 @@ describe('desktop effects snapshot', () => {
     mockInvoke.mockReset();
     const params = {
       colorDepth: 24 as const,
-      qualityMode: 'smooth' as const,
+      chromaSampling: '420' as const,
+      hdr: false,
       mouseMode: 'absolute' as const,
       host: '127.0.0.1',
       port: 29875,
@@ -356,11 +360,11 @@ describe('color depth snapshot', () => {
     };
     await api.openControlWindow(params);
     expect(mockInvoke).toHaveBeenLastCalledWith('open_control_window', {
-      params: { ...params, colorDepth: 16 },
+      params: { ...params, colorDepth: 16, chromaSampling: '420', hdr: false },
     });
     await api.openControlWindow({ ...params, colorDepth: 15 });
     expect(mockInvoke).toHaveBeenLastCalledWith('open_control_window', {
-      params: { ...params, colorDepth: 15 },
+      params: { ...params, colorDepth: 15, chromaSampling: '420', hdr: false },
     });
   });
 

@@ -30,6 +30,14 @@ pub fn snapshot() -> ClipboardResult<LocalSnapshot> {
     let value = vnt_macos::query(5).map_err(ClipboardError::Read)?;
     Ok(match value["kind"].as_str() {
         Some("ours") => LocalSnapshot::Ours,
+        Some("files") => LocalSnapshot::Files(
+            value["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(std::path::PathBuf::from))
+                .collect(),
+        ),
         Some("text") => LocalSnapshot::Text(value["text"].as_str().unwrap_or_default().into()),
         Some("image") => LocalSnapshot::Image(RawImage::Png(
             STANDARD
@@ -43,6 +51,7 @@ pub fn read() -> ClipboardResult<Option<ClipboardContent>> {
     Ok(match snapshot()? {
         LocalSnapshot::Text(t) => Some(ClipboardContent::Text(t)),
         LocalSnapshot::Image(i) => Some(ClipboardContent::Image(i.decode()?)),
+        LocalSnapshot::Files(paths) => Some(ClipboardContent::Files(paths)),
         _ => None,
     })
 }

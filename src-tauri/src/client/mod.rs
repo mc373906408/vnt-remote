@@ -306,6 +306,7 @@ mod tests {
                 assert!(vnt_proto::auth::verify("test", &nonce, &proof));
                 channel
                     .send(&ControlMessage::Welcome(pb::Welcome {
+                        video_format_reason: String::new(),
                         system: vnt_proto::system::local() as i32,
                         screens: vec![pb::ScreenInfo {
                             stream_id: 1,
@@ -441,6 +442,8 @@ mod tests {
             assert_eq!(hello.proto_ver, vnt_proto::PROTO_VER);
             channel
                 .send(&ControlMessage::Welcome(pb::Welcome {
+                    video_format_reason: String::new(),
+                    video_format: 0,
                     system: vnt_proto::system::local() as i32,
                     color_depth: 24,
                     screens: vec![pb::ScreenInfo {
@@ -511,7 +514,11 @@ mod tests {
         let (client, info) = connect_split(
             Arc::new(crate::NoopEventSink),
             ConnectParams {
-                quality_mode: "smooth".into(),
+                chroma_sampling: "420".into(),
+                hdr: false,
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,
@@ -583,6 +590,7 @@ mod tests {
         let codecs = vec!["h264".into()];
         for system in [0, -1, 999] {
             let invalid = pb::Welcome {
+                video_format: 0,
                 system,
                 ..valid.clone()
             };
@@ -590,6 +598,7 @@ mod tests {
         }
         assert!(validate_welcome(&valid, &codecs, vnt_proto::Transport::Hybrid).is_ok());
         let tcp = pb::Welcome {
+            video_format: 0,
             system: vnt_proto::system::local() as i32,
             host_edition: pb::HostEdition::Portable as i32,
             transport: vnt_proto::Transport::Tcp.to_proto() as i32,
@@ -602,6 +611,7 @@ mod tests {
         for host_edition in [0, -1, 3] {
             assert!(validate_welcome(
                 &pb::Welcome {
+                    video_format: 0,
                     system: vnt_proto::system::local() as i32,
                     host_edition,
                     ..valid.clone()
@@ -614,6 +624,7 @@ mod tests {
         for wire_mode in [0, -1, 3] {
             assert!(validate_welcome(
                 &pb::Welcome {
+                    video_format: 0,
                     system: vnt_proto::system::local() as i32,
                     host_edition: pb::HostEdition::Portable as i32,
                     transport: wire_mode,
@@ -626,11 +637,13 @@ mod tests {
         }
         for invalid in [
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 screens: vec![],
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -638,6 +651,7 @@ mod tests {
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -645,6 +659,7 @@ mod tests {
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -652,6 +667,7 @@ mod tests {
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -659,6 +675,7 @@ mod tests {
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -666,6 +683,7 @@ mod tests {
                 ..valid.clone()
             },
             pb::Welcome {
+                video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
                 transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
@@ -735,6 +753,8 @@ mod tests {
             assert_eq!(hello.hardware_codecs, vec![i32::from(pb::Codec::H264)]);
             channel
                 .send(&ControlMessage::Welcome(pb::Welcome {
+                    video_format_reason: String::new(),
+                    video_format: 0,
                     system: vnt_proto::system::local() as i32,
                     color_depth: 24,
                     capabilities: vnt_proto::platform_capabilities(),
@@ -788,7 +808,11 @@ mod tests {
         let (client, info) = connect_split(
             sink.clone(),
             ConnectParams {
-                quality_mode: "smooth".into(),
+                chroma_sampling: "420".into(),
+                hdr: false,
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 mouse_mode: "absolute".into(),
                 clipboard_enabled: true,
                 server_config_id: None,

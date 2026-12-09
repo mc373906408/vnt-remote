@@ -20,6 +20,15 @@ static CAPTURE_CURSOR:AtomicBool=AtomicBool::new(true);
 pub fn set_capture_cursor(enabled:bool){CAPTURE_CURSOR.store(enabled,Ordering::Release);}
 
 fn configure_border(session: &GraphicsCaptureSession, enabled: bool) -> io::Result<()> {
+    // Windows builds before 20348 expose WGC without the optional border-control
+    // interface. Capture there keeps the system border; permission failures on
+    // systems that support border control still propagate normally.
+    if let Err(error) = session.IsBorderRequired() {
+        if error.code() == windows::Win32::Foundation::E_NOINTERFACE {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
     if !enabled {
         use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
         let access =
@@ -57,6 +66,7 @@ use windows::{
 };
 
 pub struct ScreenGrabber {
+    hdr: bool,
     native: super::native::NativePool,
     id: i64,
     device: ID3D11Device,
@@ -136,7 +146,8 @@ impl ScreenGrabber {
         Ok(GraphicsCaptureSession::IsSupported()?)
     }
 
-    pub fn new(monitor: &Monitor) -> io::Result<Self> {
+    pub fn new(monitor: &Monitor) -> io::Result<Self> { Self::with_hdr(monitor, false) }
+    pub fn with_hdr(monitor: &Monitor, hdr: bool) -> io::Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         let runtime = WinRtApartment;
         if !Self::is_supported()? {
@@ -160,7 +171,7 @@ impl ScreenGrabber {
             // Create the capture frame pool
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                if hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized },
                 3,
                 size,
             )?;
@@ -189,6 +200,7 @@ impl ScreenGrabber {
 
             Ok(Self {
                 id,
+                hdr,
                 device,
                 context,
                 receiver: rx,
@@ -250,7 +262,7 @@ impl ScreenGrabber {
                         let d3d_device = create_direct3d_device(&self.device)?;
                         self.frame_pool.Recreate(
                             &d3d_device,
-                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            if self.hdr { DirectXPixelFormat::R16G16B16A16Float } else { DirectXPixelFormat::B8G8R8A8UIntNormalized },
                             3,
                             content_size,
                         )?;

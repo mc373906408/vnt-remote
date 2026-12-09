@@ -255,6 +255,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
             .any(|n| !n.contains("Microsoft"))
         {
             caps.push(EncoderCap {
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 codec,
                 hardware: true,
                 name: "MF hardware encoder".into(),
@@ -266,6 +269,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         .any(|n| n.contains("Microsoft"))
     {
         caps.push(EncoderCap {
+            hevc_hdr: false,
+            hevc_hdr444: false,
+            hevc444: false,
             codec: vnt_proto::Codec::H264,
             hardware: false,
             name: "MF: Microsoft H.264 Encoder".into(),
@@ -876,6 +882,7 @@ impl MfEncoder {
                 .map(|t| (t.max(0) as u64) / 10_000)
                 .unwrap_or(0);
             out.push(EncodedPacket {
+                encode_end_us: None,
                 keyframe,
                 pts_ms,
                 data,
@@ -1106,6 +1113,9 @@ impl VideoEncoder for MfEncoder {
     }
 
     fn configure(&mut self, p: &EncodeParams) -> Result<(), EncodeError> {
+        if p.full_chroma || p.hdr {
+            return Err(EncodeError::Unsupported);
+        }
         p.validate()?;
         com_init_on_this_thread();
         ensure_mf_started();

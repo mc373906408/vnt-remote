@@ -27,7 +27,7 @@ pub struct FeedbackInbox(Mutex<InboxState>, std::sync::atomic::AtomicU32);
 impl FeedbackInbox {
     pub fn set_budget(&self, kbps: u32) {
         self.1.store(
-            kbps.clamp(100, 200_000),
+            kbps.clamp(100, 500_000),
             std::sync::atomic::Ordering::Release,
         );
     }
@@ -58,10 +58,9 @@ impl FeedbackInbox {
 }
 
 /// Pixel count affects degradation order, never a bitrate floor that could
-/// override congestion control. Both modes share the same transport budget.
+/// override congestion control. The user target remains an upper bound.
 pub struct SendCongestion {
     background: bool,
-    clear: bool,
     limits: Target,
     target: Target,
     applied: Target,
@@ -93,7 +92,6 @@ impl SendCongestion {
         };
         Self {
             background: false,
-            clear: false,
             limits,
             target: limits,
             applied: limits,
@@ -117,9 +115,6 @@ impl SendCongestion {
             last_attempt: None,
             reason: "用户上限",
         }
-    }
-    pub fn set_mode(&mut self, mode: pb::QualityMode) {
-        self.clear = mode == pb::QualityMode::QualityClear;
     }
     pub fn quality(&self) -> vnt_codec::QualityTier {
         if self.speed {
@@ -298,17 +293,7 @@ impl SendCongestion {
             self.target.kbps = (self.target.kbps * 7 / 10).max(100);
             self.last_bitrate_change = Some(now);
         }
-        if self.clear {
-            if now.saturating_duration_since(since) >= TIER_INTERVAL
-                && elapsed(self.last_tier_change, now, TIER_INTERVAL)
-            {
-                self.target.fps = (self.target.fps * 8 / 10).max(10.min(self.limits.fps));
-                self.last_tier_change = Some(now);
-                if self.target.fps == 10.min(self.limits.fps) {
-                    self.speed = true;
-                }
-            }
-        } else if !self.speed {
+        if !self.speed {
             self.speed = true;
             self.last_tier_change = Some(now);
         } else if now.saturating_duration_since(since) >= TIER_INTERVAL
@@ -341,7 +326,7 @@ impl SendCongestion {
         {
             return;
         }
-        if !self.clear && self.target.fps < self.limits.fps {
+        if self.target.fps < self.limits.fps {
             self.target.fps = (self.target.fps + 5).min(self.limits.fps);
         } else if self.target.kbps < self.limits.kbps.min(self.budget) {
             self.target.kbps = (self.target.kbps + (self.target.kbps / 10).max(100))
@@ -383,43 +368,18 @@ mod tests {
         }
     }
     #[test]
-    fn modes_share_budget_but_degrade_different_dimensions() {
+    fn bitrate_target_and_pressure_control_quality_without_a_mode() {
         let now = Instant::now();
-        let mut smooth = SendCongestion::new(12000, 60);
-        let mut clear = SendCongestion::new(12000, 60);
-        clear.set_mode(pb::QualityMode::QualityClear);
-        for second in 0..=6 {
-            for c in [&mut smooth, &mut clear] {
-                c.on_feedback(
-                    report(second + 1, 3, Some(5)),
-                    now + Duration::from_secs(second),
-                );
-            }
-            assert_eq!(smooth.target().kbps, clear.target().kbps);
+        let mut c = SendCongestion::new(12000, 144);
+        assert_eq!(c.target().fps, 144);
+        for second in 0..60 {
+            c.on_feedback(
+                report(second + 1, 3, Some(150)),
+                now + Duration::from_secs(second),
+            );
         }
-        assert_eq!(smooth.target().fps, 60);
-        assert_eq!(smooth.scale_permille(), 667);
-        assert_eq!(smooth.quality(), vnt_codec::QualityTier::Speed);
-        assert_eq!(clear.scale_permille(), 1000);
-        assert_eq!(clear.target().fps, 38);
-    }
-    #[test]
-    fn congestion_can_go_below_old_pixel_quality_floor() {
-        let now = Instant::now();
-        for mode in [
-            pb::QualityMode::QualitySmooth,
-            pb::QualityMode::QualityClear,
-        ] {
-            let mut c = SendCongestion::new(12000, 60);
-            c.set_mode(mode);
-            for second in 0..60 {
-                c.on_feedback(
-                    report(second + 1, 3, Some(150)),
-                    now + Duration::from_secs(second),
-                );
-            }
-            assert_eq!(c.target().kbps, 100);
-        }
+        assert_eq!(c.target().kbps, 100);
+        assert!(c.target().fps < 144);
     }
     #[test]
     fn no_recovery_before_five_healthy_seconds_or_from_stale_feedback() {

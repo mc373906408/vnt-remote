@@ -14,7 +14,7 @@
 #include <thread>
 #include <vector>
 using Microsoft::WRL::ComPtr;
-struct Params { uint32_t width,height,fps,kbps,gop,quality; };
+struct Params { uint32_t full_chroma,hdr,width,height,fps,kbps,gop,quality; };
 struct EncodeStages { uint64_t transfer_us=0,transform_us=0,codec_us=0; };
 struct Packet { std::vector<uint8_t> bytes; uint64_t pts=0; bool key=false; };
 inline void hr(HRESULT result) { if(FAILED(result)) throw std::runtime_error("D3D11 HRESULT="+std::to_string(uint32_t(result))); }

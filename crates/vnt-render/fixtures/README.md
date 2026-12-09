@@ -8,3 +8,14 @@ public domain (CC0-1.0). No captured desktop or third-party media is included.
 The application decodes a sample and imports its planes before reporting
 8-bit 4:2:0 hardware/software capability. Codec initialization alone is insufficient.
 Runtime resolution/profile/device failures still use the normal fallback policy.
+
+`hevc444.bin` is generated locally from a 192×128 synthetic RGB pattern by the hardware Main444 probe in `vnt-codec`; its SPS is verified as 8-bit 4:4:4. It contains no screen capture or third-party media.
+
+`hevc-hdr.bin` 是 192×128 HEVC Main10 单帧，limited-range PQ/BT.2020，六条灰阶为 0、20、100、203、400、1000 nit。它验证 10-bit 格式、SPS/VUI 与 SDR 色调映射后高光顺序；不证明物理 HDR 屏的亮度。用 Apple Silicon 硬件从合成 `xf44` 纹理重新生成：
+
+```sh
+xcrun clang++ -std=c++17 -fobjc-arc -fblocks -framework Foundation -framework Metal -framework VideoToolbox -framework CoreVideo -framework CoreMedia crates/vnt-render/fixtures/generate-hdr.mm -o /tmp/vnt-generate-hdr
+/tmp/vnt-generate-hdr crates/vnt-render/fixtures/hevc-hdr.bin
+```
+
+`hevc-hdr444.bin` 使用相同灰阶；底部另有逐像素红蓝交替图案，验证 10-bit 完整色度没有被降采样。它的 SPS/VUI 必须是 yuv444p10le、limited-range、PQ/BT.2020。生成命令为 `/tmp/vnt-generate-hdr crates/vnt-render/fixtures/hevc-hdr444.bin 444`。运行时独立探测该样本，不根据 HDR 420 与 SDR 444 能力推断组合支持。

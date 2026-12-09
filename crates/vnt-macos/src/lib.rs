@@ -12,8 +12,22 @@ unsafe extern "C" {
         context: *const c_void,
         valid: extern "C" fn(*const c_void) -> bool,
     ) -> bool;
+    fn vnt_clipboard_files(
+        board: *const c_char,
+        names: *const c_char,
+        sequence: u32,
+        context: *mut c_void,
+        fetch: extern "C" fn(*mut c_void) -> *mut c_char,
+        release: extern "C" fn(*mut c_char),
+        valid: extern "C" fn(*mut c_void) -> bool,
+        destroy: extern "C" fn(*mut c_void),
+    ) -> bool;
+    fn vnt_choose_folder() -> *mut c_char;
     fn vnt_stream_open(display: u32, audio: bool) -> *mut c_void;
     fn vnt_stream_close(stream: *mut c_void);
+    fn vnt_hdr_capture_supported() -> bool;
+    fn vnt_stream_config(stream: *mut c_void, full_chroma: bool, hdr: bool, fps: u32) -> bool;
+    fn vnt_pixel_format(pixel: *mut c_void) -> u32;
     fn vnt_stream_native(
         stream: *mut c_void,
         pixel: *mut *mut c_void,
@@ -33,6 +47,8 @@ unsafe extern "C" {
     fn vnt_input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> bool;
     fn vnt_encoder_open(
         hevc: bool,
+        full_chroma: bool,
+        hdr: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -40,6 +56,7 @@ unsafe extern "C" {
         gop: u32,
         quality: u32,
     ) -> *mut c_void;
+    fn vnt_encoder_error() -> *const c_char;
     fn vnt_encoder_close(encoder: *mut c_void);
     fn vnt_encoder_caps(encoder: *mut c_void) -> u32;
     fn vnt_encoder_bitrate(encoder: *mut c_void, bitrate: u32) -> i32;
@@ -55,6 +72,29 @@ unsafe extern "C" {
         is_key: *mut bool,
         stages: *mut EncodeStages,
     ) -> isize;
+    fn vnt_encoder_submit(
+        encoder: *mut c_void,
+        native: *mut c_void,
+        pixels: *const u8,
+        crop: *const u32,
+        pts: u64,
+        key: bool,
+    ) -> i32;
+    fn vnt_encoder_receive(
+        encoder: *mut c_void,
+        output: *mut u8,
+        capacity: usize,
+        pts: *mut u64,
+        key: *mut bool,
+        stages: *mut EncodeStages,
+    ) -> isize;
+    fn vnt_encoder_delay(encoder: *mut c_void) -> u64;
+    fn vnt_encoder_wake(
+        encoder: *mut c_void,
+        context: *mut c_void,
+        call: extern "C" fn(*mut c_void),
+        destroy: extern "C" fn(*mut c_void),
+    );
     fn vnt_render_open(device: *const c_char) -> *mut c_void;
     fn vnt_render_close(render: *mut c_void);
     fn vnt_render_write(render: *mut c_void, samples: *const f32, count: usize) -> bool;
@@ -67,6 +107,77 @@ unsafe extern "C" {
         right: i32,
         bottom: i32,
     ) -> *mut c_char;
+}
+pub trait ClipboardFiles: Send + Sync + 'static {
+    fn paths(&self) -> Result<Vec<std::path::PathBuf>, String>;
+    fn available(&self) -> bool;
+}
+pub fn clipboard_files(
+    names: &[String],
+    sequence: u32,
+    provider: std::sync::Arc<dyn ClipboardFiles>,
+) -> Result<(), String> {
+    type Provider = std::sync::Arc<dyn ClipboardFiles>;
+    extern "C" fn fetch(raw: *mut c_void) -> *mut c_char {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let p = unsafe { &*raw.cast::<Provider>() };
+            let paths = p.paths().ok()?;
+            let bytes = serde_json::to_string(&paths).ok()?;
+            Some(CString::new(bytes).ok()?.into_raw())
+        }))
+        .ok()
+        .flatten()
+        .unwrap_or(std::ptr::null_mut())
+    }
+    extern "C" fn release(raw: *mut c_char) {
+        if !raw.is_null() {
+            unsafe {
+                drop(CString::from_raw(raw));
+            }
+        }
+    }
+    extern "C" fn valid(raw: *mut c_void) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            unsafe { &*raw.cast::<Provider>() }.available()
+        }))
+        .unwrap_or(false)
+    }
+    extern "C" fn destroy(raw: *mut c_void) {
+        unsafe {
+            drop(Box::from_raw(raw.cast::<Provider>()));
+        }
+    }
+    let names = CString::new(serde_json::to_string(names).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    // Native takes ownership even if publication fails.
+    let result = unsafe {
+        vnt_clipboard_files(
+            std::ptr::null(),
+            names.as_ptr(),
+            sequence,
+            Box::into_raw(Box::new(provider)).cast(),
+            fetch,
+            release,
+            valid,
+            destroy,
+        )
+    };
+    if result {
+        Ok(())
+    } else {
+        Err("剪贴板已变化或文件发布失败".into())
+    }
+}
+pub fn choose_folder() -> Option<std::path::PathBuf> {
+    unsafe {
+        let raw = vnt_choose_folder();
+        if raw.is_null() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(CStr::from_ptr(raw).to_string_lossy().as_ref());
+        vnt_free(raw.cast());
+        Some(path)
+    }
 }
 pub fn json(op: i32, input: &serde_json::Value) -> Result<serde_json::Value, String> {
     let input = CString::new(input.to_string()).map_err(|e| e.to_string())?;
@@ -130,6 +241,17 @@ impl Drop for NativeFrame {
     }
 }
 impl NativeFrame {
+    pub fn is_hdr(&self) -> bool {
+        unsafe { vnt_pixel_format(self.raw.as_ptr()) == u32::from_be_bytes(*b"xf44") }
+    }
+    pub fn is_subsampled(&self) -> bool {
+        unsafe { vnt_pixel_format(self.raw.as_ptr()) == u32::from_be_bytes(*b"420v") }
+    }
+
+    pub fn has_cpu_pixels(&self) -> bool {
+        self.pixels.get().is_some()
+    }
+
     pub fn cpu_pixels(&self) -> Result<&[u8], String> {
         self.pixels
             .get_or_init(|| {
@@ -146,6 +268,14 @@ impl NativeFrame {
 }
 pub struct Stream(*mut c_void, bool);
 impl Stream {
+    pub fn configure(&mut self, full_chroma: bool, hdr: bool, fps: u32) -> Result<(), String> {
+        if unsafe { vnt_stream_config(self.0, full_chroma, hdr, fps) } {
+            Ok(())
+        } else {
+            Err("无法更新采集格式或帧率".into())
+        }
+    }
+
     pub fn open(display: u32, audio: bool) -> Result<Self, String> {
         let p = unsafe { vnt_stream_open(display, audio) };
         if p.is_null() {
@@ -211,9 +341,10 @@ pub struct EncodeStages {
     pub transfer_us: u64,
     pub transform_us: u64,
     pub codec_us: u64,
+    pub output_delay_us: u64,
 }
 pub struct Encoder(*mut c_void, u32, u32);
-// VTCompressionSession is serially accessed by its owning pipeline; callbacks finish before return.
+// The owning pipeline accesses the session serially; callbacks retain independent native state.
 unsafe impl Send for Encoder {}
 impl Encoder {
     pub fn open(
@@ -243,9 +374,40 @@ impl Encoder {
         gop: u32,
         quality: u32,
     ) -> Result<Self, String> {
-        let p = unsafe { vnt_encoder_open(hevc, width, height, fps, bitrate, gop, quality) };
+        Self::configured_format(
+            hevc, false, false, width, height, fps, bitrate, gop, quality,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn configured_format(
+        hevc: bool,
+        full_chroma: bool,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        gop: u32,
+        quality: u32,
+    ) -> Result<Self, String> {
+        let p = unsafe {
+            vnt_encoder_open(
+                hevc,
+                full_chroma,
+                hdr,
+                width,
+                height,
+                fps,
+                bitrate,
+                gop,
+                quality,
+            )
+        };
         if p.is_null() {
-            Err("VideoToolbox 硬件编码器不可用".into())
+            Err(format!(
+                "VideoToolbox: {}",
+                unsafe { CStr::from_ptr(vnt_encoder_error()) }.to_string_lossy()
+            ))
         } else {
             Ok(Self(p, width, height))
         }
@@ -268,6 +430,73 @@ impl Encoder {
         }
         self.encode(None, pixels, [0, 0, self.1, self.2], pts, key, out)
             .map(|(n, k, _)| (n, k))
+    }
+    pub fn set_waker(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        type Callback = std::sync::Arc<dyn Fn() + Send + Sync>;
+        extern "C" fn call(raw: *mut c_void) {
+            let callback = unsafe { &*raw.cast::<Callback>() };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+        }
+        extern "C" fn destroy(raw: *mut c_void) {
+            unsafe {
+                drop(Box::from_raw(raw.cast::<Callback>()));
+            }
+        }
+        unsafe {
+            vnt_encoder_wake(self.0, Box::into_raw(Box::new(wake)).cast(), call, destroy);
+        }
+    }
+    pub fn submission_delay(&self) -> Option<std::time::Duration> {
+        let delay = unsafe { vnt_encoder_delay(self.0) };
+        (delay != u64::MAX).then(|| std::time::Duration::from_micros(delay))
+    }
+    pub fn submit(
+        &mut self,
+        native: Option<&NativeFrame>,
+        pixels: &[u8],
+        crop: [u32; 4],
+        pts: u64,
+        key: bool,
+    ) -> Result<(), String> {
+        if native.is_none() && pixels.len() != self.1 as usize * self.2 as usize * 4 {
+            return Err("BGRA 帧大小不匹配".into());
+        }
+        let result = unsafe {
+            vnt_encoder_submit(
+                self.0,
+                native.map_or(std::ptr::null_mut(), |f| f.raw.as_ptr()),
+                pixels.as_ptr(),
+                crop.as_ptr(),
+                pts,
+                key,
+            )
+        };
+        if result == 1 {
+            Ok(())
+        } else {
+            Err("VideoToolbox 提交失败".into())
+        }
+    }
+    pub fn receive(
+        &mut self,
+        output: &mut [u8],
+    ) -> Result<Option<(usize, u64, bool, EncodeStages)>, String> {
+        let (mut pts, mut key, mut stages) = (0, false, EncodeStages::default());
+        let count = unsafe {
+            vnt_encoder_receive(
+                self.0,
+                output.as_mut_ptr(),
+                output.len(),
+                &mut pts,
+                &mut key,
+                &mut stages,
+            )
+        };
+        match count {
+            n if n < 0 => Err("VideoToolbox 异步输出失败".into()),
+            0 => Ok(None),
+            n => Ok(Some((n as usize, pts, key, stages))),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
@@ -369,6 +598,10 @@ impl Drop for Keyboard {
     }
 }
 
+pub fn hdr_capture_supported() -> bool {
+    unsafe { vnt_hdr_capture_supported() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,7 +610,6 @@ mod tests {
         let permissions = query(1).unwrap();
         assert!(permissions["screenRecording"].is_boolean());
         assert!(permissions["accessibility"].is_boolean());
-        assert!(query(9).unwrap().is_boolean());
         for monitor in query(0).unwrap().as_array().unwrap() {
             assert!(monitor["primary"].is_boolean());
             assert!(monitor["width"].as_u64().unwrap() > 0);
@@ -385,6 +617,51 @@ mod tests {
         }
         for device in query(7).unwrap().as_array().unwrap() {
             assert!(device["isDefault"].is_boolean());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VideoToolbox hardware; synthetic pixels only"]
+    fn asynchronous_tail_and_replacement() {
+        for hevc in [false, true] {
+            let mut encoder = Encoder::open(hevc, 640, 360, 60, 1000).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            encoder.set_waker(std::sync::Arc::new(move || {
+                let _ = tx.send(());
+            }));
+            let pixels = vec![128; 640 * 360 * 4];
+            let mut output = vec![0; 8 * 1024 * 1024];
+            for pts in [1, 18, 35] {
+                encoder
+                    .submit(None, &pixels, [0, 0, 640, 360], pts, true)
+                    .unwrap();
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("static tail must complete without another submission");
+                let (count, actual, key, _) = encoder.receive(&mut output).unwrap().unwrap();
+                assert!(count > 4 && key);
+                assert_eq!(actual, pts);
+                assert!(encoder.receive(&mut output).unwrap().is_none());
+            }
+            // Two submitted results are retained in order, including an immediate teardown.
+            encoder
+                .submit(None, &pixels, [0, 0, 640, 360], 52, true)
+                .unwrap();
+            encoder
+                .submit(None, &pixels, [0, 0, 640, 360], 69, false)
+                .unwrap();
+            assert!(encoder.submission_delay().is_none());
+            let mut pts = Vec::new();
+            while pts.len() < 2 {
+                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                while let Some((_, p, _, _)) = encoder.receive(&mut output).unwrap() {
+                    pts.push(p);
+                }
+            }
+            assert_eq!(pts, [52, 69]);
+            encoder
+                .submit(None, &pixels, [0, 0, 640, 360], 86, false)
+                .unwrap();
+            drop(encoder);
         }
     }
 

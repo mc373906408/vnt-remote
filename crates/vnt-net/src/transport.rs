@@ -29,6 +29,8 @@ pub enum Class {
     Audio,
     Fec,
     Rtx,
+    /// Frame completion metadata spends wire credit but earns no RTX/FEC credit.
+    Signal,
 }
 impl Class {
     fn redundant(self) -> bool {
@@ -53,7 +55,8 @@ impl RedundancyBudget {
         match class {
             Class::Fec => self.fec += b,
             Class::Rtx => self.rtx += b,
-            _ => self.original += b,
+            Class::Video | Class::Audio => self.original += b,
+            Class::Signal => {}
         }
         true
     }
@@ -168,9 +171,9 @@ pub fn connection(
     if let Some(c) = map.get(&key) {
         let mut s = c.state.lock().unwrap();
         if s.ceiling == 0 && kbps > 0 {
-            s.estimate = kbps.clamp(100, 200_000);
+            s.estimate = kbps.clamp(100, 500_000);
         }
-        s.ceiling = s.ceiling.max(kbps.min(200_000));
+        s.ceiling = s.ceiling.max(kbps.min(500_000));
         s.last_used = Instant::now();
         return Ok(c.clone());
     }
@@ -210,7 +213,7 @@ impl Connection {
         let kbps = if kbps == 0 {
             0
         } else {
-            kbps.clamp(100, 200_000)
+            kbps.clamp(100, 500_000)
         };
         Self {
             session,
@@ -311,7 +314,7 @@ impl Connection {
                     .unwrap_or(report.reported_us.saturating_sub(50_000)),
             )
             .max(1000);
-        let delivered = (acked_bytes * 8000 / span).min(200_000) as u32;
+        let delivered = (acked_bytes * 8000 / span).min(500_000) as u32;
         let bad = lost * 100 > (acked + lost) * 3
             || s.trend_us > 2000.0
             || s.rtt_us > s.min_rtt_us.saturating_add(20_000);
@@ -489,6 +492,13 @@ fn expire_feedback(s: &mut State, now: Instant) {
 pub fn packet_class(packet: &[u8], audio: bool) -> Class {
     if packet
         .get(10)
+        .is_some_and(|f| f & vnt_proto::recovery::FLAG_FRAME_END != 0)
+    {
+        return Class::Signal;
+    }
+
+    if packet
+        .get(10)
         .is_some_and(|f| f & vnt_proto::recovery::FLAG_REPAIR != 0)
     {
         Class::Rtx
@@ -563,6 +573,17 @@ impl Arrivals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_metadata_never_funds_redundancy() {
+        let mut budget = RedundancyBudget::default();
+        assert!(budget.admit(Class::Signal, 100_000));
+        assert!(!budget.admit(Class::Rtx, 1));
+        assert!(!budget.admit(Class::Fec, 1));
+        assert!(budget.admit(Class::Video, 1000));
+        assert!(budget.admit(Class::Signal, 100_000));
+        assert!(budget.admit(Class::Rtx, 100));
+        assert!(!budget.admit(Class::Rtx, 1));
+    }
     #[test]
     fn rtx_has_independent_ten_percent_gate_and_combined_thirty_percent_limit() {
         let mut b = RedundancyBudget::default();

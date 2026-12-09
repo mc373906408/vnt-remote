@@ -92,6 +92,13 @@ impl Source {
 }
 
 impl SharedCapture {
+    pub fn is_synthetic(&self) -> bool {
+        matches!(
+            self.manager.lock().unwrap().kind,
+            SourceKind::Synthetic(..) | SourceKind::SwitchingSynthetic(..)
+        )
+    }
+
     /// Whether these handles publish from the same native capture producer.
     pub fn shares_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.manager, &other.manager)
@@ -156,8 +163,8 @@ impl SharedCapture {
     }
 
     pub fn subscribe(&self, fps: u32) -> Result<CaptureSubscription, CaptureError> {
-        if !(1..=120).contains(&fps) {
-            return Err(CaptureError::Create("共享抓屏帧率须为 1–120".into()));
+        if !(1..=144).contains(&fps) {
+            return Err(CaptureError::Create("共享抓屏帧率须为 1–144".into()));
         }
         loop {
             let mut manager = self.manager.lock().unwrap();
@@ -202,7 +209,30 @@ pub struct CaptureSubscription {
     cancel: CaptureCancelHandle,
 }
 
+pub enum CaptureEvent {
+    Frame(Arc<CapturedFrame>),
+    Wake,
+    Closed,
+}
+
 impl CaptureSubscription {
+    pub fn set_hdr(&self, enabled: bool) {
+        self.cancel.set_hdr(enabled);
+    }
+    pub fn set_full_chroma(&self, enabled: bool) {
+        self.cancel.set_full_chroma(enabled);
+    }
+    pub fn wait_output(&self, timeout: std::time::Duration) -> CaptureEvent {
+        self.cancel.wait_output(timeout)
+    }
+    pub fn recv_event(
+        &mut self,
+        take_frame: bool,
+        timeout: Option<std::time::Duration>,
+    ) -> CaptureEvent {
+        self.cancel.recv_event(take_frame, timeout)
+    }
+
     /// Wait for a frame, cancellation or source EOF. No polling is involved.
     pub fn recv(&mut self) -> Option<Arc<CapturedFrame>> {
         self.cancel.recv()
@@ -437,7 +467,7 @@ mod tests {
         let (_, frame) = next_frame(subscription);
         assert!(frame.is_none());
         assert!(capture.subscribe(30).is_err());
-        for fps in [0, 121] {
+        for fps in [0, 145] {
             assert!(SharedCapture::synthetic(16, 16).subscribe(fps).is_err());
         }
     }

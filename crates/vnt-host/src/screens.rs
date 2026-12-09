@@ -13,7 +13,7 @@ use tokio::{
     io::DuplexStream,
     sync::{mpsc, RwLock},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, PollSender};
 use vnt_net::tcp::ControlChannel;
 use vnt_proto::{control::ControlMessage as Msg, pb, screen};
 
@@ -237,14 +237,15 @@ struct Worker {
     incoming: Option<mpsc::Receiver<Msg>>,
     media_incoming: Option<mpsc::Receiver<Msg>>,
     files_incoming: Option<mpsc::Receiver<Msg>>,
-    file_tx: Option<mpsc::Sender<Msg>>,
+    file_tx: Option<PollSender<Msg>>,
     outgoing: Option<mpsc::Sender<Msg>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    video_tx: Option<mpsc::Sender<Msg>>,
+    video_tx: Option<PollSender<Msg>>,
     video_task: Option<tokio::task::JoinHandle<()>>,
     open: bool,
     closing: bool,
     background: bool,
+    full_chroma_disabled: bool,
     retry: tokio::time::Instant,
     rect: Option<Rect>,
     opening: Option<tokio::task::JoinHandle<Result<Backend, String>>>,
@@ -267,6 +268,32 @@ impl Drop for Worker {
     }
 }
 impl Worker {
+    fn new(target: Target, bitrate_kbps: u32) -> Self {
+        Self {
+            target,
+            backend: None,
+            incoming: None,
+            media_incoming: None,
+            files_incoming: None,
+            file_tx: None,
+            outgoing: None,
+            tasks: Vec::new(),
+            video_tx: None,
+            video_task: None,
+            open: true,
+            closing: false,
+            background: false,
+            full_chroma_disabled: false,
+            rect: None,
+            opening: None,
+            last_frame: tokio::time::Instant::now(),
+            failed: Arc::new(AtomicBool::new(false)),
+            send_bitrate: Arc::new(AtomicU32::new(bitrate_kbps)),
+            unavailable_since: None,
+            retry: tokio::time::Instant::now(),
+        }
+    }
+
     fn stop_backend(&mut self) {
         for task in self.tasks.drain(..) {
             task.abort();
@@ -307,18 +334,19 @@ async fn next_event(workers: &mut [Worker], next: &mut usize) -> (usize, Option<
             for offset in 0..workers.len() {
                 let i = (*next + offset) % workers.len();
                 let worker = &mut workers[i];
-                if lane == 2
-                    && worker
-                        .video_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.capacity() == 0)
-                    && worker.open
-                    && !worker.closing
-                {
-                    continue;
-                }
-                if lane == 1 && worker.file_tx.as_ref().is_some_and(|tx| tx.capacity() == 0) {
-                    continue;
+                // Reserve capacity with a waker. Merely checking capacity()
+                // parks this lane until unrelated control traffic or a timer.
+                let forward = match lane {
+                    1 => worker.file_tx.as_mut(),
+                    2 if worker.open && !worker.closing => worker.video_tx.as_mut(),
+                    _ => None,
+                };
+                if let Some(tx) = forward {
+                    match tx.poll_reserve(cx) {
+                        std::task::Poll::Pending => continue,
+                        std::task::Poll::Ready(Err(_)) => return std::task::Poll::Ready((i, None)),
+                        std::task::Poll::Ready(Ok(())) => {}
+                    }
                 }
                 let incoming = match lane {
                     0 => &mut worker.incoming,
@@ -359,6 +387,9 @@ fn begin_worker(
     let mut cfg = worker.target.config.clone();
     let mut hello = hello.clone();
     let open = open.clone();
+    hello.hevc444 &= !worker.full_chroma_disabled;
+    hello.hevc_hdr &= !worker.full_chroma_disabled;
+    hello.hevc_hdr444 &= !worker.full_chroma_disabled;
     hello.transport = 2;
     hello.fec_version = 0; // FEC is applied only at the final datagram sender.
     if !control_owner {
@@ -389,6 +420,8 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
     info.height = backend.welcome.height;
     info.fps = backend.welcome.fps;
     info.codec = backend.welcome.codec;
+    info.video_format = backend.welcome.video_format;
+    info.video_format_reason = backend.welcome.video_format_reason.clone();
     info.hardware = backend.welcome.hardware;
     info.available = true;
     info.reason.clear();
@@ -427,7 +460,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }));
-    worker.file_tx = Some(file_tx);
+    worker.file_tx = Some(PollSender::new(file_tx));
     worker.media_incoming = Some(media_rx);
     worker.files_incoming = Some(files_rx);
     let (video_tx, mut video_rx) = mpsc::channel::<Msg>(2);
@@ -467,7 +500,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }));
-    worker.video_tx = Some(video_tx);
+    worker.video_tx = Some(PollSender::new(video_tx));
     worker.incoming = Some(incoming_rx);
     worker.outgoing = Some(tx);
     worker.backend = Some(backend);
@@ -501,8 +534,9 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         || vnt_proto::color_depth::from_wire(hello.color_depth).is_none()
         || hello.fec_version > vnt_net::fec::VERSION
         || (hello.transport == 2 && hello.fec_version != 0)
-        || !(1..=120).contains(&hello.fps)
-        || !(100..=200_000).contains(&hello.bitrate_kbps)
+        || pb::ChromaSampling::try_from(hello.chroma_sampling).is_err()
+        || !(1..=144).contains(&hello.fps)
+        || !vnt_proto::validation::valid_target_bitrate(hello.bitrate_kbps)
         || !crate::resolution::validate(
             hello.resolution_mode,
             hello.target_width,
@@ -521,28 +555,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     }
     let mut workers: Vec<_> = targets
         .into_iter()
-        .map(|target| Worker {
-            target,
-            backend: None,
-            incoming: None,
-            media_incoming: None,
-            files_incoming: None,
-            file_tx: None,
-            outgoing: None,
-            tasks: Vec::new(),
-            video_tx: None,
-            video_task: None,
-            open: true,
-            closing: false,
-            background: false,
-            rect: None,
-            opening: None,
-            last_frame: tokio::time::Instant::now(),
-            failed: Arc::new(AtomicBool::new(false)),
-            send_bitrate: Arc::new(AtomicU32::new(hello.bitrate_kbps)),
-            unavailable_since: None,
-            retry: tokio::time::Instant::now(),
-        })
+        .map(|target| Worker::new(target, hello.bitrate_kbps))
         .collect();
     let owner = workers
         .iter()
@@ -723,13 +736,17 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     Msg::ScreenPacket(packet)=>{
                         if let Some(inner)=screen::unwrap(&packet) {
                             if let Some(w)=workers.iter_mut().find(|w|w.open && !w.closing && w.target.info.stream_id==packet.stream_id && w.target.info.generation==packet.generation) {
+                                if let Msg::VideoFormatDowngrade(request)=&inner {
+                                    if request.epoch != w.target.info.epoch || w.target.info.video_format == 0 {continue;}
+                                    w.full_chroma_disabled = true;
+                                }
                                 if let Msg::ScreenThrottle(state)=&inner {w.background=state.background;}
                                 if let Msg::LinkFeedback(report)=&inner {if let Some(fec)=&fec {fec.feedback(report);}}
                                 if matches!(inner,Msg::InputEvent(_)|Msg::ResetInput(_)|Msg::ClipboardPaste(_)) && (packet.stream_id!=active || packet.revision!=revision) {continue;}
                                 if matches!(inner,Msg::ClipboardPaste(_)) {workers[owner].send(inner);continue;}
                                 if let Msg::InputEvent(input)=inner {
                                     for input in input_order.accept(input) {w.send(Msg::InputEvent(input));}
-                                } else if matches!(inner,Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)) {
+                                } else if matches!(inner,Msg::ResetInput(_)|Msg::LinkFeedback(_)|Msg::RequestKeyframe|Msg::ScreenThrottle(_)|Msg::VideoFormatDowngrade(_)) {
                                     if let Msg::ResetInput(reset)=inner {
                                         if let Some(ready)=input_order.reset(reset.sequence) {
                                             w.send(Msg::ResetInput(reset));
@@ -787,16 +804,16 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 if matches!(msg,Msg::VideoFrame(_)|Msg::StreamReset(_)|Msg::DesktopState(_)|Msg::StatsReport(_)|Msg::CursorUpdate(_)|Msg::InputExecution(_)) {
                     if !w.open || w.closing {continue;}
                     if let Msg::StatsReport(stats)=&msg {if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}}
-                    if let Msg::StreamReset(reset)=&msg {w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
+                    if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
                     if let Msg::DesktopState(status)=&msg {w.target.info.available=status.ready;w.target.info.reason=status.reason.clone();if status.ready{w.unavailable_since=None;}else{w.unavailable_since.get_or_insert(tokio::time::Instant::now());}revision+=1;}
                     let wrapped=screen::wrap(w.target.info.stream_id,w.target.info.generation,msg.clone());
                     if matches!(msg,Msg::VideoFrame(_)) {
                         if !w.target.info.available{continue;}
                         w.last_frame=tokio::time::Instant::now();
-                        if let Some(tx)=&w.video_tx {
+                        if let Some(tx)=&mut w.video_tx {
                             // Never drop a reference frame locally: backpressure this
                             // worker while the other workers retain independent queues.
-                            tokio::select!{_ = transport.cancel.cancelled()=>break, result=tx.send(wrapped)=>{if result.is_err(){w.failed.store(true,Ordering::Release);}}}
+                            if tx.send_item(wrapped).is_err(){w.failed.store(true,Ordering::Release);}
                         }
                     } else {
                         writer.send_owned(wrapped).await.map_err(|e|e.to_string())?;
@@ -809,7 +826,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     writer.send_owned(msg).await.map_err(|e|e.to_string())?;
                 } else if i==owner && !matches!(msg,Msg::Pong(_)|Msg::Welcome(_)) {
                     if matches!(msg,Msg::ClipboardReply(_)|Msg::ClipboardImageChunk(_)){
-                        if let Some(tx)=&workers[i].file_tx{tx.try_send(msg).map_err(|_|"文件转发通道已关闭")?;}
+                        if let Some(tx)=&mut workers[i].file_tx{tx.send_item(msg).map_err(|_|"文件转发通道已关闭")?;}
                     }else if let (Some(udp),Msg::AudioFrame(frame))=(&transport.udp,&msg){
                         if let Some(target)=*transport.peer.read().await{let _=tokio::time::timeout(Duration::from_millis(10),vnt_net::udp::send_audio(udp,target,transport.session_id,frame,fec.as_ref())).await;}
                     }else{writer.send_owned(msg).await.map_err(|e|e.to_string())?;}
@@ -897,6 +914,107 @@ fn geometry(workers: &[Worker]) -> Vec<(u32, bool, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_worker() -> Worker {
+        let monitor = vnt_capture::synthetic_monitor(0, 100, 100);
+        let config = AppConfig::initial(std::slice::from_ref(&monitor));
+        Worker::new(targets(&config, &[monitor]).unwrap().remove(0), 8000)
+    }
+
+    #[tokio::test]
+    async fn draining_a_full_forwarding_queue_wakes_the_pending_lane_without_a_timer() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Wake, Waker},
+        };
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        for files in [false, true] {
+            let mut worker = test_worker();
+            let (output, mut sink) = mpsc::channel(1);
+            output.try_send(Msg::RequestKeyframe).unwrap();
+            let (input, source) = mpsc::channel(1);
+            if files {
+                worker.file_tx = Some(PollSender::new(output));
+                worker.files_incoming = Some(source);
+                input
+                    .try_send(Msg::ClipboardReply(Default::default()))
+                    .unwrap();
+            } else {
+                worker.video_tx = Some(PollSender::new(output));
+                worker.media_incoming = Some(source);
+                input.try_send(Msg::VideoFrame(Default::default())).unwrap();
+            }
+            let mut workers = [worker];
+            let mut next = 0;
+            let wake = Arc::new(Woken::default());
+            let waker = Waker::from(wake.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut event = Box::pin(next_event(&mut workers, &mut next));
+            assert!(event.as_mut().poll(&mut cx).is_pending());
+            wake.0.store(false, Ordering::Release);
+            assert!(matches!(sink.try_recv(), Ok(Msg::RequestKeyframe)));
+            assert!(
+                wake.0.load(Ordering::Acquire),
+                "capacity must wake the screen router"
+            );
+            let Poll::Ready((0, Some(message))) = event.as_mut().poll(&mut cx) else {
+                panic!("the queued message must become ready as soon as capacity returns");
+            };
+            drop(event);
+            let sender = if files {
+                workers[0].file_tx.as_mut()
+            } else {
+                workers[0].video_tx.as_mut()
+            }
+            .unwrap();
+            sender.send_item(message).unwrap();
+            assert!(if files {
+                matches!(sink.try_recv(), Ok(Msg::ClipboardReply(_)))
+            } else {
+                matches!(sink.try_recv(), Ok(Msg::VideoFrame(_)))
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saturated_video_lane_preserves_control_and_other_screens() {
+        let mut workers = [test_worker(), test_worker()];
+        let (video, mut sink) = mpsc::channel(1);
+        video.try_send(Msg::RequestKeyframe).unwrap();
+        workers[0].video_tx = Some(PollSender::new(video));
+        let (input, source) = mpsc::channel(1);
+        input.try_send(Msg::VideoFrame(Default::default())).unwrap();
+        workers[0].media_incoming = Some(source);
+        let (control, source) = mpsc::channel(1);
+        control.try_send(Msg::Ping(Default::default())).unwrap();
+        workers[0].incoming = Some(source);
+        let (other, source) = mpsc::channel(1);
+        other.try_send(Msg::VideoFrame(Default::default())).unwrap();
+        workers[1].media_incoming = Some(source);
+        let mut next = 0;
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (0, Some(Msg::Ping(_)))
+        ));
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (1, Some(Msg::VideoFrame(_)))
+        ));
+        sink.try_recv().unwrap();
+        assert!(matches!(
+            next_event(&mut workers, &mut next).await,
+            (0, Some(Msg::VideoFrame(_)))
+        ));
+    }
     #[tokio::test]
     async fn initial_failure_reports_the_backend_reason_to_the_controller() {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);

@@ -1,5 +1,6 @@
 #include "encoder.hpp"
 #include <cstdio>
+#include "hdr.hpp"
 
 namespace {
 struct ContextLock {
@@ -30,6 +31,10 @@ struct Encoder {
     EncodeStages stages;
     std::string name,identity;
     uint32_t source_width=0,source_height=0;
+    DXGI_FORMAT source_format=DXGI_FORMAT_UNKNOWN;
+    ColorTransform color;
+    HdrPack hdr_pack;
+    bool packed_hdr444=false;
 
     Encoder(ID3D11Device *source,const Params &p,int codec):params(p) {
         if(source){
@@ -51,30 +56,33 @@ struct Encoder {
         adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice),&driver);
         char key[160];std::snprintf(key,sizeof(key),"%04x:%04x:%08x:%08x:%lld:nv13-amf1.4.36-vpl2.15-r2",desc.VendorId,desc.DeviceId,
             unsigned(desc.AdapterLuid.HighPart),unsigned(desc.AdapterLuid.LowPart),driver.QuadPart);identity=key;
+        if(p.hdr && codec!=2)throw std::runtime_error("HDR requires HEVC");
+        packed_hdr444=p.hdr && p.full_chroma && desc.VendorId==0x8086;
+        if(p.full_chroma && (codec!=2 || (desc.VendorId!=0x10de && !packed_hdr444)))throw std::runtime_error("HEVC 4:4:4 input unavailable on this backend");
         if(desc.VendorId==0x8086){name="QSV / VPL D3D11";backend=qsv(device.Get(),p,codec);}
         else if(desc.VendorId==0x10de){name="NVENC D3D11";backend=nvenc(device.Get(),p,codec);}
         else if(desc.VendorId==0x1002){name="AMF D3D11";backend=amf_encoder(device.Get(),p,codec);}
         else throw std::runtime_error("Capture adapter has no native vendor encoder");
         hr(device.As(&video));hr(context.As(&video_context));
     }
-    void prepare(uint32_t width,uint32_t height) {
-        if(processor && source_width==width && source_height==height)return;
+    void prepare(uint32_t width,uint32_t height,DXGI_FORMAT format) {
+        if(processor && source_width==width && source_height==height && source_format==format)return;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc={};desc.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         desc.InputWidth=width;desc.InputHeight=height;desc.InputFrameRate={params.fps,1};
         desc.OutputWidth=params.width;desc.OutputHeight=params.height;desc.OutputFrameRate={params.fps,1};desc.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         ComPtr<ID3D11VideoProcessorEnumerator> next_enum;hr(video->CreateVideoProcessorEnumerator(&desc,&next_enum));
         UINT input_support=0,output_support=0;
-        hr(next_enum->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM,&input_support));
-        hr(next_enum->CheckVideoProcessorFormat(DXGI_FORMAT_NV12,&output_support));
+        hr(next_enum->CheckVideoProcessorFormat(format,&input_support));
+        hr(next_enum->CheckVideoProcessorFormat(params.full_chroma?DXGI_FORMAT_AYUV:DXGI_FORMAT_NV12,&output_support));
         if(!(input_support&D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)||!(output_support&D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
-            throw std::runtime_error("GPU BGRA to NV12 conversion unavailable");
+            throw std::runtime_error("GPU input to negotiated YUV format conversion unavailable");
         ComPtr<ID3D11VideoProcessor> next;hr(video->CreateVideoProcessor(next_enum.Get(),0,&next));
         D3D11_TEXTURE2D_DESC texture={};texture.Width=(params.width+15)&~15;texture.Height=(params.height+15)&~15;
-        texture.MipLevels=1;texture.ArraySize=1;texture.Format=DXGI_FORMAT_NV12;texture.SampleDesc.Count=1;texture.BindFlags=D3D11_BIND_RENDER_TARGET;
+        texture.MipLevels=1;texture.ArraySize=1;texture.Format=params.full_chroma?DXGI_FORMAT_AYUV:DXGI_FORMAT_NV12;texture.SampleDesc.Count=1;texture.BindFlags=D3D11_BIND_RENDER_TARGET;
         ComPtr<ID3D11Texture2D> next_output;hr(device->CreateTexture2D(&texture,nullptr,&next_output));
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view={};view.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11VideoProcessorOutputView> next_view;hr(video->CreateVideoProcessorOutputView(next_output.Get(),next_enum.Get(),&view,&next_view));
-        enumeration=next_enum;processor=next;output=next_output;output_view=next_view;source_width=width;source_height=height;
+        enumeration=next_enum;processor=next;output=next_output;output_view=next_view;source_width=width;source_height=height;source_format=format;
     }
     Packet encode(ID3D11Texture2D *input,const RECT &crop,uint64_t pts,bool key,HANDLE capture_handle=nullptr) {
         using Clock=std::chrono::steady_clock;
@@ -130,7 +138,14 @@ struct Encoder {
             throw std::runtime_error("GPU crop outside source texture");
         auto transferred=Clock::now();
         {
-            ContextLock guard(context.Get());prepare(desc.Width,desc.Height);
+            ContextLock guard(context.Get());
+            input=color.convert(device.Get(),context.Get(),input,params.hdr!=0);
+            if(params.hdr){
+                output=hdr_pack.pack(device.Get(),context.Get(),input,crop,params.width,params.height,params.full_chroma!=0,packed_hdr444);
+                context->Flush();
+            } else {
+            D3D11_TEXTURE2D_DESC converted={};input->GetDesc(&converted);
+            prepare(converted.Width,converted.Height,converted.Format);
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view={};view.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
             ComPtr<ID3D11VideoProcessorInputView> input_view;hr(video->CreateVideoProcessorInputView(input,enumeration.Get(),&view,&input_view));
             RECT destination={0,0,LONG(params.width),LONG(params.height)};
@@ -146,6 +161,7 @@ struct Encoder {
             D3D11_VIDEO_PROCESSOR_STREAM stream={};stream.Enable=TRUE;stream.pInputSurface=input_view.Get();
             hr(video_context->VideoProcessorBlt(processor.Get(),output_view.Get(),0,1,&stream));
             context->Flush();
+            }
         }
         // One in-flight surface. Each backend waits for its output (or closes
         // its session on failure) before this reusable texture can be written.

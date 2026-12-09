@@ -27,6 +27,7 @@ struct Cached {
     packets: BTreeMap<u16, (Vec<u8>, u8)>,
     bytes: usize,
     peak_kbps: u32,
+    completed: Option<(recovery::FrameEnd, Instant)>,
 }
 
 #[cfg(test)]
@@ -115,6 +116,57 @@ mod tests {
         state.expire(Instant::now() + TTL);
         assert!(state.frames.is_empty());
     }
+    #[test]
+    fn only_completed_latest_frame_repeats_until_cache_expiry() {
+        let r = fixture();
+        let target = "127.0.0.1:1234".parse().unwrap();
+        let marker = recovery::FrameEnd {
+            session: 7,
+            route: Route::default(),
+            epoch: 2,
+            frame_id: 1,
+            fragments: 3,
+        };
+        cache(&r, 1, 0);
+        r.complete(marker, target);
+        assert!(r.completions(target, Instant::now()).is_empty());
+        for index in 1..3 {
+            cache(&r, 1, index);
+        }
+        r.complete(marker, target);
+        let now = Instant::now();
+        assert!(r.completions(target, now).is_empty());
+        assert_eq!(
+            r.completions(target, now + Duration::from_millis(10))[0].0,
+            marker
+        );
+        assert!(r
+            .completions(target, now + Duration::from_millis(11))
+            .is_empty());
+        cache(&r, 2, 0);
+        assert_eq!(
+            r.completions(target, now + Duration::from_millis(20))[0].0,
+            marker
+        );
+        for index in 1..3 {
+            cache(&r, 2, index);
+        }
+        let next = recovery::FrameEnd {
+            frame_id: 2,
+            ..marker
+        };
+        r.complete(next, target);
+        let items = r.completions(target, now + Duration::from_millis(30));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, next);
+        assert!(r
+            .completions(
+                "127.0.0.1:2345".parse().unwrap(),
+                now + Duration::from_millis(40)
+            )
+            .is_empty());
+        assert!(r.completions(target, Instant::now() + TTL).is_empty());
+    }
 }
 #[derive(Default)]
 struct State {
@@ -156,11 +208,24 @@ impl VideoRepair {
         };
         let worker = repair.clone();
         let task = tokio::spawn(async move {
-            let mut expiry = tokio::time::interval(Duration::from_millis(25));
+            let mut expiry = tokio::time::interval(Duration::from_millis(10));
             loop {
                 let request = tokio::select! {
                     request = rx.recv() => { let Some(request) = request else { break; }; request },
-                    _ = expiry.tick() => { worker.state.lock().unwrap().expire(Instant::now()); continue; },
+                    _ = expiry.tick() => {
+                        let target = *peer.read().await;
+                        if let Some(target) = target {
+                            for (marker, peak) in worker.completions(target, Instant::now()) {
+                                if *peer.read().await != Some(target) { break; }
+                                if let (Some(packet), Ok(budget)) = (marker.encode(),
+                                    crate::transport::connection(&socket, target, marker.session, peak)) {
+                                    let _ = tokio::time::timeout(Duration::from_millis(5),
+                                        budget.send(&socket, target, &packet, crate::transport::Class::Signal)).await;
+                                }
+                            }
+                        } else { worker.state.lock().unwrap().expire(Instant::now()); }
+                        continue;
+                    },
                 };
                 let deadline = request.at + Duration::from_millis(request.nack.remaining_ms as u64);
                 if tokio::time::Instant::now() >= deadline {
@@ -262,6 +327,7 @@ impl VideoRepair {
                 packets: BTreeMap::new(),
                 bytes: overhead,
                 peak_kbps,
+                completed: None,
             });
             s.bytes += overhead;
         }
@@ -275,6 +341,41 @@ impl VideoRepair {
         f.bytes += allocation;
         s.bytes += allocation;
         s.expire(now);
+    }
+    /// Only complete originals may announce an idle tail. A cancelled or failed
+    /// send leaves no marker; it cannot request fragments that were never sent.
+    pub(crate) fn complete(&self, marker: recovery::FrameEnd, target: SocketAddr) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(frame) = state.frames.iter_mut().find(|f| {
+            f.key == (marker.route, marker.epoch, marker.frame_id)
+                && f.target == target
+                && f.packets.len() == marker.fragments as usize
+        }) {
+            frame.completed = Some((marker, Instant::now()));
+        }
+    }
+    fn completions(&self, target: SocketAddr, now: Instant) -> Vec<(recovery::FrameEnd, u32)> {
+        let mut state = self.state.lock().unwrap();
+        state.expire(now);
+        let mut latest = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for frame in state.frames.iter_mut().rev() {
+            if frame.target != target {
+                continue;
+            }
+            // A newer partially sent frame does not hide the last completed one.
+            let Some((marker, at)) = &mut frame.completed else {
+                continue;
+            };
+            if !latest.insert(marker.route) {
+                continue;
+            }
+            if now.saturating_duration_since(*at) >= Duration::from_millis(10) {
+                *at = now;
+                out.push((*marker, frame.peak_kbps));
+            }
+        }
+        out
     }
     fn take(&self, nack: &pb::VideoNack, target: SocketAddr, now: Instant) -> Vec<(Vec<u8>, u32)> {
         if !recovery::valid_nack(nack) {

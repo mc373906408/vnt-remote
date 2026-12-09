@@ -147,7 +147,7 @@ struct SessionEntry {
     sources: Mutex<HashMap<u32, SourceTransfer>>,
     targets: Mutex<HashMap<u32, Weak<RemoteOperation>>>,
     pending: Mutex<HashMap<u32, Pending>>,
-    target_offer: Mutex<Option<Weak<RemoteOffer>>>,
+    target_offer: Mutex<Option<Arc<RemoteOffer>>>,
     image: Mutex<Option<IncomingImage>>,
     image_decode: Mutex<Option<IncomingImage>>,
     image_decoding: AtomicBool,
@@ -162,6 +162,12 @@ struct SessionEntry {
     received_image: AtomicU32,
 }
 impl SessionEntry {
+    fn offer_changed(&self) {
+        self.sink.emit_json(
+            "clipboard://offer",
+            serde_json::json!({"connectionId": self.key.to_string()}).to_string(),
+        );
+    }
     fn active(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
             && !self.closed.load(Ordering::Acquire)
@@ -246,14 +252,9 @@ impl SessionEntry {
         }
     }
     fn retire_offer(&self) {
-        if let Some(offer) = self
-            .target_offer
-            .lock()
-            .unwrap()
-            .take()
-            .and_then(|w| w.upgrade())
-        {
+        if let Some(offer) = self.target_offer.lock().unwrap().take() {
             offer.valid.store(false, Ordering::Release);
+            self.offer_changed();
         }
     }
     fn cancel_source_image(&self) {
@@ -326,6 +327,14 @@ struct Inner {
     publisher: NativePublisher,
     remote_current: Mutex<Option<Weak<RemoteOffer>>>,
 }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOfferInfo {
+    pub offer_id: u32,
+    pub name: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
 pub struct ClipboardService {
     inner: Arc<Inner>,
 }
@@ -391,6 +400,74 @@ impl ClipboardService {
                 remote_current: Mutex::new(None),
             }),
         })
+    }
+    pub fn file_offer_connections(&self) -> Vec<(String, u32)> {
+        let entries: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let offer = entry.target_offer.lock().unwrap().clone()?;
+                offer
+                    .available()
+                    .then(|| (entry.key.to_string(), entry.session_id))
+            })
+            .collect()
+    }
+    pub fn file_offer(&self, connection: u64) -> Option<FileOfferInfo> {
+        let entry = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&connection)
+            .cloned()?;
+        let provider = entry.target_offer.lock().unwrap().clone()?;
+        if !provider.available() {
+            return None;
+        }
+        Some(FileOfferInfo {
+            offer_id: provider.manifest.offer_id,
+            name: provider
+                .manifest
+                .items
+                .first()
+                .map_or(String::new(), |i| i.rel_path.clone()),
+            file_count: provider.manifest.items.len(),
+            total_bytes: provider.manifest.total_bytes,
+        })
+    }
+    #[cfg(target_os = "macos")]
+    pub fn save_files(
+        &self,
+        connection: u64,
+        offer_id: u32,
+        destination: &std::path::Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let entry = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&connection)
+            .cloned()
+            .ok_or("连接已断开")?;
+        let provider = entry
+            .target_offer
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("远程剪贴板没有文件")?;
+        if provider.manifest.offer_id != offer_id || !provider.available() {
+            return Err("文件清单已替换，请重新选择".into());
+        }
+        vnt_clip::files::save(&provider.manifest, provider.as_ref(), destination)
     }
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled.load(Ordering::Acquire)
@@ -539,7 +616,8 @@ impl ClipboardService {
             paste_received: Mutex::new(HashMap::new()),
             capabilities: spec.capabilities,
             file_supported: AtomicBool::new(
-                spec.capabilities & vnt_proto::CAP_FILES != 0 && cfg!(windows),
+                spec.capabilities & vnt_proto::CAP_FILES != 0
+                    && cfg!(any(windows, target_os = "macos")),
             ),
             key,
             session_id: spec.session_id,
@@ -887,6 +965,9 @@ impl Inner {
             .and_then(|w| w.upgrade())
         {
             offer.valid.store(false, Ordering::Release);
+            if let Some(entry) = offer.entry.upgrade() {
+                entry.offer_changed();
+            }
         }
     }
     fn enumerate(self: &Arc<Self>, generation: u64, sequence: u32, paths: Vec<PathBuf>, id: u32) {
@@ -1058,6 +1139,19 @@ impl RemoteOperation {
     }
 }
 impl FileOperation for RemoteOperation {
+    fn ready(&self) -> Result<(), String> {
+        if self.ended.load(Ordering::Acquire) || !self.entry.upgrade().is_some_and(|e| e.active()) {
+            return Err("文件复制已取消或连接已断开".into());
+        }
+        let mut start = self.start.lock().unwrap();
+        if let Some(rx) = start.take() {
+            self.wait(rx)?;
+        }
+        if self.ended.load(Ordering::Acquire) {
+            return Err("文件复制已取消".into());
+        }
+        Ok(())
+    }
     fn read(&self, index: u32, offset: u64, length: u32) -> Result<Vec<u8>, String> {
         let result: Result<Vec<u8>, String> = (|| {
             if self.ended.load(Ordering::Acquire) {
@@ -1267,7 +1361,6 @@ async fn receiver_loop(
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .and_then(Weak::upgrade)
                         .is_some_and(|old| {
                             old.valid.load(Ordering::Acquire) && *old.manifest == offer
                         })
@@ -1302,13 +1395,15 @@ async fn receiver_loop(
                     manifest: manifest.clone(),
                     valid: AtomicBool::new(true),
                 });
-                *entry.target_offer.lock().unwrap() = Some(Arc::downgrade(&provider));
+                *entry.target_offer.lock().unwrap() = Some(provider.clone());
                 *inner.remote_current.lock().unwrap() = Some(Arc::downgrade(&provider));
+                entry.offer_changed();
                 if let Err(e) =
                     (inner.publisher)(manifest, provider.clone(), vnt_clip::win::sequence_number())
                 {
+                    #[cfg(not(target_os = "macos"))]
                     provider.valid.store(false, Ordering::Release);
-                    tracing::warn!("发布文件剪贴板失败: {e}");
+                    tracing::warn!("发布文件剪贴板失败（可尝试另存为）: {e}");
                 }
             }
             ControlMessage::ClipboardImageCancel(cancel) => {
@@ -1737,11 +1832,13 @@ mod tests {
     #[derive(Default)]
     struct Sink(Mutex<Vec<serde_json::Value>>);
     impl EventSink for Sink {
-        fn emit_json(&self, _: &str, text: String) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(serde_json::from_str(&text).unwrap());
+        fn emit_json(&self, event: &str, text: String) {
+            // These tests inspect transfer progress. Offer availability also
+            // emits UI events, which do not carry a transfer id.
+            if event == "clipboard://transfer" {
+                let value = serde_json::from_str(&text).unwrap();
+                self.0.lock().unwrap().push(value);
+            }
         }
     }
     type Published = Arc<Mutex<Option<(Arc<pb::ClipboardOffer>, Arc<dyn FileProvider>)>>>;
@@ -2745,3 +2842,7 @@ mod paste_tests {
         task.abort();
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "clipboard_macos_tests.rs"]
+mod macos_tests;

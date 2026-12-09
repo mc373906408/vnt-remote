@@ -22,15 +22,19 @@ import {
   type ScreenSize,
 } from '../services/resolution';
 import AppSelect from '../components/AppSelect.vue';
+import BitrateSelect from '../components/BitrateSelect.vue';
 import {
-  loadQualityModePref,
-  saveQualityModePref,
+  loadChromaSamplingPref,
+  saveChromaSamplingPref,
+  loadHdrPref,
+  saveHdrPref,
   loadMouseModePref,
   saveMouseModePref,
 } from '../services/prefs';
 import AppUpdater from '../components/AppUpdater.vue';
 import ScreenRegions from '../components/ScreenRegions.vue';
 import ServerSettings from '../components/ServerSettings.vue';
+import ClipboardSave from '../components/ClipboardSave.vue';
 import { linkPhaseLabel, syncDeviceGroups, connectionIdLabel } from '../services/linkProfiles';
 import type { ProfileStatus, OnlineDevice } from '../services/api';
 import { useDeviceSort } from '../composables/useDeviceSort';
@@ -49,6 +53,7 @@ import {
 import {
   loadHwDecodePref,
   probeCodecSupport,
+  videoFormatAvailability,
   saveHwDecodePref,
   supportedCodecList,
   supportedHardwareCodecList,
@@ -116,6 +121,17 @@ let statusTimer: ReturnType<typeof setInterval> | undefined;
 
 const serverPort = ref(0);
 const sessions = ref<ServerSessionInfo[]>([]);
+const hostFileOffers = ref<[string, number][]>([]);
+let hostOfferRevision = 0;
+async function refreshHostFileOffers() {
+  const revision = ++hostOfferRevision;
+  try {
+    const offers = await api.clipboardHostFileOffers();
+    if (!disposed && revision === hostOfferRevision) hostFileOffers.value = offers;
+  } catch {
+    /* The host may be stopping. */
+  }
+}
 const platform = ref<PlatformInfo | null>(null);
 const requestingPermission = ref(false);
 const codecSupport = ref<CodecSupport>({ h264: true, hevc: false, av1: false });
@@ -197,9 +213,11 @@ async function refreshScreen() {
     );
 }
 const showWallpaper = ref(loadShowWallpaperPref());
-const qualityMode = ref(loadQualityModePref());
+const chromaSampling = ref(loadChromaSamplingPref());
+const hdr = ref(loadHdrPref());
 const mouseMode = ref(loadMouseModePref());
-watch(qualityMode, saveQualityModePref);
+watch(chromaSampling, saveChromaSamplingPref);
+watch(hdr, saveHdrPref);
 watch(mouseMode, saveMouseModePref);
 const dragFullWindows = ref(loadDragFullWindowsPref());
 watch(showWallpaper, saveShowWallpaperPref);
@@ -208,12 +226,30 @@ watch(resolutionMode, saveResolutionModePref);
 const transport = ref<Transport>('hybrid');
 const fecEnabled = ref(false);
 const fps = ref(30);
-const bitrateKbps = ref(16000);
+const bitrateKbps = ref(8000);
 const connecting = ref(false);
 const advOpen = ref(false);
 const hostAdvOpen = ref(false);
 // 硬件解码偏好：主窗口写 localStorage，控制窗口（同源）创建解码器时读取
 const hwDecode = ref(loadHwDecodePref());
+const videoFormats = computed(() =>
+  videoFormatAvailability(
+    codecSupport.value,
+    hwDecode.value,
+    protocol.value,
+    hdr.value,
+    chromaSampling.value,
+  ),
+);
+const editingVideoFormats = computed(() =>
+  videoFormatAvailability(
+    codecSupport.value,
+    editing.value?.draft.hwDecode ?? true,
+    editing.value?.draft.protocol ?? 'auto',
+    editing.value?.draft.hdr ?? false,
+    editing.value?.draft.chromaSampling ?? '420',
+  ),
+);
 function toggleHwDecode() {
   hwDecode.value = !hwDecode.value;
   saveHwDecodePref(hwDecode.value);
@@ -325,9 +361,10 @@ function pasteConnection(event: ClipboardEvent) {
 
 // ---------- 已保存设备 ----------
 function currentDeviceAdvanced(): DeviceAdvanced &
-  Required<Pick<DeviceAdvanced, 'qualityMode' | 'mouseMode'>> {
+  Required<Pick<DeviceAdvanced, 'chromaSampling' | 'hdr' | 'mouseMode'>> {
   return {
-    qualityMode: qualityMode.value,
+    chromaSampling: chromaSampling.value,
+    hdr: hdr.value,
     mouseMode: mouseMode.value,
     colorDepth: colorDepth.value,
     resolutionMode: resolutionMode.value,
@@ -363,8 +400,9 @@ function onSharedStorage(event: StorageEvent) {
     targetResolution.value = loadTargetResolutionPref();
   if (event.key === 'vnt.resolutionMode' || event.key === null)
     resolutionMode.value = loadResolutionModePref();
-  if (event.key === 'vnt.qualityMode' || event.key === null)
-    qualityMode.value = loadQualityModePref();
+  if (event.key === 'vnt.chromaSampling' || event.key === null)
+    chromaSampling.value = loadChromaSamplingPref();
+  if (event.key === 'vnt.hdr' || event.key === null) hdr.value = loadHdrPref();
   if (event.key === 'vnt.mouseMode' || event.key === null) mouseMode.value = loadMouseModePref();
   if (event.key === 'vnt.audioPlaybackDevice' || event.key === null)
     audioPlaybackPreference.value = loadAudioPlaybackPref();
@@ -449,7 +487,7 @@ function startAdd() {
       fecEnabled: false,
       protocol: 'auto',
       fps: 30,
-      bitrateKbps: 16000,
+      bitrateKbps: 8000,
       lastUsed: 0,
     },
   };
@@ -459,7 +497,12 @@ function startEdit(d: SavedDevice) {
   void refreshScreen();
   editing.value = {
     isNew: false,
-    draft: { ...d, qualityMode: d.qualityMode ?? 'smooth', mouseMode: d.mouseMode ?? 'absolute' },
+    draft: {
+      ...d,
+      chromaSampling: d.chromaSampling ?? '420',
+      hdr: d.hdr ?? false,
+      mouseMode: d.mouseMode ?? 'absolute',
+    },
   };
 }
 function saveEdit() {
@@ -509,7 +552,8 @@ function applyDevice(d: SavedDevice) {
   fps.value = d.fps;
   bitrateKbps.value = d.bitrateKbps;
   const advanced = d;
-  qualityMode.value = advanced.qualityMode ?? 'smooth';
+  chromaSampling.value = advanced.chromaSampling ?? '420';
+  hdr.value = advanced.hdr ?? false;
   mouseMode.value = advanced.mouseMode ?? 'absolute';
   colorDepth.value = advanced.colorDepth;
   resolutionMode.value = advanced.resolutionMode;
@@ -703,7 +747,8 @@ async function connect() {
     }
     await refreshScreen();
     const label = await api.openControlWindow({
-      qualityMode: qualityMode.value,
+      chromaSampling: chromaSampling.value,
+      hdr: hdr.value,
       mouseMode: mouseMode.value,
       clipboardEnabled: clipboardSync.value,
       colorDepth: colorDepth.value,
@@ -774,7 +819,6 @@ onMounted(async () => {
     }),
   );
   window.addEventListener('storage', onSharedStorage);
-  window.addEventListener('focus', refreshPlatform);
   await refreshPlatform();
   try {
     await loadEdition();
@@ -788,6 +832,12 @@ onMounted(async () => {
   // Subscribe before loading snapshots or probing codecs, which may be slow.
   // Changes arriving during a snapshot are replayed on top of its result.
   await Promise.all([
+    listen('clipboard://offer', () => {
+      void refreshHostFileOffers();
+    }).then((unlisten) => {
+      register(unlisten);
+      void refreshHostFileOffers();
+    }),
     listen<ServerSessionInfo>('server://session', (ev) => {
       statusRefresh?.changes.set(ev.payload.sessionId, ev.payload);
       sessions.value = [
@@ -842,7 +892,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('storage', onSharedStorage);
-  window.removeEventListener('focus', refreshPlatform);
   disposed = true;
   clearInterval(statusTimer);
   clearInterval(linkTimer);
@@ -1238,7 +1287,7 @@ onUnmounted(() => {
                     <span class="slb">目标帧率</span>
                     <div class="seg" role="group" aria-label="目标帧率">
                       <button
-                        v-for="f in [30, 60]"
+                        v-for="f in [30, 60, 90, 144]"
                         :key="f"
                         type="button"
                         :class="{ on: fps === f }"
@@ -1251,18 +1300,7 @@ onUnmounted(() => {
                   </div>
                   <div class="seg-row">
                     <span class="slb">目标码率</span>
-                    <div class="seg" role="group" aria-label="目标码率">
-                      <button
-                        v-for="b in [8000, 16000, 30000, 50000]"
-                        :key="b"
-                        type="button"
-                        :class="{ on: bitrateKbps === b }"
-                        @click="bitrateKbps = b"
-                      >
-                        {{ b / 1000 }}
-                      </button>
-                    </div>
-                    <span class="codec-cap">Mbps</span>
+                    <BitrateSelect v-model="bitrateKbps" />
                   </div>
                   <div class="seg-row">
                     <label class="slb" for="color-depth">颜色深度</label>
@@ -1270,6 +1308,7 @@ onUnmounted(() => {
                       <AppSelect
                         id="color-depth"
                         v-model="colorDepth"
+                        :disabled="hdr"
                         aria-label="颜色深度"
                         aria-describedby="color-depth-hint"
                         :options="
@@ -1277,20 +1316,46 @@ onUnmounted(() => {
                         "
                       />
                     </span>
-                    <span id="color-depth-hint" class="codec-cap">越低越流畅</span>
+                    <span id="color-depth-hint" class="codec-cap">{{
+                      hdr ? 'HDR 使用 10-bit 视频' : '降低颜色精度可减少带宽'
+                    }}</span>
                   </div>
-                  <div class="seg-row resolution-row">
-                    <label class="slb" for="quality-mode">画面偏好</label>
+                  <div class="seg-row">
+                    <label class="slb" for="chroma-sampling">色度采样</label>
                     <span class="inp"
                       ><AppSelect
-                        id="quality-mode"
-                        v-model="qualityMode"
-                        aria-label="画面偏好"
+                        id="chroma-sampling"
+                        v-model="chromaSampling"
+                        aria-label="色度采样"
                         :options="[
-                          { value: 'smooth', label: '流畅优先' },
-                          { value: 'clear', label: '清晰优先' },
+                          { value: '420', label: '4:2:0（常规色彩）' },
+                          {
+                            value: '444',
+                            label: videoFormats.chroma444
+                              ? '4:4:4（真彩）'
+                              : '4:4:4（当前组合不可用）',
+                            disabled: !videoFormats.chroma444,
+                          },
                         ]"
                     /></span>
+                  </div>
+                  <div class="seg-row">
+                    <label class="slb" for="hdr">HDR</label>
+                    <span class="inp"
+                      ><AppSelect
+                        id="hdr"
+                        v-model="hdr"
+                        aria-label="HDR"
+                        :options="[
+                          { value: false, label: '关闭' },
+                          {
+                            value: true,
+                            label: videoFormats.hdr ? '开启' : '开启（当前组合不可用）',
+                            disabled: !videoFormats.hdr,
+                          },
+                        ]"
+                    /></span>
+                    <span class="codec-cap">{{ videoFormats.reason }}</span>
                   </div>
                   <div class="seg-row">
                     <label class="slb" for="mouse-mode">鼠标模式</label>
@@ -1452,9 +1517,7 @@ onUnmounted(() => {
                 </div>
 
                 <div v-if="platform?.platform === 'macos'" class="mac-permissions">
-                  <p>
-                    macOS 免安装版 · 支持文本和图片剪贴板，暂不支持文件复制粘贴；锁屏时暂停共享。
-                  </p>
+                  <p>macOS 免安装版 · 支持文本、图片和文件剪贴板。</p>
                   <div v-if="!platform.screenRecording">
                     屏幕录制权限未开启
                     <button
@@ -1710,6 +1773,12 @@ onUnmounted(() => {
                   </div>
                 </div>
 
+                <ClipboardSave
+                  v-for="[connectionId, sessionId] in hostFileOffers"
+                  :key="connectionId"
+                  :connection-id="connectionId"
+                  :session-id="sessionId"
+                />
                 <div v-if="sessions.length" class="sess">
                   <div class="sess-h">
                     <svg class="ic sm"><use href="#i-monitor" /></svg> 已连接设备
@@ -1894,7 +1963,9 @@ onUnmounted(() => {
                       <div class="sd">
                         {{
                           edition === 'portable'
-                            ? '由当前进程提供被控，关闭窗口后驻留托盘，退出程序即停止。锁屏或 UAC 时暂停，返回普通桌面后恢复。不支持开机自启或 Ctrl+Alt+Del。被控配置保存在当前用户应用数据目录。'
+                            ? platform?.platform === 'macos'
+                              ? '由当前进程提供被控，关闭窗口后驻留托盘，退出程序即停止。权限在启动时检查；授权后请重新打开应用。被控配置保存在当前用户应用数据目录。'
+                              : '由当前进程提供被控，关闭窗口后驻留托盘，退出程序即停止。锁屏或 UAC 时暂停，返回普通桌面后恢复。不支持开机自启或 Ctrl+Alt+Del。被控配置保存在当前用户应用数据目录。'
                             : serviceInstalled
                               ? '关闭主窗口后驻留托盘；退出程序会停止 Windows 服务。关闭被控保留服务，被控启停无需再次提权；启动服务和设置开机启动需要管理员授权。配置通过本地 TCP 由 Windows 服务统一读写，桌面不直接访问配置文件。'
                               : '请先安装程序'
@@ -2080,14 +2151,35 @@ onUnmounted(() => {
                 />
               </span>
             </label>
-            <label class="field">
-              <span class="lb">画面偏好</span>
+            <label class="field"
+              ><span class="lb">色度采样</span>
               <AppSelect
-                v-model="editing.draft.qualityMode"
-                aria-label="画面偏好"
+                v-model="editing.draft.chromaSampling"
+                aria-label="色度采样"
                 :options="[
-                  { value: 'smooth', label: '流畅优先' },
-                  { value: 'clear', label: '清晰优先' },
+                  { value: '420', label: '4:2:0（常规色彩）' },
+                  {
+                    value: '444',
+                    label: editingVideoFormats.chroma444
+                      ? '4:4:4（真彩）'
+                      : '4:4:4（当前组合不可用）',
+                    disabled: !editingVideoFormats.chroma444,
+                  },
+                ]"
+              />
+            </label>
+            <label class="field"
+              ><span class="lb">HDR</span>
+              <AppSelect
+                v-model="editing.draft.hdr"
+                aria-label="HDR"
+                :options="[
+                  { value: false, label: '关闭' },
+                  {
+                    value: true,
+                    label: editingVideoFormats.hdr ? '开启' : '开启（当前组合不可用）',
+                    disabled: !editingVideoFormats.hdr,
+                  },
                 ]"
               />
             </label>
@@ -2108,24 +2200,16 @@ onUnmounted(() => {
                 <AppSelect
                   v-model="editing.draft.fps"
                   aria-label="目标帧率"
-                  :options="[30, 60].map((value) => ({ value, label: `${value} fps` }))"
+                  :options="[30, 60, 90, 144].map((value) => ({ value, label: `${value} fps` }))"
                 />
-                <AppSelect
-                  v-model="editing.draft.bitrateKbps"
-                  aria-label="目标码率"
-                  :options="
-                    [8000, 16000, 30000, 50000].map((value) => ({
-                      value,
-                      label: `${value / 1000} Mbps`,
-                    }))
-                  "
-                />
+                <BitrateSelect v-model="editing.draft.bitrateKbps" />
               </span>
             </label>
             <label class="field">
               <span class="lb">颜色深度</span>
               <AppSelect
                 v-model="editing.draft.colorDepth"
+                :disabled="editing.draft.hdr"
                 aria-label="颜色深度"
                 :options="[15, 16, 24, 32].map((value) => ({ value, label: `${value} 位` }))"
               />

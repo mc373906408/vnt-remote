@@ -39,6 +39,7 @@ pub fn kind(packet: &pb::ScreenPacket) -> Option<crate::control::MessageType> {
             | T::StatsReport
             | T::LinkFeedback
             | T::ScreenThrottle
+            | T::VideoFormatDowngrade
             | T::RequestKeyframe
             | T::InputEvent
             | T::ClipboardPaste
@@ -70,6 +71,37 @@ pub fn is_config(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn format_downgrade_is_reliable_scoped_and_has_a_nonzero_epoch() {
+        use crate::{pb::ChannelKind, session, Transport};
+        let downgrade = Message::VideoFormatDowngrade(pb::VideoFormatDowngrade { epoch: 4 });
+        let scoped = wrap(2, 3, downgrade.clone());
+        assert_eq!(inner(&scoped), Some(downgrade.clone()));
+        for transport in [Transport::Tcp, Transport::Hybrid, Transport::Quic] {
+            assert!(session::allowed_on(
+                &scoped,
+                ChannelKind::ChannelControl,
+                transport
+            ));
+            assert!(!session::allowed_on(
+                &scoped,
+                ChannelKind::ChannelMedia,
+                transport
+            ));
+            assert!(!session::allowed_on(
+                &downgrade,
+                ChannelKind::ChannelControl,
+                transport
+            ));
+        }
+        assert!(inner(&wrap(
+            2,
+            3,
+            Message::VideoFormatDowngrade(pb::VideoFormatDowngrade { epoch: 0 })
+        ))
+        .is_none());
+    }
+
     #[test]
     fn envelopes_reject_nesting_and_non_screen_messages() {
         let video = Message::VideoFrame(pb::VideoFrame {

@@ -1,4 +1,6 @@
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+static PERMISSIONS: std::sync::Mutex<Option<(bool, bool)>> = std::sync::Mutex::new(None);
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformInfo {
@@ -12,13 +14,27 @@ pub struct PlatformInfo {
 pub fn platform_info() -> Result<PlatformInfo, String> {
     #[cfg(target_os = "macos")]
     {
-        let permission = vnt_macos::query(1)?;
+        // Check once at startup. Only an explicit permission action refreshes
+        // this snapshot; media, focus and host-start events reuse it.
+        let mut cached = PERMISSIONS.lock().unwrap();
+        let (screen_recording, accessibility) = match *cached {
+            Some(value) => value,
+            None => {
+                let permission = vnt_macos::query(1)?;
+                let value = (
+                    permission["screenRecording"] == true,
+                    permission["accessibility"] == true,
+                );
+                *cached = Some(value);
+                value
+            }
+        };
         Ok(PlatformInfo {
             platform: "macos",
-            file_clipboard: false,
+            file_clipboard: true,
             physical_resolution: false,
-            screen_recording: permission["screenRecording"] == true,
-            accessibility: permission["accessibility"] == true,
+            screen_recording,
+            accessibility,
         })
     }
     #[cfg(windows)]
@@ -74,6 +90,7 @@ pub async fn request_platform_permission(permission: String, settings: bool) -> 
             } else {
                 vnt_macos::json(2, &serde_json::json!(permission))?;
             }
+            *PERMISSIONS.lock().unwrap() = None;
             Ok(())
         })
         .await

@@ -114,7 +114,14 @@ export function useNativeDisplay(
       .viewport(session.sessionId, target, viewport)
       .catch((e: unknown) => {
         lastViewport = '';
-        if (!disposed) lastError.value = String(e);
+        const current = inputTarget.value;
+        if (
+          !disposed &&
+          current?.streamId === target.streamId &&
+          current.generation === target.generation &&
+          current.revision === target.revision
+        )
+          lastError.value = String(e);
       })
       .finally(() => {
         sendingViewport = false;

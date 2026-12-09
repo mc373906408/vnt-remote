@@ -56,6 +56,7 @@ pub const HEADER_LEN: usize = 5;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlMessage {
     InputExecution(pb::InputExecution),
+    VideoFormatDowngrade(pb::VideoFormatDowngrade),
     CursorUpdate(pb::CursorUpdate),
     ClockSync(pb::ClockSync),
     TransportFeedback(pb::TransportFeedback),
@@ -106,6 +107,7 @@ pub enum ControlMessage {
 #[repr(u8)]
 pub enum MessageType {
     InputExecution = 48,
+    VideoFormatDowngrade = 49,
     CursorUpdate = 47,
     ClockSync = 46,
     TransportFeedback = 44,
@@ -155,6 +157,7 @@ pub enum MessageType {
 impl ControlMessage {
     pub fn msg_type(&self) -> MessageType {
         match self {
+            ControlMessage::VideoFormatDowngrade(_) => MessageType::VideoFormatDowngrade,
             ControlMessage::InputExecution(_) => MessageType::InputExecution,
             ControlMessage::CursorUpdate(_) => MessageType::CursorUpdate,
             ControlMessage::ClockSync(_) => MessageType::ClockSync,
@@ -206,6 +209,9 @@ impl ControlMessage {
     /// 序列化为完整 TCP 帧（含 5 字节头）。
     pub fn encode_frame(&self) -> Vec<u8> {
         let (ty, body) = match self {
+            ControlMessage::VideoFormatDowngrade(m) => {
+                (MessageType::VideoFormatDowngrade, m.encode_to_vec())
+            }
             ControlMessage::InputExecution(m) => (MessageType::InputExecution, m.encode_to_vec()),
             ControlMessage::CursorUpdate(m) => (MessageType::CursorUpdate, m.encode_to_vec()),
             ControlMessage::ClockSync(m) => (MessageType::ClockSync, m.encode_to_vec()),
@@ -291,6 +297,7 @@ pub fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageType, usize), D
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     let ty = match header[0] {
         48 => MessageType::InputExecution,
+        49 => MessageType::VideoFormatDowngrade,
         47 => MessageType::CursorUpdate,
         46 => MessageType::ClockSync,
         44 => MessageType::TransportFeedback,
@@ -359,6 +366,13 @@ pub fn parse_header(header: &[u8; HEADER_LEN]) -> Result<(MessageType, usize), D
 /// 从 (类型, payload 字节) 解出消息。
 pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, DecodeError> {
     let msg = match ty {
+        MessageType::VideoFormatDowngrade => {
+            let m = pb::VideoFormatDowngrade::decode(body)?;
+            if m.epoch == 0 {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::VideoFormatDowngrade(m)
+        }
         MessageType::InputExecution => {
             let m = pb::InputExecution::decode(body)?;
             if m.sequence == 0
@@ -398,7 +412,7 @@ pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, De
         }
         MessageType::TransportEstimate => {
             let estimate = pb::TransportEstimate::decode(body)?;
-            if !(100..=200_000).contains(&estimate.video_kbps) {
+            if !(100..=500_000).contains(&estimate.video_kbps) {
                 return Err(DecodeError::Mismatch);
             }
             ControlMessage::TransportEstimate(estimate)
@@ -426,8 +440,8 @@ pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, De
                         || s.reason.len() > 1024
                         || (s.available
                             && (!crate::validation::valid_video_size(s.width, s.height)
-                                || !(1..=120).contains(&s.fps)
-                                || crate::Codec::from_proto(s.codec()).is_none()))
+                                || !(1..=144).contains(&s.fps)
+                                || !crate::validation::valid_video_format(s.codec, s.video_format)))
                 })
             {
                 return Err(DecodeError::Mismatch);
@@ -574,7 +588,13 @@ pub fn decode_message(ty: MessageType, body: &[u8]) -> Result<ControlMessage, De
         MessageType::Welcome => ControlMessage::Welcome(pb::Welcome::decode(body)?),
         MessageType::Denied => ControlMessage::Denied(pb::Denied::decode(body)?),
         MessageType::UdpBindAck => ControlMessage::UdpBindAck(pb::UdpBindAck::decode(body)?),
-        MessageType::StreamReset => ControlMessage::StreamReset(pb::StreamReset::decode(body)?),
+        MessageType::StreamReset => {
+            let reset = pb::StreamReset::decode(body)?;
+            if !crate::validation::valid_stream_reset(&reset) {
+                return Err(DecodeError::Mismatch);
+            }
+            ControlMessage::StreamReset(reset)
+        }
         MessageType::InputEvent => ControlMessage::InputEvent(pb::InputEvent::decode(body)?),
         MessageType::RequestKeyframe => {
             if !body.is_empty() {
@@ -753,7 +773,7 @@ mod tests {
 
     #[test]
     fn feedback_and_extended_stats_roundtrip() {
-        assert_eq!(crate::PROTO_VER, 3);
+        assert_eq!(crate::PROTO_VER, 4);
         let report = pb::LinkFeedback {
             fec: Vec::new(),
             sequence: 7,
@@ -799,7 +819,11 @@ mod tests {
             ControlMessage::AuthResponse(pb::AuthResponse { proof: vec![1; 32] }),
             ControlMessage::AuthChallenge(pb::AuthChallenge { nonce: vec![1; 32] }),
             ControlMessage::Hello(pb::Hello {
-                quality_mode: 0,
+                chroma_sampling: 1,
+                hdr: false,
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 mouse_mode: 0,
                 system: crate::system::local() as i32,
                 hardware_codecs: Vec::new(),
@@ -825,6 +849,8 @@ mod tests {
                 }),
             }),
             ControlMessage::Welcome(pb::Welcome {
+                video_format_reason: String::new(),
+                video_format: 0,
                 system: crate::system::local() as i32,
                 color_depth: 24,
                 capabilities: crate::platform_capabilities(),

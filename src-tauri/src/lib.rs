@@ -361,6 +361,9 @@ pub fn run() {
             commands::client_screen_command,
             visibility::client_view_screen,
             commands::clipboard_cancel_transfer,
+            commands::clipboard_file_offer,
+            commands::clipboard_host_file_offers,
+            commands::clipboard_save_files,
             commands::client_set_clipboard_enabled,
             commands::client_clipboard_enabled,
         ])

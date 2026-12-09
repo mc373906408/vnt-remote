@@ -14,6 +14,7 @@ struct Amf:Backend {
     const wchar_t *rate()const{return property(AMF_VIDEO_ENCODER_TARGET_BITRATE,AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE);}
     explicit Amf(ID3D11Device *device,const Params &p,int c):codec(c),params(p) {
         try {
+            if(p.hdr && (c!=2 || p.full_chroma))throw std::runtime_error("AMF HDR requires HEVC Main10");
             dll=LoadLibraryExW(AMF_DLL_NAME,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!dll)throw std::runtime_error("AMF driver runtime unavailable");
             auto init=reinterpret_cast<AMFInit_Fn>(GetProcAddress(dll,AMF_INIT_FUNCTION_NAME));if(!init)throw std::runtime_error("AMF entry unavailable");
             amf::AMFFactory *factory=nullptr;check(init(AMF_FULL_VERSION,&factory),"AMF factory");check(factory->CreateContext(&context),"AMF context");
@@ -30,13 +31,20 @@ struct Amf:Backend {
             set(property(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE),1);
             set(property(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES,AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES),1);
             set(property(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC),1);
+            if(p.hdr){
+                set(AMF_VIDEO_ENCODER_HEVC_PROFILE,AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10);
+                set(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,10);
+                set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
+                set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,9);
+                set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,16);
+            }
             set(rate(),amf_int64(p.kbps)*1000);
             set(property(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE),amf_int64(p.kbps)*1000/p.fps);
             check(encoder->SetProperty(property(AMF_VIDEO_ENCODER_FRAMESIZE,AMF_VIDEO_ENCODER_HEVC_FRAMESIZE,AMF_VIDEO_ENCODER_AV1_FRAMESIZE),AMFConstructSize(p.width,p.height)),"AMF frame size");
             check(encoder->SetProperty(property(AMF_VIDEO_ENCODER_FRAMERATE,AMF_VIDEO_ENCODER_HEVC_FRAMERATE,AMF_VIDEO_ENCODER_AV1_FRAMERATE),AMFConstructRate(p.fps,1)),"AMF frame rate");
             if(codec==1)set(AMF_VIDEO_ENCODER_B_PIC_PATTERN,0);
             set(property(AMF_VIDEO_ENCODER_IDR_PERIOD,AMF_VIDEO_ENCODER_HEVC_GOP_SIZE,AMF_VIDEO_ENCODER_AV1_GOP_SIZE),p.gop);
-            check(encoder->Init(amf::AMF_SURFACE_NV12,p.width,p.height),"AMF initialize");
+            check(encoder->Init(p.hdr?amf::AMF_SURFACE_P010:amf::AMF_SURFACE_NV12,p.width,p.height),"AMF initialize");
         }catch(...){close();throw;}
     }
     void close(){if(encoder){encoder->Terminate();encoder=nullptr;}if(context){context->Terminate();context=nullptr;}if(dll){FreeLibrary(dll);dll=nullptr;}}

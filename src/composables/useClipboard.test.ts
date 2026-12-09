@@ -6,6 +6,9 @@ const mocks = vi.hoisted(() => ({
   cancel: vi.fn(),
   enabled: vi.fn(() => Promise.resolve()),
   current: vi.fn().mockResolvedValue(false),
+  offer: vi.fn().mockResolvedValue(null),
+  save: vi.fn().mockResolvedValue(true),
+  platform: vi.fn().mockResolvedValue({ platform: 'macos' }),
 }));
 vi.mock('vue', async (original) => ({
   ...(await original<typeof import('vue')>()),
@@ -13,13 +16,16 @@ vi.mock('vue', async (original) => ({
 }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (_name, handler) => {
-    mocks.handler = handler;
+    if (_name === 'clipboard://transfer') mocks.handler = handler;
     return vi.fn();
   }),
 }));
 vi.mock('../services/api', () => ({
   api: {
     clipboardCancelTransfer: mocks.cancel,
+    clipboardFileOffer: mocks.offer,
+    clipboardSaveFiles: mocks.save,
+    platformInfo: mocks.platform,
     clientSetClipboardEnabled: mocks.enabled,
     clientClipboardEnabled: mocks.current,
   },
@@ -86,5 +92,15 @@ describe('native clipboard transfer panel', () => {
     await clipboard.subscribe();
     expect(clipboard.enabled.value).toBe(false);
     expect(mocks.enabled).not.toHaveBeenCalled();
+  });
+  it('saves only the displayed offer and connection, and surfaces failure', async () => {
+    const clipboard = useClipboard(42, '17');
+    clipboard.fileOffer.value = { offerId: 8, name: 'folder', fileCount: 2, totalBytes: 99 };
+    mocks.save.mockRejectedValueOnce(new Error('清单已替换'));
+    await clipboard.saveFiles();
+    expect(mocks.save).toHaveBeenCalledWith('17', 8);
+    expect(clipboard.saveError.value).toContain('清单已替换');
+    expect(clipboard.saving.value).toBe(false);
+    expect(clipboard.fileOffer.value).toBeNull();
   });
 });

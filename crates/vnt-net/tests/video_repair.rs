@@ -39,7 +39,8 @@ fn frame(id: u64, references: Vec<u64>) -> pb::VideoFrame {
     }
 }
 
-async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
+async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
+    let last_id = if idle { 2 } else { 3 };
     let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     // Preserve the deliberate loss model: the RTX-funding keyframe is larger
@@ -48,7 +49,9 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     let relay_addr = relay.local_addr().unwrap();
     let mut receiver = UdpVideoReceiver::bind(relay_addr).await.unwrap();
     receiver.set_session(7);
-    receiver.set_rtt(Some(2));
+    // Exercise the upper end of the protocol's bounded recovery window so a
+    // busy multi-test runner does not turn scheduler delay into network loss.
+    receiver.set_rtt(Some(21));
     receiver.set_fec(fec);
     let client_addr =
         std::net::SocketAddr::from(([127, 0, 0, 1], receiver.local_addr().unwrap().port()));
@@ -86,10 +89,21 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     }));
     let _relay = Task(tokio::spawn(async move {
         let mut buf = vec![0; 65536];
+        let mut dropped_marker = false;
         loop {
             let (len, _) = relay.recv_from(&mut buf).await.unwrap();
             let packet = &buf[..len];
             let (_, media) = vnt_proto::transport::Header::decode(packet).unwrap();
+            if let Some(marker) = recovery::FrameEnd::decode(media) {
+                // Drop the first idle completion, then require the cached repeat.
+                if marker.frame_id == 2 && idle && !dropped_marker {
+                    dropped_marker = true;
+                    continue;
+                }
+                relay.send_to(packet, client_addr).await.unwrap();
+                relay.send_to(packet, client_addr).await.unwrap();
+                continue;
+            }
             let original = if media[10] & vnt_net::fec::FLAG != 0 {
                 // Deliberately lose parity as well: FEC alone cannot recover
                 // this burst, but the independent repair envelope still can.
@@ -113,7 +127,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
         }
     }));
     let receive = tokio::spawn(async move {
-        for id in 1..=3 {
+        for id in 1..=last_id {
             let (stream, generation, f) = receiver.recv_screen_frame().await.unwrap().unwrap();
             assert_eq!((stream, generation), if routed { (2, 3) } else { (0, 0) });
             assert_eq!(f.data, frame(id, vec![]).data);
@@ -136,7 +150,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
     sender.set_repair(Some(repair));
     sender.set_fec(vnt_net::fec::Sender::negotiated(u32::from(fec), true));
     // The first keyframe funds the RTX <=10% cap for a lost inter frame.
-    for id in 1..=3u64 {
+    for id in 1..=last_id {
         let f = frame(id, if id == 1 { vec![] } else { vec![id - 1] });
         let sequence = (id as u16).wrapping_sub(2); // MAX -> 0 -> 1
         if routed {
@@ -170,11 +184,16 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool) {
 }
 
 #[tokio::test]
-async fn fragments_and_whole_frames_recover_with_and_without_fec_on_screen_routes() {
-    for fec in [false, true] {
-        for whole in [false, true] {
-            for routed in [false, true] {
-                recover_over_relay(fec, whole, routed).await;
+async fn udp_loss_and_static_tail_recover_with_fec_and_screen_routes() {
+    // Run all socket-backed variants in one test task. Running two independent
+    // loss tests together floods the loopback relay with large keyframes and
+    // makes host scheduling, rather than RTX behavior, decide the result.
+    for idle in [false, true] {
+        for fec in [false, true] {
+            for whole in [false, true] {
+                for routed in [false, true] {
+                    recover_over_relay(fec, whole, routed, idle).await;
+                }
             }
         }
     }

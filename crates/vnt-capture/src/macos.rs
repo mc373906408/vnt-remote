@@ -35,6 +35,12 @@ impl Monitor {
 }
 pub struct ScreenGrabber(vnt_macos::Stream);
 impl ScreenGrabber {
+    pub fn configure(&mut self, full_chroma: bool, hdr: bool, fps: u32) -> io::Result<()> {
+        self.0
+            .configure(full_chroma, hdr, fps)
+            .map_err(io::Error::other)
+    }
+
     pub fn next_native_frame(
         &mut self,
     ) -> io::Result<Option<std::sync::Arc<vnt_macos::NativeFrame>>> {

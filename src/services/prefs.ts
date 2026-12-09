@@ -1,17 +1,24 @@
 import { validResolution, SCREEN_RESOLUTION } from './resolution';
-export function loadQualityModePref(): 'smooth' | 'clear' {
+export type ChromaSampling = '420' | '444';
+export function loadChromaSamplingPref(): ChromaSampling {
   try {
-    return localStorage.getItem('vnt.qualityMode') === 'clear' ? 'clear' : 'smooth';
+    return localStorage.getItem('vnt.chromaSampling') === '444' ? '444' : '420';
   } catch {
-    return 'smooth';
+    return '420';
   }
 }
-export function saveQualityModePref(mode: 'smooth' | 'clear') {
+export function saveChromaSamplingPref(value: ChromaSampling) {
   try {
-    localStorage.setItem('vnt.qualityMode', mode);
+    localStorage.setItem('vnt.chromaSampling', value);
   } catch {
     /* 本次生效 */
   }
+}
+export function loadHdrPref(): boolean {
+  return loadBooleanPref('vnt.hdr', false);
+}
+export function saveHdrPref(value: boolean) {
+  saveBooleanPref('vnt.hdr', value);
 }
 export function loadMouseModePref(): 'absolute' | 'relative' {
   try {

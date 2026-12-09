@@ -22,6 +22,10 @@ use windows::Win32::System::Ole::{
 use windows::Win32::UI::Shell::*;
 
 pub trait FileOperation: Send + Sync {
+    fn ready(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
     fn read(&self, index: u32, offset: u64, length: u32) -> std::result::Result<Vec<u8>, String>;
     fn close(&self, index: u32);
     fn finish(&self, ok: bool, reason: &str);

@@ -41,6 +41,8 @@ pub use vnt_macos::NativeFrame;
 /// 编码参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeParams {
+    pub full_chroma: bool,
+    pub hdr: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -60,7 +62,7 @@ impl EncodeParams {
                 "视频尺寸须为受支持范围内的正偶数".into(),
             ));
         }
-        if !(1..=120).contains(&self.fps) || !(100..=200_000).contains(&self.bitrate_kbps) {
+        if !(1..=144).contains(&self.fps) || !(100..=500_000).contains(&self.bitrate_kbps) {
             return Err(EncodeError::Reconfigure("帧率或码率超出支持范围".into()));
         }
         Ok(())
@@ -73,6 +75,8 @@ impl EncodeParams {
             fps,
             bitrate_kbps,
             gop: fps.saturating_mul(2).max(30),
+            full_chroma: false,
+            hdr: false,
         }
     }
 }
@@ -80,6 +84,8 @@ impl EncodeParams {
 /// 编码输出包（Annex B / OBU 裸流，元数据随包）。
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
+    /// Host monotonic callback time, when output completes independently.
+    pub encode_end_us: Option<u64>,
     pub keyframe: bool,
     pub pts_ms: u64,
     pub data: Vec<u8>,
@@ -130,6 +136,18 @@ pub enum EncodeError {
 
 /// 视频编码器。实现方保证 `Send`；调用方应固定在单线程使用（COM 线程模型）。
 pub trait VideoEncoder: Send {
+    /// Enable independently delivered output. Synchronous backends need no wakeup.
+    fn independent_output(&self) -> bool {
+        false
+    }
+    fn set_waker(&mut self, _wake: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+    fn submission_delay(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::ZERO)
+    }
+    fn poll_output(&mut self, _out: &mut Vec<EncodedPacket>) -> Result<(), EncodeError> {
+        Ok(())
+    }
+
     fn last_stages(&self) -> Option<EncodeStages> {
         None
     }
@@ -212,6 +230,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         // openh264 兜底：确认可用后才上报（会做一次真实构建）
         if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 codec: vnt_proto::Codec::H264,
                 hardware: false,
                 name: "openh264".into(),
@@ -219,6 +240,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         }
         if kvazaar::KvazaarEncoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 codec: vnt_proto::Codec::Hevc,
                 hardware: false,
                 name: "kvazaar".into(),
@@ -227,6 +251,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         // svt-av1 兜底：无硬件 AV1 时仍可协商 AV1（软编实时档位）
         if svt_av1::SvtAv1Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 codec: vnt_proto::Codec::Av1,
                 hardware: false,
                 name: "svt-av1".into(),
@@ -238,6 +265,9 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         for codec in [vnt_proto::Codec::Hevc, vnt_proto::Codec::H264] {
             if videotoolbox::VtEncoder::new(codec).is_ok_and(|mut e| sample_support(&mut e)) {
                 caps.push(EncoderCap {
+                    hevc_hdr: false,
+                    hevc_hdr444: false,
+                    hevc444: false,
                     codec,
                     hardware: true,
                     name: "VideoToolbox".into(),
@@ -246,10 +276,45 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         }
         if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
             caps.push(EncoderCap {
+                hevc_hdr: false,
+                hevc_hdr444: false,
+                hevc444: false,
                 codec: vnt_proto::Codec::H264,
                 hardware: false,
                 name: "openh264".into(),
             });
+        }
+    }
+    if caps
+        .iter()
+        .any(|c| c.codec == vnt_proto::Codec::Hevc && c.hardware)
+        && probe_hevc_444()
+    {
+        if let Some(cap) = caps
+            .iter_mut()
+            .find(|c| c.codec == vnt_proto::Codec::Hevc && c.hardware)
+        {
+            cap.hevc444 = true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let hdr_capture = vnt_macos::hdr_capture_supported();
+    #[cfg(not(target_os = "macos"))]
+    let hdr_capture = cfg!(windows);
+    if hdr_capture && probe_hevc_hdr() {
+        if let Some(cap) = caps
+            .iter_mut()
+            .find(|c| c.codec == vnt_proto::Codec::Hevc && c.hardware)
+        {
+            cap.hevc_hdr = true;
+        }
+    }
+    if hdr_capture && probe_hevc_hdr444() {
+        if let Some(cap) = caps
+            .iter_mut()
+            .find(|c| c.codec == vnt_proto::Codec::Hevc && c.hardware)
+        {
+            cap.hevc_hdr444 = true;
         }
     }
     caps
@@ -319,4 +384,146 @@ pub fn create_encoder(
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (codec, hardware);
     Err(EncodeError::Unsupported)
+}
+
+pub fn probe_hevc_hdr() -> bool {
+    probe_hdr(false)
+}
+pub fn probe_hevc_hdr444() -> bool {
+    probe_hdr(true)
+}
+fn probe_hdr(full_chroma: bool) -> bool {
+    let Ok(mut encoder) = create_encoder(vnt_proto::Codec::Hevc, true) else {
+        return false;
+    };
+    let mut params = EncodeParams::new(192, 128, 30, 1000);
+    params.hdr = true;
+    params.full_chroma = full_chroma;
+    if encoder.configure(&params).is_err() || !encoder.is_hardware() {
+        return false;
+    }
+    let mut output = Vec::new();
+    for i in 0..4 {
+        if encoder
+            .encode(&vec![128; 192 * 128 * 4], i * 33, &mut output)
+            .is_err()
+        {
+            return false;
+        }
+        if output.iter().any(|p| {
+            p.keyframe
+                && (if full_chroma {
+                    dependencies::is_hevc_hdr444
+                } else {
+                    dependencies::is_hevc_hdr10
+                })(&p.data)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Probe actual Main444 output; no vendor or OS-name assumptions.
+pub fn probe_hevc_444() -> bool {
+    let Ok(mut encoder) = create_encoder(vnt_proto::Codec::Hevc, true) else {
+        return false;
+    };
+    let mut params = EncodeParams::new(192, 128, 30, 1000);
+    params.full_chroma = true;
+    if encoder.configure(&params).is_err() || !encoder.is_hardware() {
+        return false;
+    }
+    let pixels = vec![128; 192 * 128 * 4];
+    let mut output = Vec::new();
+    for i in 0..4 {
+        if encoder.encode(&pixels, i * 33, &mut output).is_err() {
+            return false;
+        }
+        if output
+            .iter()
+            .any(|p| p.keyframe && dependencies::is_hevc_444_8(&p.data))
+        {
+            return true;
+        }
+    }
+    false
+}
+#[cfg(all(test, target_os = "macos"))]
+mod chroma_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a real HEVC 4:4:4 hardware encoder"]
+    fn hevc_444_hardware_sample() {
+        let mut encoder = create_encoder(vnt_proto::Codec::Hevc, true).unwrap();
+        let mut params = EncodeParams::new(192, 128, 30, 1000);
+        params.full_chroma = true;
+        encoder.configure(&params).unwrap();
+        let mut pixels = vec![0; 192 * 128 * 4];
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[i as u8, (i / 192) as u8, 200, 255]);
+        }
+        let mut packets = Vec::new();
+        encoder.encode(&pixels, 0, &mut packets).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].keyframe);
+        assert!(dependencies::is_hevc_444_8(&packets[0].data));
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod hdr_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires HEVC Main10 hardware and native GPU color conversion"]
+    fn hevc_hdr_hardware_sample_and_144fps() {
+        hdr_hardware_sample(false);
+    }
+    #[test]
+    #[ignore = "requires Main44410 hardware encoder"]
+    fn hevc_hdr444_hardware_sample_and_144fps() {
+        hdr_hardware_sample(true);
+    }
+    fn hdr_hardware_sample(full: bool) {
+        let mut encoder = create_encoder(vnt_proto::Codec::Hevc, true).unwrap();
+        let mut params = EncodeParams::new(192, 128, 144, 2000);
+        params.hdr = true;
+        params.full_chroma = full;
+        encoder.configure(&params).unwrap();
+        assert!(encoder.is_hardware());
+        let mut pixels = vec![0; 192 * 128 * 4];
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p.copy_from_slice(&[i as u8, (i / 192) as u8, 200, 255]);
+        }
+        let mut packets = Vec::new();
+        for i in 0..6 {
+            encoder
+                .encode(&pixels, i * 1000 / 144, &mut packets)
+                .unwrap();
+        }
+        assert_eq!(packets.len(), 6);
+        assert!(packets[0].keyframe);
+        assert!((if full {
+            dependencies::is_hevc_hdr444
+        } else {
+            dependencies::is_hevc_hdr10
+        })(&packets[0].data));
+        if let Ok(path) = std::env::var("VNT_HDR_SAMPLE_OUTPUT") {
+            std::fs::write(path, &packets[0].data).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    #[test]
+    fn negotiated_limits_reach_encoder_without_clamping() {
+        let mut p = super::EncodeParams::new(1920, 1080, 144, 500000);
+        assert!(p.validate().is_ok());
+        p.fps = 145;
+        assert!(p.validate().is_err());
+        p.fps = 90;
+        p.bitrate_kbps = 500001;
+        assert!(p.validate().is_err());
+    }
 }

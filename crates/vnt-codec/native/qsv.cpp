@@ -16,14 +16,14 @@ struct Allocator {
     }
     static mfxStatus MFX_CDECL alloc(mfxHDL opaque,mfxFrameAllocRequest *request,mfxFrameAllocResponse *response) {
         auto self=static_cast<Allocator *>(opaque);
-        if(request->Info.FourCC!=MFX_FOURCC_NV12 || request->NumFrameSuggested>128)return MFX_ERR_UNSUPPORTED;
+        if((request->Info.FourCC!=MFX_FOURCC_NV12 && request->Info.FourCC!=MFX_FOURCC_P010 && request->Info.FourCC!=MFX_FOURCC_Y410) || request->NumFrameSuggested>128)return MFX_ERR_UNSUPPORTED;
         *response={};
         try {
             response->mids=new mfxMemId[request->NumFrameSuggested]{};
             response->AllocId=request->AllocId;
             for(unsigned i=0;i<request->NumFrameSuggested;++i) {
                 auto surface=std::make_unique<Surface>();
-                D3D11_TEXTURE2D_DESC desc={};desc.Width=request->Info.Width;desc.Height=request->Info.Height;desc.MipLevels=1;desc.ArraySize=1;desc.Format=DXGI_FORMAT_NV12;desc.SampleDesc.Count=1;
+                D3D11_TEXTURE2D_DESC desc={};desc.Width=request->Info.Width;desc.Height=request->Info.Height;desc.MipLevels=1;desc.ArraySize=1;desc.Format=request->Info.FourCC==MFX_FOURCC_Y410?DXGI_FORMAT_Y410:request->Info.FourCC==MFX_FOURCC_P010?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;desc.SampleDesc.Count=1;
                 desc.BindFlags=D3D11_BIND_DECODER;
                 hr(self->device->CreateTexture2D(&desc,nullptr,&surface->texture));
                 self->device->GetImmediateContext(&surface->context);
@@ -50,7 +50,8 @@ struct Allocator {
             s->context->CopyResource(s->staging.Get(),s->texture.Get());
             hr(s->context->Map(s->staging.Get(),0,D3D11_MAP_READ_WRITE,0,&s->mapped));
             out->PitchLow=mfxU16(s->mapped.RowPitch);out->PitchHigh=mfxU16(s->mapped.RowPitch>>16);
-            out->Y=static_cast<mfxU8 *>(s->mapped.pData);out->UV=out->Y+s->mapped.RowPitch*d.Height;
+            if(d.Format==DXGI_FORMAT_Y410)out->Y410=static_cast<mfxY410 *>(s->mapped.pData);
+            else {out->Y=static_cast<mfxU8 *>(s->mapped.pData);out->UV=out->Y+s->mapped.RowPitch*d.Height;}
             return MFX_ERR_NONE;
         }catch(...){return MFX_ERR_LOCK_MEMORY;}
     }
@@ -92,32 +93,68 @@ struct Qsv:Backend {
             params.mfx.CodecId=codec==1?MFX_CODEC_AVC:codec==2?MFX_CODEC_HEVC:MFX_CODEC_AV1;
             params.mfx.TargetUsage=p.quality==0?MFX_TARGETUSAGE_BEST_SPEED:MFX_TARGETUSAGE_BALANCED;
             params.mfx.RateControlMethod=MFX_RATECONTROL_CBR;
-            if(p.kbps>65535)throw std::runtime_error("QSV bitrate requires BRC multiplier; use another backend");
-            params.mfx.TargetKbps=mfxU16(p.kbps);params.mfx.MaxKbps=params.mfx.TargetKbps;
-            params.mfx.BufferSizeInKB=mfxU16(std::max(1u,p.kbps/(8*p.fps)));
-            params.mfx.InitialDelayInKB=params.mfx.BufferSizeInKB;
+            set_rate(params,p.kbps,p.fps);
             params.mfx.GopPicSize=mfxU16(p.gop);params.mfx.GopRefDist=1;params.mfx.NumRefFrame=1;params.mfx.IdrInterval=0;
-            auto &f=params.mfx.FrameInfo;f.FourCC=MFX_FOURCC_NV12;f.ChromaFormat=MFX_CHROMAFORMAT_YUV420;f.PicStruct=MFX_PICSTRUCT_PROGRESSIVE;
+            auto &f=params.mfx.FrameInfo;f.FourCC=p.full_chroma?MFX_FOURCC_Y410:p.hdr?MFX_FOURCC_P010:MFX_FOURCC_NV12;f.BitDepthLuma=f.BitDepthChroma=p.hdr?10:8;f.Shift=p.hdr && !p.full_chroma?1:0;
+            if(p.hdr) {if(codec!=2)throw std::runtime_error("HDR requires HEVC");params.mfx.CodecProfile=p.full_chroma?MFX_PROFILE_HEVC_REXT:MFX_PROFILE_HEVC_MAIN10;}f.ChromaFormat=p.full_chroma?MFX_CHROMAFORMAT_YUV444:MFX_CHROMAFORMAT_YUV420;f.PicStruct=MFX_PICSTRUCT_PROGRESSIVE;
             f.Width=mfxU16((p.width+15)&~15);f.Height=mfxU16((p.height+15)&~15);f.CropW=mfxU16(p.width);f.CropH=mfxU16(p.height);f.FrameRateExtN=p.fps;f.FrameRateExtD=1;
             option.Header={MFX_EXTBUFF_CODING_OPTION,sizeof(option)};option.CAVLC=MFX_CODINGOPTION_OFF;option.MaxDecFrameBuffering=1;
+            // Allow rate adaptation without changing the advertised HRD.
+            // Legacy HEVC CBR can reset only with HRD off and a fresh IDR.
+            option.NalHrdConformance=MFX_CODINGOPTION_OFF;
+            option.VuiNalHrdParameters=MFX_CODINGOPTION_OFF;
             option2.Header={MFX_EXTBUFF_CODING_OPTION2,sizeof(option2)};option2.LookAheadDepth=0;option2.ExtBRC=MFX_CODINGOPTION_OFF;
-            signal.Header={MFX_EXTBUFF_VIDEO_SIGNAL_INFO,sizeof(signal)};signal.ColourDescriptionPresent=1;signal.ColourPrimaries=1;signal.TransferCharacteristics=1;signal.MatrixCoefficients=1;signal.VideoFullRange=0;
+            signal.Header={MFX_EXTBUFF_VIDEO_SIGNAL_INFO,sizeof(signal)};signal.ColourDescriptionPresent=1;signal.ColourPrimaries=p.hdr?9:1;signal.TransferCharacteristics=p.hdr?16:1;signal.MatrixCoefficients=p.hdr?9:1;signal.VideoFullRange=0;
             extensions[0]=&option.Header;extensions[1]=&option2.Header;extensions[2]=&signal.Header;params.ExtParam=extensions;params.NumExtParam=3;
+            if(p.full_chroma && !p.hdr)throw std::runtime_error("QSV 8-bit 4:4:4 input is not implemented");
+            auto requested=params.mfx.FrameInfo;
+            check(MFXVideoENCODE_Query(session,&params,&params),"QSV format query");
+            if(params.mfx.FrameInfo.FourCC!=requested.FourCC || params.mfx.FrameInfo.ChromaFormat!=requested.ChromaFormat || params.mfx.FrameInfo.BitDepthLuma!=requested.BitDepthLuma || params.mfx.FrameInfo.BitDepthChroma!=requested.BitDepthChroma)throw std::runtime_error("QSV changed requested pixel format");
             check(MFXVideoENCODE_Init(session,&params),"QSV encoder init");
             check(MFXVideoENCODE_GetVideoParam(session,&params),"QSV effective parameters");
+            if(params.mfx.FrameInfo.FourCC!=requested.FourCC || params.mfx.FrameInfo.ChromaFormat!=requested.ChromaFormat || params.mfx.FrameInfo.BitDepthLuma!=requested.BitDepthLuma || params.mfx.FrameInfo.BitDepthChroma!=requested.BitDepthChroma)throw std::runtime_error("QSV changed initialized pixel format");
             if(params.mfx.GopRefDist!=1 || params.AsyncDepth!=1 || params.mfx.RateControlMethod!=MFX_RATECONTROL_CBR)throw std::runtime_error("QSV rejected low-latency parameters");
         }catch(...){close();throw;}
     }
     void close(){if(session){MFXVideoENCODE_Close(session);MFXClose(session);session=nullptr;}if(loader){MFXUnload(loader);loader=nullptr;}}
     ~Qsv(){close();}
+    static void set_rate(mfxVideoParam &value,uint32_t kbps,uint32_t fps){
+        auto multiplier=std::max(1u,(kbps+65534)/65535);
+        value.mfx.BRCParamMultiplier=mfxU16(multiplier);
+        value.mfx.TargetKbps=mfxU16((kbps+multiplier-1)/multiplier);value.mfx.MaxKbps=value.mfx.TargetKbps;
+        value.mfx.BufferSizeInKB=mfxU16(std::min(65535u,std::max(1u,kbps/(8*fps*multiplier))));value.mfx.InitialDelayInKB=value.mfx.BufferSizeInKB;
+    }
     bool bitrate(uint32_t kbps) override {
-        if(kbps>65535)return false;
-        auto next=params;next.mfx.TargetKbps=mfxU16(kbps);next.mfx.MaxKbps=mfxU16(kbps);
-        next.mfx.BufferSizeInKB=mfxU16(std::max(1u,kbps/(8*params.mfx.FrameInfo.FrameRateExtN)));next.mfx.InitialDelayInKB=next.mfx.BufferSizeInKB;
+        // Keep the allocated buffer and multiplier. A fresh in-band IDR lets
+        // legacy HEVC CBR reset its rate without replacing the encoder/device
+        // or making the controller rebuild its decoder and display.
+        auto next=params;
+        auto multiplier=std::max(1u,unsigned(params.mfx.BRCParamMultiplier));
+        if((kbps+multiplier-1)/multiplier>65535)return false;
+        next.mfx.TargetKbps=mfxU16((kbps+multiplier-1)/multiplier);
+        next.mfx.MaxKbps=next.mfx.TargetKbps;
+        const uint32_t requested=uint32_t(next.mfx.TargetKbps)*multiplier;
+        mfxExtEncoderResetOption reset={};
+        reset.Header={MFX_EXTBUFF_ENCODER_RESET_OPTION,sizeof(reset)};
+        reset.StartNewSequence=MFX_CODINGOPTION_ON;
+        mfxExtBuffer *reset_extensions[]={extensions[0],extensions[1],extensions[2],&reset.Header};
+        next.ExtParam=reset_extensions;next.NumExtParam=4;
         auto status=MFXVideoENCODE_Reset(session,&next);
-        if(status!=MFX_ERR_NONE){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after rejected reset");return false;}
+        if(status<0){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after rejected reset");return false;}
         auto actual=next;check(MFXVideoENCODE_GetVideoParam(session,&actual),"QSV reconfigure readback");
-        if(actual.mfx.TargetKbps!=kbps){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after readback mismatch");return false;}
+        // A positive status (notably WRN_INCOMPATIBLE_VIDEO_PARAM on rate
+        // recovery) can still apply the exact target. Trust checked readback,
+        // including the low-delay input format, rather than treating it as a
+        // rejected update and rebuilding an already correctly reset encoder.
+        const auto &before=params.mfx.FrameInfo,&after=actual.mfx.FrameInfo;
+        const bool preserved=before.FourCC==after.FourCC && before.Width==after.Width && before.Height==after.Height
+            && before.CropX==after.CropX && before.CropY==after.CropY && before.CropW==after.CropW && before.CropH==after.CropH
+            && before.ChromaFormat==after.ChromaFormat && before.BitDepthLuma==after.BitDepthLuma && before.BitDepthChroma==after.BitDepthChroma
+            && before.FrameRateExtN==after.FrameRateExtN && before.FrameRateExtD==after.FrameRateExtD
+            && actual.mfx.CodecId==params.mfx.CodecId && actual.AsyncDepth==1 && actual.mfx.GopRefDist==1
+            && actual.mfx.RateControlMethod==params.mfx.RateControlMethod;
+        if(!preserved || uint32_t(actual.mfx.TargetKbps)*std::max(1u,unsigned(actual.mfx.BRCParamMultiplier))!=requested){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after readback mismatch");return false;}
+        actual.ExtParam=extensions;actual.NumExtParam=3;
         params=actual;return true;
     }
     Packet encode(ID3D11Texture2D *texture,uint64_t pts,bool key) override {

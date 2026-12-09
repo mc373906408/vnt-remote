@@ -416,6 +416,89 @@ fn rps(b: &mut Bits<'_>, sets: &[Rps], slice: bool) -> Option<Rps> {
     Some(out)
 }
 
+/// Read SPS chroma and bit depth instead of trusting the encoder label.
+pub(super) fn pixel_format(data: &[u8]) -> Option<(u32, u32, u32)> {
+    for nal in nals(data)? {
+        if nal.len() < 2 || (nal[0] >> 1) & 63 != 33 {
+            continue;
+        }
+        let payload = rbsp(&nal[2..]);
+        let mut b = Bits::new(&payload);
+        b.read(4)?;
+        let layers = b.read(3)?;
+        b.flag()?;
+        b.skip(96)?;
+        let mut profiles = Vec::new();
+        for _ in 0..layers {
+            profiles.push((b.flag()?, b.flag()?));
+        }
+        if layers > 0 {
+            b.skip((8 - layers) * 2)?;
+        }
+        for (profile, level) in profiles {
+            if profile {
+                b.skip(88)?;
+            }
+            if level {
+                b.skip(8)?;
+            }
+        }
+        b.bounded_ue(15)?;
+        let chroma = b.bounded_ue(3)?;
+        if chroma == 3 && b.flag()? {
+            return None;
+        }
+        b.bounded_ue(32768)?;
+        b.bounded_ue(32768)?;
+        if b.flag()? {
+            for _ in 0..4 {
+                b.ue()?;
+            }
+        }
+        return Some((chroma, b.bounded_ue(8)? + 8, b.bounded_ue(8)? + 8));
+    }
+    None
+}
+
+/// SPS VUI is part of the negotiated HDR contract, not a display hint.
+pub(super) fn hdr10(data: &[u8], full_chroma: bool) -> bool {
+    if pixel_format(data) != Some((if full_chroma { 3 } else { 1 }, 10, 10)) {
+        return false;
+    }
+    let color = || -> Option<(u32, u32, u32, bool)> {
+        for nal in nals(data)? {
+            if nal.len() < 2 || (nal[0] >> 1) & 63 != 33 {
+                continue;
+            }
+            let payload = rbsp(&nal[2..]);
+            let mut b = Bits::new(&payload);
+            sps(&mut b, 0)?;
+            b.flag()?; // temporal_mvp_enabled_flag
+            b.flag()?; // strong_intra_smoothing_enabled_flag
+            if !b.flag()? {
+                return None;
+            } // vui_parameters_present_flag
+            if b.flag()? && b.read(8)? == 255 {
+                b.skip(32)?;
+            }
+            if b.flag()? {
+                b.flag()?;
+            } // overscan
+            if !b.flag()? {
+                return None;
+            } // video_signal_type_present_flag
+            b.read(3)?;
+            let full = b.flag()?;
+            if !b.flag()? {
+                return None;
+            }
+            return Some((b.read(8)?, b.read(8)?, b.read(8)?, full));
+        }
+        None
+    };
+    color() == Some((9, 16, 9, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::bits::{pack, ue};

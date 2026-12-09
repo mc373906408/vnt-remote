@@ -4,9 +4,9 @@ pub struct VtEncoder {
     encoder: vnt_macos::Encoder,
     params: EncodeParams,
     key: bool,
-    quality: Option<QualityTier>,
     buffer: Vec<u8>,
     stages: EncodeStages,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl VtEncoder {
     pub fn new(codec: vnt_proto::Codec) -> Result<Self, EncodeError> {
@@ -22,15 +22,14 @@ impl VtEncoder {
             params.bitrate_kbps,
         )
         .map_err(EncodeError::Create)?;
-        let quality = (encoder.capabilities() & 4 != 0).then_some(QualityTier::Speed);
         Ok(Self {
             codec,
             encoder,
             params,
             key: true,
-            quality,
             buffer: vec![0; 8 * 1024 * 1024],
             stages: EncodeStages::default(),
+            wake: None,
         })
     }
     fn frame(
@@ -41,6 +40,13 @@ impl VtEncoder {
         pts_ms: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
+        if self.wake.is_some() {
+            self.encoder
+                .submit(native, pixels, crop, pts_ms, self.key)
+                .map_err(EncodeError::Encode)?;
+            self.key = false;
+            return Ok(());
+        }
         let (n, keyframe, stages) = self
             .encoder
             .encode(native, pixels, crop, pts_ms, self.key, &mut self.buffer)
@@ -52,7 +58,29 @@ impl VtEncoder {
         };
         if n > 0 {
             self.key = false;
+            if self.params.hdr
+                && keyframe
+                && !(if self.params.full_chroma {
+                    dependencies::is_hevc_hdr444
+                } else {
+                    dependencies::is_hevc_hdr10
+                })(&self.buffer[..n])
+            {
+                return Err(EncodeError::Encode("VideoToolbox 未保持 10-bit HDR".into()));
+            }
+            if self.params.full_chroma
+                && !self.params.hdr
+                && keyframe
+                && !dependencies::is_hevc_444_8(&self.buffer[..n])
+            {
+                return Err(EncodeError::Encode(
+                    "VideoToolbox 未保持 8-bit 4:4:4".into(),
+                ));
+            }
             out.push(EncodedPacket {
+                encode_end_us: Some(
+                    vnt_proto::transport::now_us().saturating_sub(stages.output_delay_us),
+                ),
                 keyframe,
                 pts_ms,
                 data: self.buffer[..n].to_vec(),
@@ -62,6 +90,58 @@ impl VtEncoder {
     }
 }
 impl VideoEncoder for VtEncoder {
+    fn independent_output(&self) -> bool {
+        self.wake.is_some()
+    }
+    fn set_waker(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.encoder.set_waker(wake.clone());
+        self.wake = Some(wake);
+    }
+    fn submission_delay(&self) -> Option<std::time::Duration> {
+        self.encoder.submission_delay()
+    }
+    fn poll_output(&mut self, out: &mut Vec<EncodedPacket>) -> Result<(), EncodeError> {
+        while let Some((n, pts_ms, keyframe, stages)) = self
+            .encoder
+            .receive(&mut self.buffer)
+            .map_err(EncodeError::Encode)?
+        {
+            self.stages = EncodeStages {
+                transfer_us: stages.transfer_us,
+                transform_us: stages.transform_us,
+                codec_us: stages.codec_us,
+            };
+            if self.params.hdr
+                && keyframe
+                && !(if self.params.full_chroma {
+                    dependencies::is_hevc_hdr444
+                } else {
+                    dependencies::is_hevc_hdr10
+                })(&self.buffer[..n])
+            {
+                return Err(EncodeError::Encode("VideoToolbox 未保持 10-bit HDR".into()));
+            }
+            if self.params.full_chroma
+                && !self.params.hdr
+                && keyframe
+                && !dependencies::is_hevc_444_8(&self.buffer[..n])
+            {
+                return Err(EncodeError::Encode(
+                    "VideoToolbox 未保持 8-bit 4:4:4".into(),
+                ));
+            }
+            out.push(EncodedPacket {
+                encode_end_us: Some(
+                    vnt_proto::transport::now_us().saturating_sub(stages.output_delay_us),
+                ),
+                keyframe,
+                pts_ms,
+                data: self.buffer[..n].to_vec(),
+            });
+        }
+        Ok(())
+    }
+
     fn last_stages(&self) -> Option<EncodeStages> {
         Some(self.stages)
     }
@@ -70,31 +150,36 @@ impl VideoEncoder for VtEncoder {
         RuntimeCapabilities {
             gpu_transform: caps & 1 != 0,
             bitrate_reconfigure: caps & 2 != 0,
-            quality_tiers: caps & 4 != 0,
+            // A real-time remote desktop always prefers encoder throughput.
+            // The VT hint is not a user-visible image-quality tier: bitrate,
+            // chroma and HDR still control the requested output quality.
+            quality_tiers: false,
         }
     }
     fn reconfigure(
         &mut self,
         params: &EncodeParams,
-        quality: QualityTier,
+        _quality: QualityTier,
     ) -> Result<ReconfigureResult, EncodeError> {
+        // Match uulan's real-time policy. Disabling this hint for "Balanced"
+        // spends extra hardware time refining compression at the same bitrate.
+        let quality = QualityTier::Speed;
         params.validate()?;
-        if *params == self.params && Some(quality) == self.quality {
+        if *params == self.params {
             return Ok(ReconfigureResult::Unchanged);
         }
         let mut bitrate_only = self.params;
         bitrate_only.bitrate_kbps = params.bitrate_kbps;
-        if *params == bitrate_only
-            && Some(quality) == self.quality
-            && self.encoder.set_bitrate(params.bitrate_kbps)
-        {
+        if *params == bitrate_only && self.encoder.set_bitrate(params.bitrate_kbps) {
             self.params = *params;
             return Ok(ReconfigureResult::Applied);
         }
         // Construct first. Unsupported properties or creation failure leave the
         // current session usable and do not report requested parameters as applied.
-        let replacement = vnt_macos::Encoder::configured(
+        let mut replacement = vnt_macos::Encoder::configured_format(
             self.codec == vnt_proto::Codec::Hevc,
+            params.full_chroma,
+            params.hdr,
             params.width,
             params.height,
             params.fps,
@@ -104,9 +189,11 @@ impl VideoEncoder for VtEncoder {
         )
         .map_err(EncodeError::Reconfigure)?;
         let quality_applied = replacement.capabilities() & 4 != 0;
+        if let Some(wake) = &self.wake {
+            replacement.set_waker(wake.clone());
+        }
         self.encoder = replacement;
         self.params = *params;
-        self.quality = quality_applied.then_some(quality);
         self.key = true;
         Ok(ReconfigureResult::Rebuilt { quality_applied })
     }
@@ -120,7 +207,7 @@ impl VideoEncoder for VtEncoder {
         "VideoToolbox"
     }
     fn configure(&mut self, params: &EncodeParams) -> Result<(), EncodeError> {
-        self.reconfigure(params, self.quality.unwrap_or_default())?;
+        self.reconfigure(params, QualityTier::Speed)?;
         Ok(())
     }
     fn encode(
