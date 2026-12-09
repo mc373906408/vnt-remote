@@ -32,6 +32,7 @@ use congestion::{FeedbackInbox, KeyframeGate, SendCongestion};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use vnt_capture::{CaptureCancelHandle, SharedCapture};
 use vnt_codec::VideoEncoder;
 use vnt_net::datagram::Datagram as UdpSocket;
@@ -86,6 +87,7 @@ pub struct ServerHandle {
     stop_tx: tokio::sync::watch::Sender<bool>,
     /// 监听/UDP 等基础任务。
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    quic_drivers: Option<TaskTracker>,
     /// 已建立的会话任务（含仍在握手中的），stop 时逐一终止。
     sessions: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
@@ -143,6 +145,15 @@ impl ServerHandle {
                 jh.abort();
             }
             let _ = jh.await; // Abort requests cancellation; await its resource cleanup.
+        }
+        if let Some(drivers) = &self.quic_drivers {
+            drivers.close();
+            if tokio::time::timeout_at(deadline, drivers.wait())
+                .await
+                .is_err()
+            {
+                tracing::warn!("等待 QUIC 释放 UDP socket 超时");
+            }
         }
     }
 }
@@ -404,6 +415,9 @@ async fn start_with_source(
     } else {
         (None, None)
     };
+    let quic_drivers = quic_listener
+        .as_ref()
+        .map(vnt_net::quic::Listener::driver_tasks);
     let input_owners = Arc::new(std::sync::Mutex::new(InputOwners::default()));
     let capture = source.unwrap_or_else(|| {
         if cfg.synthetic {
@@ -634,6 +648,7 @@ async fn start_with_source(
         audio,
         stop_tx,
         tasks,
+        quic_drivers,
         sessions,
     })
 }
