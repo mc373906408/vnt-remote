@@ -514,7 +514,16 @@ onUnmounted(() => {
     </header>
 
     <div ref="stageRef" class="stage" tabindex="0" @contextmenu="onStageContextMenu">
-      <div ref="canvasRef" class="video-surface"></div>
+      <div
+        ref="canvasRef"
+        class="video-surface"
+        :class="{
+          'hide-local-cursor':
+            !viewOnly &&
+            (session.mouseMode ?? 'absolute') === 'absolute' &&
+            decoder.frameReady.value,
+        }"
+      ></div>
 
       <!-- 全屏浮条：自动隐藏，顶部边缘唤出；指标样式与标题栏一致。
            stop 全部冒泡：stage 上的监听会把点击/滚轮转发给远端 -->
@@ -1228,6 +1237,9 @@ onUnmounted(() => {
   max-height: 100%;
   background: transparent;
   outline: none;
+}
+.stage .video-surface.hide-local-cursor {
+  cursor: none;
 }
 
 /* ---------- 全屏居中浮条 ---------- */
