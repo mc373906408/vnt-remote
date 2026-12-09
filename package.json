@@ -1,7 +1,7 @@
 {
   "name": "vnt-remote",
   "private": true,
-  "version": "0.2.0-beta.2",
+  "version": "0.2.0-beta.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,7 +10,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:installed": "tauri build --config src-tauri/tauri.installed.conf.json",
+    "build:installed": "tauri build --no-bundle --config src-tauri/tauri.installed.conf.json -- --locked && node scripts/package-inno.mjs",
     "build:portable": "node scripts/build-portable.mjs",
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",

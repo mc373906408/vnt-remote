@@ -45,7 +45,7 @@ jobs:
             gh repo view "$RELEASE_REPOSITORY" >/dev/null
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 安装版与免安装版；macOS 14+ Apple Silicon 免安装 app.zip。macOS 使用本地签名，首次启动与授权步骤见使用文档。协议 v4，主控与被控须一起升级，不兼容 v3。'
+            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 Inno Setup 安装版与免安装版；macOS 14+ Apple Silicon 免安装 app.zip。macOS 使用本地签名，首次启动与授权步骤见使用文档。协议 v4，主控与被控须一起升级，不兼容 v3。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
   windows:
@@ -54,6 +54,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
@@ -82,10 +83,9 @@ jobs:
       - name: Build MSVC native decoder SDK
         run: python scripts/build-video-deps.py
       - run: npm ci
-      - name: Validate version and configure signed updates
+      - name: Validate release version and signing credentials
         run: node scripts/prepare-release.mjs
-      - name: Resolve release repository
-        id: repository
+      - name: Validate release repository access
         shell: pwsh
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -93,21 +93,29 @@ jobs:
           if ($env:RELEASE_REPOSITORY -ne '${{ github.repository }}' -and !$env:RELEASE_TOKEN) {
             throw 'Publishing to another repository requires a RELEASE_TOKEN secret with contents write access to that repository.'
           }
-          $parts = $env:RELEASE_REPOSITORY.Split('/')
-          "owner=$($parts[0])" >> $env:GITHUB_OUTPUT
-          "repo=$($parts[1])" >> $env:GITHUB_OUTPUT
-      - name: Build and upload release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-        with:
-          owner: ${{ steps.repository.outputs.owner }}
-          repo: ${{ steps.repository.outputs.repo }}
-          tagName: ${{ env.RELEASE_TAG }}
-          releaseId: ${{ needs.prepare.outputs.release_id }}
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
-          args: --config src-tauri/tauri.installed.conf.json --config src-tauri/tauri.release.conf.json -- --locked
+      - name: Ensure Inno Setup compiler is available
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build Inno Setup installer and updater
+        run: npm run build:installed
+      - name: Sign Inno Setup updater and publish update manifest
+        shell: pwsh
+        run: |
+          $version = node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)"
+          $updatePackages = @(Get-ChildItem -LiteralPath target/release/bundle/inno -Filter '*-windows-x64-update.exe')
+          $installPackages = @(Get-ChildItem -LiteralPath target/release/bundle/inno -Filter '*-windows-x64-setup.exe')
+          if ($updatePackages.Count -ne 1 -or $installPackages.Count -ne 1) { throw 'Expected one Inno Setup installer and one updater package' }
+          npm run tauri -- signer sign --app-version $version $updatePackages[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$($updatePackages[0].FullName).sig")) { throw 'Tauri updater signature was not created' }
+          node scripts/generate-updater-manifest.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release upload $env:RELEASE_TAG $installPackages[0].FullName $updatePackages[0].FullName "$($updatePackages[0].FullName).sig" target/release/bundle/inno/latest.json --repo $env:RELEASE_REPOSITORY --clobber
       - name: Build portable edition
         run: |
           npm run tauri -- build --config src-tauri/tauri.portable.conf.json -- --locked

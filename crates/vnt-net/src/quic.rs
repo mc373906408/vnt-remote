@@ -2,6 +2,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
+    future::Future,
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
@@ -21,7 +22,7 @@ use rustls::{
     DigitallySignedStruct, SignatureScheme,
 };
 use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     datagram::Datagram,
@@ -536,8 +537,31 @@ pub struct Accepted {
     pub peer: SocketAddr,
     pub media: Arc<Datagram>,
 }
+
+#[derive(Debug)]
+struct ListenerRuntime(TaskTracker);
+
+impl Runtime for ListenerRuntime {
+    fn new_timer(&self, time: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::TokioRuntime.new_timer(time)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.0.spawn(future);
+    }
+
+    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        quinn::TokioRuntime.wrap_udp_socket(socket)
+    }
+
+    fn now(&self) -> Instant {
+        quinn::TokioRuntime.now()
+    }
+}
+
 pub struct Listener {
     endpoint: Endpoint,
+    drivers: TaskTracker,
     password: Password,
     cached: Arc<tokio::sync::Mutex<(String, Arc<quinn::ServerConfig>)>>,
     sessions: SessionListener,
@@ -583,17 +607,19 @@ impl Listener {
                 pending: VecDeque::new(),
             }),
         });
+        let drivers = TaskTracker::new();
         let endpoint = Endpoint::new_with_abstract_socket(
             Default::default(),
             Some((*config).clone()),
             demux,
-            Arc::new(quinn::TokioRuntime),
+            Arc::new(ListenerRuntime(drivers.clone())),
         )?;
         let cancel = CancellationToken::new();
         let (sender, accepted) = mpsc::channel(16);
         Ok((
             Self {
                 endpoint,
+                drivers,
                 password,
                 cached: Arc::new(tokio::sync::Mutex::new((initial, config))),
                 sessions: SessionListener::scoped(cancel.clone()),
@@ -605,6 +631,13 @@ impl Listener {
             shared,
         ))
     }
+
+    /// The spawned drivers own the UDP socket until their futures are dropped.
+    /// Keep this handle to await them after dropping the listener and sessions.
+    pub fn driver_tasks(&self) -> TaskTracker {
+        self.drivers.clone()
+    }
+
     pub async fn accept(&mut self) -> Option<Accepted> {
         loop {
             tokio::select! {

@@ -100,6 +100,9 @@ async fn quic_single_screen_video_audio_and_fec_use_datagrams() {
             .await
             .unwrap();
         host.stop().await;
+        UdpSocket::bind(address)
+            .await
+            .expect("host stop must release the QUIC listener socket");
     }
 }
 

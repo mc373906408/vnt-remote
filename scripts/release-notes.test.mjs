@@ -7,7 +7,14 @@ vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }));
 const desktop = {
   body: '版本说明',
   assets: [
-    { name: 'VNT_0.1.0_x64-setup.exe', url: 'https://example.com/setup.exe' },
+    {
+      name: 'vnt-remote-0.1.0-windows-x64-setup.exe',
+      url: 'https://example.com/setup.exe',
+    },
+    {
+      name: 'vnt-remote-0.1.0-windows-x64-update.exe',
+      url: 'https://example.com/update.exe',
+    },
     { name: 'VNT-windows-x64-portable.zip', url: 'https://example.com/portable.zip' },
     { name: 'VNT-macos-arm64-portable.app.zip', url: 'https://example.com/macos.zip' },
   ],
@@ -39,6 +46,8 @@ describe('release download table', () => {
       ],
     });
     expect(body).toContain('| Windows | x64 | 安装版 |');
+    expect(body).toContain('https://example.com/setup.exe');
+    expect(body).not.toContain('https://example.com/update.exe');
     expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) |');
     for (const asset of android.assets) expect(body).toContain(asset.browser_download_url);
     expect(body).not.toContain('universal.apk');

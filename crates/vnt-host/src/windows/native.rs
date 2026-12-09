@@ -280,8 +280,8 @@ fn spawn_in_session(
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if !hidden {
-            // Updater/NSIS must survive the desktop and service stopping during
-            // upgrade. Only the managed GUI itself belongs to this job.
+            // The Windows updater installer must survive the desktop and service stopping
+            // during upgrade. Only the managed GUI itself belongs to this job.
             limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
         }
         SetInformationJobObject(

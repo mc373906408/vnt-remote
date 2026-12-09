@@ -1,6 +1,6 @@
 # Release 与应用内更新
 
-公开仓库及默认更新源为 `vnt-dev/vnt-remote`。普通 push 不运行 Checks，仅 PR 运行校验；推送 `v*` 标签或手动运行 Release 会构建 Windows x64 NSIS 安装包、免安装 EXE 和 macOS arm64 免安装 app.zip。
+公开仓库及默认更新源为 `vnt-dev/vnt-remote`。普通 push 不运行 Checks，仅 PR 运行校验；推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包、免安装 EXE 和 macOS arm64 免安装 app.zip。
 
 ## 首次配置
 
@@ -21,11 +21,11 @@
 
 1. 将根目录 `package.json`、`Cargo.toml` 的 workspace 版本与 `src-tauri/tauri.conf.json` 版本改成同一个值；同步 npm/Cargo 锁文件中本项目的版本。
 2. 提交后创建并推送相同版本标签，首版为 `v0.1.0`。手动运行 Release 时也必须填写已存在的版本标签。
-3. 工作流验证版本一致，构建并签名，创建 **Draft Release**，上传 Windows 安装包、`.sig`、`latest.json`，以及 Windows 与 macOS 免安装产物。
+3. 工作流验证版本一致，构建交互式 Inno 安装包和静默 Inno 更新包，签名更新包并创建 **Draft Release**，上传两种安装包、更新包 `.sig`、通用 Windows x64 `latest.json`，以及 Windows 与 macOS 免安装产物。
 4. 两个平台上传成功后，工作流自动在现有 Release notes 末尾追加系统版本、架构、安装类型与实际附件下载链接的表格，并在安卓同标签 Release 已发布时加入其 APK 下载链接。重跑时更新已有下载表格，可以补入稍后发布的安卓附件。上传和更新说明均保留已有 Release title 及表格之外的说明。
 5. 检查产物后在 GitHub 发布该草稿。稳定版发布后，已安装客户端即可从设置页检查更新。预发布版本不作为 latest 稳定更新源。
 
-本地 `npm run build:installed` 可构建未签名安装包，无需 updater 私钥。需要本地签名时设置上述两个 `TAURI_SIGNING_*` 环境变量、`RELEASE_TAG`，运行 `node scripts/prepare-release.mjs`，再运行 `npm run tauri -- build --config src-tauri/tauri.installed.conf.json --config src-tauri/tauri.release.conf.json -- --locked`。
+本地 `npm run build:installed` 可构建未签名的交互式安装包和静默更新包，无需 updater 私钥。发布时设置上述两个 `TAURI_SIGNING_*` 环境变量、`RELEASE_TAG`，运行 `node scripts/prepare-release.mjs`，再运行 `npm run build:installed`、`npm run tauri -- signer sign --app-version <版本号> <静默更新包路径>`，并通过 `node scripts/generate-updater-manifest.mjs` 生成更新清单。
 
 ## 应用内更新
 
@@ -33,7 +33,7 @@
 
 更新对象与进度保存在模块级状态中。页面切换不取消下载，侧栏持续显示下载进度和待安装状态，返回设置后继续展示。关闭整个应用会结束本次下载，不支持跨重启断点续传。
 
-安装会退出主界面和控制窗口，由 NSIS 提权并执行服务升级钩子。升级本机被控服务可能中断连接。更新资源必须可匿名 HTTPS 访问，客户端不内置 GitHub Token。
+安装会退出主界面和控制窗口，由 Inno Setup 提权并执行服务升级钩子。公开安装包提供交互向导；应用内更新下载并验证静默 Inno 更新包签名，再通过 Tauri 更新器启动该安装包。通用 Windows x64 清单目标兼容当前 Inno 安装版；旧 NSIS 安装版在找不到 NSIS 专用目标时也会回退到通用目标完成迁移。升级本机被控服务可能中断连接。更新资源必须可匿名 HTTPS 访问，客户端不内置 GitHub Token。
 
 端到端验收需要先发布一个签名的新版本，再从较旧的已安装版本依次检查、下载、切换页面观察进度、安装并确认应用版本及被控服务状态。
 
