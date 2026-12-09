@@ -1,14 +1,15 @@
-# macOS 免安装版
+# macOS 安装与使用
 
 支持 macOS 14.0 及以上的 Apple Silicon（arm64）Mac。Mac 可作为主控或被控，与 Windows / Mac 互控；两端须一起升级到兼容的当前版本。
 
 ## 下载与运行
 
-下载 `vnt-remote-<version>-macos-arm64-portable.app.zip`，解压后双击 `vnt-remote.app` 即可运行，无需安装器或系统服务。可将应用保留在自己的固定目录；不要在压缩包内运行。首次打开可能需要在「系统设置 → 隐私与安全性」中允许打开这个应用。
+- **DMG 安装版**。打开 `vnt-remote-<version>-macos-arm64.dmg`，将 `vnt-remote.app` 拖入映像内的「应用程序（Applications）」快捷方式，再从应用程序目录打开。
+- **ZIP 免安装版**。解压 `vnt-remote-<version>-macos-arm64-portable.app.zip`，将 `vnt-remote.app` 放在固定目录后打开。
 
 当前使用 ad-hoc 本地签名，未经过 Apple Developer ID 签名或公证。Gatekeeper 可能阻止来自浏览器的下载；确认发布来源后，按系统提供的「仍要打开」流程操作。如果系统没有提供允许入口，不要关闭系统全局安全保护。正式分发可通过 Tauri 的 `APPLE_SIGNING_IDENTITY` 和公证环境变量配置正式证书；本地构建不需要这些凭据。
 
-关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口；选择「退出」或使用应用退出菜单将断开连接并停止本机被控。更新时先退出，再下载新压缩包替换 `.app`。
+关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。更新时先退出，再下载新版 DMG 或 ZIP 以替换 `.app`。
 
 ## 首次授权
 
@@ -69,7 +70,7 @@ npm run build:portable
 
 `npm run tauri dev` 仍可用于界面热更新，但它直接运行 `target/debug/vnt-remote`，没有完整的 `.app` 身份；系统可能无法将屏幕录制权限关联到 vnt-remote，权限测试请使用上述应用包。
 
-产物位于 `target/release/bundle/portable/`。只生成 `.app.zip`，不生成 DMG、PKG 或自动更新安装包。构建脚本校验签名后使用 `ditto --keepParent --sequesterRsrc` 打包，保留应用结构和元数据。
+产物位于 `target/release/bundle/portable/`。构建脚本校验应用签名后，将同一个 `.app` 封装为可拖拽安装的 DMG 和免安装 ZIP。DMG 使用 `hdiutil`，ZIP 使用 `ditto --keepParent --sequesterRsrc` 保留应用结构和元数据。
 
 ## 验证
 

@@ -100,4 +100,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64-portable
-          path: target/release/bundle/portable/*-macos-arm64-portable.app.zip
+          path: |
+            target/release/bundle/portable/*-macos-arm64.dmg
+            target/release/bundle/portable/*-macos-arm64-portable.app.zip

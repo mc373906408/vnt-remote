@@ -11,6 +11,7 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 import console from 'node:console';
 import { execFileSync } from 'node:child_process';
+import { packageMacosDmg } from './package-macos-dmg.mjs';
 import { stageVideoRuntime } from './stage-video-runtime.mjs';
 
 const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -33,6 +34,9 @@ if (process.platform === 'darwin') {
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', library], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', app], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
+  const diskImage = resolve(root, `vnt-remote-${version}-macos-arm64.dmg`);
+  packageMacosDmg(app, diskImage);
+  console.log(`macOS disk image: ${diskImage}`);
   execFileSync(
     '/usr/bin/ditto',
     [
