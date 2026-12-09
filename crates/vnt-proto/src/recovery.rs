@@ -103,13 +103,15 @@ impl EpochMapper {
             .filter(|source| source.0 == producer && self.epoch == epoch)
             .map(|source| source.1)
     }
-    pub fn map(&mut self, producer: u64, d: &mut pb::VideoDependencies) {
-        self.configure(producer, d.epoch);
-        if d.frame_id <= self.previous {
-            self.epoch = self.epoch.saturating_add(1);
+    /// Map only frames in the announced epoch. A control-priority writer can
+    /// deliver a replacement configuration ahead of queued old media.
+    pub fn map(&mut self, producer: u64, d: &mut pb::VideoDependencies) -> bool {
+        if self.source != Some((producer, d.epoch)) || d.frame_id <= self.previous {
+            return false;
         }
         self.previous = d.frame_id;
         d.epoch = self.epoch;
+        true
     }
 }
 
@@ -800,7 +802,7 @@ mod tests {
             independent: true,
             ..Default::default()
         };
-        mapper.map(4, &mut frame);
+        assert!(mapper.map(4, &mut frame));
         assert_eq!(frame.epoch, epoch);
         let next = mapper.configure(5, 2);
         assert!(next > epoch);
@@ -820,17 +822,26 @@ mod tests {
     fn encoder_restarts_get_unique_epochs_and_metadata_and_nacks_are_validated() {
         let mut mapper = EpochMapper::default();
         let mut d = meta(1, &[]);
-        mapper.map(1, &mut d);
-        let first = d.epoch;
+        let first = mapper.configure(1, d.epoch);
+        assert!(mapper.map(1, &mut d));
         let mut next = meta(2, &[1]);
-        mapper.map(1, &mut next);
+        assert!(mapper.map(1, &mut next));
         assert_eq!(next.epoch, first);
         let mut restarted = meta(1, &[]);
-        mapper.map(1, &mut restarted);
-        assert!(restarted.epoch > first);
+        restarted.epoch += 1;
+        assert!(!mapper.map(1, &mut restarted));
+        let replacement = mapper.configure(1, restarted.epoch);
+        assert!(replacement > first);
+        let mut late = meta(3, &[2]);
+        assert!(!mapper.map(1, &mut late));
+        assert!(mapper.map(1, &mut restarted));
+        assert_eq!(restarted.epoch, replacement);
         let mut reconfigured = meta(2, &[1]);
-        mapper.map(2, &mut reconfigured);
-        assert!(reconfigured.epoch > restarted.epoch);
+        let new_producer = mapper.configure(2, reconfigured.epoch);
+        assert!(!mapper.map(1, &mut reconfigured));
+        assert!(mapper.map(2, &mut reconfigured));
+        assert!(new_producer > replacement);
+        assert_eq!(reconfigured.epoch, new_producer);
         let mut packet = vec![];
         encode_dependencies(&next, &mut packet);
         packet.extend_from_slice(&[7; 16]);

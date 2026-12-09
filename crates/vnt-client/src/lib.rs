@@ -1250,7 +1250,7 @@ pub async fn connect_with(
                                 screens::cache_stream(&stream_cache,packet.stream_id,json.clone());let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
                             }
                             ControlMessage::StatsReport(stats)=>{
-                                let json=serde_json::json!({"type":"screenStats","streamId":packet.stream_id,"serverFps":stats.fps,"serverBitrateKbps":stats.bitrate_kbps,"captureMs":stats.capture_ms,"encodeMs":stats.encode_ms,"targetFps":stats.target_fps,"targetBitrateKbps":stats.target_bitrate_kbps,"appliedFps":stats.applied_fps,"appliedBitrateKbps":stats.applied_bitrate_kbps,"lossPermille":stats.loss_permille});
+                                let json=screens::stats(packet.stream_id,packet.generation,&stats);
                                 let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
                                 if screen_state.lock().unwrap().active_stream_id == packet.stream_id {
                                     let mut stats = json;

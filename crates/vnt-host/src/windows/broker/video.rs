@@ -4,6 +4,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One owned send, retained across select! polls. Backpressure may suspend this
+/// future, but it must not suspend the service's input/control dispatch loop.
+pub(super) type PendingVideo = futures_util::future::BoxFuture<'static, io::Result<()>>;
+
+pub(super) fn forward_video(
+    remote: &vnt_net::session::SessionChannel,
+    frame: vnt_proto::pb::VideoFrame,
+) -> PendingVideo {
+    let mut writer = remote.fork_writer().expect("managed remote session");
+    Box::pin(async move {
+        writer
+            .send_owned(vnt_proto::control::ControlMessage::VideoFrame(frame))
+            .await
+    })
+}
+
 const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]

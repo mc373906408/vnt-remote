@@ -247,6 +247,10 @@ const formatReason = computed(
   () => decoder.streamInfo.value?.videoFormatReason || props.session.videoFormatReason || '',
 );
 const streamFps = computed(() => decoder.streamInfo.value?.fps ?? props.session.fps);
+const actualEncoder = computed(() => decoder.screenStats.value?.encoder);
+const encoderName = computed(() => actualEncoder.value?.name ?? props.session.encoderName);
+const encoderHardware = computed(() => actualEncoder.value?.hardware ?? props.session.hardware);
+const encoderFallbackReason = computed(() => actualEncoder.value?.fallbackReason ?? '');
 const liveFps = computed(() => (closedReason.value ? 0 : decoder.stats.value.displayedFps));
 function formatTrafficSpeed(bytesPerSecond: number) {
   return bytesPerSecond >= 1_000_000
@@ -407,9 +411,14 @@ onUnmounted(() => {
         <span v-if="viewOnly" class="rchip view" title="被控端未允许控制：本窗口只能观看">
           观看模式
         </span>
-        <span class="rchip ok chip-codec">
+        <span
+          class="rchip chip-codec"
+          :class="encoderFallbackReason ? 'warn' : 'ok'"
+          :title="encoderFallbackReason || encoderName"
+        >
           <b>{{ (decoder.streamInfo.value?.codec ?? session.codec).toUpperCase() }}</b> ·
-          {{ session.hardware ? '硬件编码' : '软件编码' }}
+          {{ encoderHardware ? '硬件编码' : '软件编码'
+          }}{{ encoderFallbackReason ? ' · 兼容回退' : '' }}
         </span>
         <span
           class="rchip"
@@ -746,7 +755,11 @@ onUnmounted(() => {
             </div>
             <div>
               <dt>编码器</dt>
-              <dd class="num">{{ session.encoderName }}</dd>
+              <dd class="num">{{ encoderName }}</dd>
+            </div>
+            <div v-if="encoderFallbackReason">
+              <dt>编码回退</dt>
+              <dd>{{ encoderFallbackReason }}</dd>
             </div>
             <div>
               <dt>本机解码器</dt>

@@ -2,6 +2,8 @@
 
 Status: implemented
 
+另一台 Windows 的 8Mbps/30fps 录像触发了[服务预算与 MF 回读修复](2026-12-09-windows-media-budget.md)：它补足内部服务队列的控制活性和预算传递，本篇的 QSV、DXGI 和 viewport 决定继续有效。
+
 ## Problem
 
 用户在持续操作 Windows 被控端时遇到短暂黑屏，界面同时出现“画面代次已变化”和“桌面切换中，正在恢复画面”，并报告混合 TCP+UDP 的帧率低于纯 TCP。

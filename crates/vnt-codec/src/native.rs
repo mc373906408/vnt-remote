@@ -69,6 +69,7 @@ pub struct NativeEncoder {
     quality: QualityTier,
     keyframe: bool,
     attempted_source: usize,
+    stream_restarted: bool,
 }
 // All calls are serialized by the host encoder worker. The native device
 // context uses ID3D11Multithread protection when shared with capture.
@@ -134,6 +135,7 @@ impl NativeEncoder {
             quality,
             keyframe: true,
             attempted_source: device as usize,
+            stream_restarted: false,
         })
     }
     fn device(&self) -> *mut c_void {
@@ -226,6 +228,9 @@ impl VideoEncoder for NativeEncoder {
             quality_tiers: true,
         }
     }
+    fn take_stream_restart(&mut self) -> bool {
+        std::mem::take(&mut self.stream_restarted)
+    }
     fn configure(&mut self, params: &EncodeParams) -> Result<(), EncodeError> {
         self.reconfigure(params, self.quality).map(|_| ())
     }
@@ -281,8 +286,13 @@ impl VideoEncoder for NativeEncoder {
         if device != self.device() && self.attempted_source != device as usize {
             self.attempted_source = device as usize;
             match Self::new(self.codec, &self.params, self.quality, device) {
-                Ok(mut replacement)=>{replacement.attempted_source=device as usize;*self=replacement;},
-                Err(error)=>log::warn!("Capture adapter encoder unavailable ({error}); probing synchronized shared D3D11 transfer"),
+                Ok(mut replacement) => {
+                    replacement.stream_restarted = true;
+                    *self = replacement;
+                }
+                Err(error) => log::warn!(
+                    "Capture adapter encoder unavailable ({error}); probing synchronized shared D3D11 transfer"
+                ),
             }
         }
         self.submit(
@@ -316,102 +326,286 @@ impl VideoEncoder for NativeEncoder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Native,
+    Mf,
+    Software,
+}
+
+struct ActiveEncoder {
+    backend: Backend,
+    encoder: Box<dyn VideoEncoder>,
+}
+
+type OpenedEncoder = (Box<dyn VideoEncoder>, bool);
+
+fn open_backend(
+    backend: Backend,
+    codec: vnt_proto::Codec,
+    params: &EncodeParams,
+    quality: QualityTier,
+) -> Result<OpenedEncoder, EncodeError> {
+    open_backend_for_source(backend, codec, params, quality, std::ptr::null_mut())
+}
+
+fn open_backend_for_source(
+    backend: Backend,
+    codec: vnt_proto::Codec,
+    params: &EncodeParams,
+    quality: QualityTier,
+    source: *mut c_void,
+) -> Result<OpenedEncoder, EncodeError> {
+    let mut encoder: Box<dyn VideoEncoder> = match backend {
+        Backend::Native => {
+            let encoder = match NativeEncoder::new(codec, params, quality, source) {
+                Err(error) if !source.is_null() => {
+                    log::warn!(
+                        "Capture adapter encoder unavailable ({error}); trying default adapter"
+                    );
+                    let mut encoder =
+                        NativeEncoder::new(codec, params, quality, std::ptr::null_mut())?;
+                    encoder.attempted_source = source as usize;
+                    encoder
+                }
+                result => result?,
+            };
+            log::info!(
+                "Native encoder selected: {} ({})",
+                encoder.name,
+                encoder.identity
+            );
+            return Ok((Box::new(encoder), true));
+        }
+        Backend::Mf => Box::new(mf::MfEncoder::new(codec)?),
+        Backend::Software => super::create_encoder(codec, false)?,
+    };
+    encoder.reconfigure(params, quality)?;
+    Ok((encoder, false))
+}
+
 pub struct WindowsEncoder {
     codec: vnt_proto::Codec,
-    active: Box<dyn VideoEncoder>,
-    native_attempted: bool,
-    native_active: bool,
+    active: Option<ActiveEncoder>,
     params: Option<EncodeParams>,
     quality: QualityTier,
     attempted_capture: usize,
+    stream_restarted: bool,
 }
 impl WindowsEncoder {
-    pub fn new(codec: vnt_proto::Codec) -> Result<Self, EncodeError> {
-        Ok(Self {
+    pub fn new(codec: vnt_proto::Codec) -> Self {
+        Self {
             codec,
-            active: fallback(codec, true)?,
-            native_attempted: false,
-            native_active: false,
+            active: None,
             params: None,
             quality: QualityTier::Speed,
             attempted_capture: 0,
-        })
+            stream_restarted: false,
+        }
     }
-    fn recover(&mut self) -> Result<(), EncodeError> {
-        let params = self.params.ok_or(EncodeError::Unsupported)?;
-        // Build and configure before dropping the previous usable instance.
-        for hardware in [true, false] {
-            if let Ok(mut replacement) = fallback(self.codec, hardware) {
-                if replacement.configure(&params).is_ok() {
-                    log::warn!(
-                        "Native vendor encode unavailable; same-codec fallback: {}",
-                        replacement.name()
-                    );
-                    self.active = replacement;
-                    self.native_active = false;
-                    return self.active.force_keyframe();
+
+    fn native_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.backend == Backend::Native)
+    }
+
+    fn encoder_mut(&mut self) -> Result<&mut (dyn VideoEncoder + '_), EncodeError> {
+        match self.active.as_mut() {
+            Some(active) => Ok(active.encoder.as_mut()),
+            None => Err(EncodeError::Encode("编码器尚未配置".into())),
+        }
+    }
+
+    fn select_with(
+        &mut self,
+        params: &EncodeParams,
+        quality: QualityTier,
+        native: bool,
+        open: &mut impl FnMut(
+            Backend,
+            vnt_proto::Codec,
+            &EncodeParams,
+            QualityTier,
+        ) -> Result<OpenedEncoder, EncodeError>,
+    ) -> Result<ReconfigureResult, EncodeError> {
+        params.validate()?;
+        let mut failure = EncodeError::Unsupported;
+        for backend in [Backend::Native, Backend::Mf, Backend::Software] {
+            if backend == Backend::Native && !native {
+                continue;
+            }
+            // Only the native path implements the negotiated HDR/4:4:4 formats.
+            // Let the host announce a format downgrade instead of changing pixels here.
+            if backend != Backend::Native && (params.hdr || params.full_chroma) {
+                break;
+            }
+            match open(backend, self.codec, params, quality).and_then(|(mut encoder, result)| {
+                encoder.force_keyframe()?;
+                Ok((encoder, result))
+            }) {
+                Ok((encoder, quality_applied)) => {
+                    if backend != Backend::Native {
+                        log::warn!("原生硬件编码不可用，使用兼容编码: {}", encoder.name());
+                    }
+                    // Prepare completely before replacing the last working instance.
+                    self.active = Some(ActiveEncoder { backend, encoder });
+                    self.params = Some(*params);
+                    self.quality = quality;
+                    return Ok(ReconfigureResult::Rebuilt { quality_applied });
+                }
+                Err(error) => {
+                    log::warn!("{backend:?} encoder unavailable: {error}");
+                    failure = error;
                 }
             }
         }
-        Err(EncodeError::Unsupported)
+        Err(failure)
     }
-}
-fn fallback(codec: vnt_proto::Codec, hardware: bool) -> Result<Box<dyn VideoEncoder>, EncodeError> {
-    if hardware {
-        if let Ok(encoder) = mf::MfEncoder::new(codec) {
-            return Ok(Box::new(encoder));
+
+    fn reconfigure_with(
+        &mut self,
+        params: &EncodeParams,
+        quality: QualityTier,
+        open: &mut impl FnMut(
+            Backend,
+            vnt_proto::Codec,
+            &EncodeParams,
+            QualityTier,
+        ) -> Result<OpenedEncoder, EncodeError>,
+    ) -> Result<ReconfigureResult, EncodeError> {
+        params.validate()?;
+        let Some(active) = &mut self.active else {
+            return self.select_with(params, quality, true, open);
+        };
+        match active.encoder.reconfigure(params, quality) {
+            Ok(result) => {
+                self.params = Some(*params);
+                self.quality = quality;
+                Ok(result)
+            }
+            Err(original_error) => {
+                if params.hdr || params.full_chroma {
+                    return Err(original_error);
+                }
+                let current = active.backend;
+                let candidates: &[Backend] = match current {
+                    Backend::Native => &[Backend::Mf, Backend::Software],
+                    Backend::Mf => &[Backend::Software],
+                    Backend::Software => &[],
+                };
+                for &backend in candidates {
+                    let replacement = open(backend, self.codec, params, quality).and_then(
+                        |(mut encoder, result)| {
+                            encoder.force_keyframe()?;
+                            Ok((encoder, result))
+                        },
+                    );
+                    match replacement {
+                        Ok((encoder, quality_applied)) => {
+                            log::warn!(
+                                "{current:?} encoder reconfiguration failed ({original_error}); using compatibility encoder {}",
+                                encoder.name()
+                            );
+                            self.active = Some(ActiveEncoder { backend, encoder });
+                            self.params = Some(*params);
+                            self.quality = quality;
+                            self.stream_restarted = false;
+                            return Ok(ReconfigureResult::Rebuilt { quality_applied });
+                        }
+                        Err(error) => {
+                            log::warn!("{backend:?} encoder unavailable: {error}");
+                        }
+                    }
+                }
+                Err(original_error)
+            }
         }
     }
-    super::create_encoder(codec, false)
+
+    fn recover_with(
+        &mut self,
+        open: &mut impl FnMut(
+            Backend,
+            vnt_proto::Codec,
+            &EncodeParams,
+            QualityTier,
+        ) -> Result<OpenedEncoder, EncodeError>,
+    ) -> Result<(), EncodeError> {
+        let params = self.params.ok_or(EncodeError::Unsupported)?;
+        self.select_with(&params, self.quality, false, open)?;
+        self.stream_restarted = true;
+        Ok(())
+    }
 }
 impl VideoEncoder for WindowsEncoder {
     fn last_stages(&self) -> Option<EncodeStages> {
-        self.active.last_stages()
+        self.active.as_ref().and_then(|a| a.encoder.last_stages())
     }
     fn codec(&self) -> vnt_proto::Codec {
         self.codec
     }
     fn is_hardware(&self) -> bool {
-        self.active.is_hardware()
+        self.active.as_ref().is_none_or(|a| a.encoder.is_hardware())
     }
     fn name(&self) -> &str {
-        self.active.name()
+        self.active
+            .as_ref()
+            .map_or("Windows 硬件编码（等待配置）", |a| {
+                a.encoder.name()
+            })
+    }
+    fn fallback_reason(&self) -> &str {
+        match self.active.as_ref().map(|a| a.backend) {
+            Some(Backend::Mf) => "原生硬件编码不可用，正在使用 Media Foundation 兼容编码",
+            Some(Backend::Software) => "原生硬件编码和 MF 不可用，已回退同格式软件编码",
+            _ => "",
+        }
+    }
+    fn take_stream_restart(&mut self) -> bool {
+        let restarted = std::mem::take(&mut self.stream_restarted);
+        let inner_restarted = self
+            .active
+            .as_mut()
+            .is_some_and(|active| active.encoder.take_stream_restart());
+        restarted || inner_restarted
     }
     fn runtime_capabilities(&self) -> RuntimeCapabilities {
-        self.active.runtime_capabilities()
+        self.active
+            .as_ref()
+            .map_or_else(RuntimeCapabilities::default, |a| {
+                a.encoder.runtime_capabilities()
+            })
     }
     fn configure(&mut self, params: &EncodeParams) -> Result<(), EncodeError> {
         self.reconfigure(params, self.quality).map(|_| ())
+    }
+    fn configure_for_source(
+        &mut self,
+        params: &EncodeParams,
+        frame: &screencap::NativeFrame,
+    ) -> Result<(), EncodeError> {
+        if self.active.is_some() {
+            return self.configure(params);
+        }
+        let source = unsafe { vnt_texture_device(frame.texture_ptr()) };
+        self.select_with(
+            params,
+            self.quality,
+            true,
+            &mut |backend, codec, params, quality| {
+                open_backend_for_source(backend, codec, params, quality, source)
+            },
+        )?;
+        self.attempted_capture = source as usize;
+        Ok(())
     }
     fn reconfigure(
         &mut self,
         params: &EncodeParams,
         quality: QualityTier,
     ) -> Result<ReconfigureResult, EncodeError> {
-        if !self.native_attempted {
-            self.native_attempted = true;
-            match NativeEncoder::new(self.codec, params, quality, std::ptr::null_mut()) {
-                Ok(encoder) => {
-                    log::info!(
-                        "Native encoder selected: {} ({})",
-                        encoder.name,
-                        encoder.identity
-                    );
-                    self.active = Box::new(encoder);
-                    self.native_active = true;
-                    self.params = Some(*params);
-                    self.quality = quality;
-                    return Ok(ReconfigureResult::Rebuilt {
-                        quality_applied: true,
-                    });
-                }
-                Err(error) => log::warn!("Native encoder unavailable on default adapter: {error}"),
-            }
-        }
-        let result = self.active.reconfigure(params, quality)?;
-        self.params = Some(*params);
-        self.quality = quality;
-        Ok(result)
+        self.reconfigure_with(params, quality, &mut open_backend)
     }
     fn encode_native(
         &mut self,
@@ -429,7 +623,7 @@ impl VideoEncoder for WindowsEncoder {
         out: &mut Vec<EncodedPacket>,
     ) -> Result<bool, EncodeError> {
         let device = unsafe { vnt_texture_device(frame.texture_ptr()) };
-        if !self.native_active && self.attempted_capture != device as usize {
+        if !self.native_active() && self.attempted_capture != device as usize {
             self.attempted_capture = device as usize;
             if let Some(params) = self.params {
                 match NativeEncoder::new(self.codec, &params, self.quality, device) {
@@ -439,36 +633,40 @@ impl VideoEncoder for WindowsEncoder {
                             encoder.name,
                             encoder.identity
                         );
-                        self.active = Box::new(encoder);
-                        self.native_active = true;
+                        self.active = Some(ActiveEncoder {
+                            backend: Backend::Native,
+                            encoder: Box::new(encoder),
+                        });
+                        self.stream_restarted = true;
                     }
                     Err(error) => log::warn!(
                         "Capture adapter GPU encoder unavailable: {error}; using {}",
-                        self.active.name()
+                        self.name()
                     ),
                 }
             }
         }
-        let result = if self.native_active {
-            self.active.encode_native_region(frame, crop, pts, out)
+        let result = if self.native_active() {
+            self.encoder_mut()?
+                .encode_native_region(frame, crop, pts, out)
         } else if crop == [0, 0, frame.width, frame.height]
             && self
                 .params
                 .is_some_and(|p| p.width == frame.width && p.height == frame.height)
         {
-            self.active.encode_native(frame, pts, out)
+            self.encoder_mut()?.encode_native(frame, pts, out)
         } else {
             Ok(false)
         };
         match result {
             Err(error)
-                if self.native_active && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
+                if self.native_active() && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
             {
                 self.attempted_capture = device as usize;
                 log::warn!(
                     "Vendor/shared GPU path failed: {error}; explicit CPU readback fallback"
                 );
-                self.recover()?;
+                self.recover_with(&mut open_backend)?;
                 Ok(false)
             }
             other => other,
@@ -480,19 +678,22 @@ impl VideoEncoder for WindowsEncoder {
         pts: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
-        match self.active.encode(pixels, pts, out) {
+        match self.encoder_mut()?.encode(pixels, pts, out) {
             Err(error)
-                if self.native_active && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
+                if self.native_active() && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
             {
                 log::warn!("Vendor encode failed: {error}");
-                self.recover()?;
-                self.active.encode(pixels, pts, out)
+                self.recover_with(&mut open_backend)?;
+                self.encoder_mut()?.encode(pixels, pts, out)
             }
             other => other,
         }
     }
     fn force_keyframe(&mut self) -> Result<(), EncodeError> {
-        self.active.force_keyframe()
+        if let Some(active) = &mut self.active {
+            active.encoder.force_keyframe()?;
+        }
+        Ok(())
     }
 }
 
@@ -552,6 +753,235 @@ pub fn probe_caps() -> Vec<EncoderCap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeEncoder {
+        backend: Backend,
+        fail_reconfigure: bool,
+        keyframe: bool,
+    }
+
+    impl VideoEncoder for FakeEncoder {
+        fn codec(&self) -> vnt_proto::Codec {
+            vnt_proto::Codec::Hevc
+        }
+
+        fn is_hardware(&self) -> bool {
+            self.backend != Backend::Software
+        }
+
+        fn name(&self) -> &str {
+            match self.backend {
+                Backend::Native => "NVENC test",
+                Backend::Mf => "MF test",
+                Backend::Software => "software test",
+            }
+        }
+
+        fn configure(&mut self, _params: &EncodeParams) -> Result<(), EncodeError> {
+            Ok(())
+        }
+
+        fn reconfigure(
+            &mut self,
+            _params: &EncodeParams,
+            _quality: QualityTier,
+        ) -> Result<ReconfigureResult, EncodeError> {
+            if self.fail_reconfigure {
+                Err(EncodeError::Unsupported)
+            } else {
+                Ok(ReconfigureResult::Applied)
+            }
+        }
+
+        fn encode(
+            &mut self,
+            _pixels: &[u8],
+            pts_ms: u64,
+            out: &mut Vec<EncodedPacket>,
+        ) -> Result<(), EncodeError> {
+            out.push(EncodedPacket {
+                data: vec![1],
+                pts_ms,
+                keyframe: std::mem::take(&mut self.keyframe),
+                encode_end_us: None,
+            });
+            Ok(())
+        }
+
+        fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+            self.keyframe = true;
+            Ok(())
+        }
+    }
+
+    fn fake_open(backend: Backend) -> OpenedEncoder {
+        (
+            Box::new(FakeEncoder {
+                backend,
+                fail_reconfigure: false,
+                keyframe: false,
+            }),
+            backend == Backend::Native,
+        )
+    }
+
+    #[test]
+    fn native_success_never_constructs_mf() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let params = EncodeParams::new(1280, 720, 30, 8000);
+        let mut calls = Vec::new();
+        let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
+            calls.push(backend);
+            Ok(fake_open(backend))
+        };
+        encoder
+            .select_with(&params, QualityTier::Speed, true, &mut open)
+            .unwrap();
+        drop(open);
+        assert_eq!(calls, [Backend::Native]);
+        assert_eq!(encoder.name(), "NVENC test");
+        assert!(encoder.fallback_reason().is_empty());
+    }
+
+    #[test]
+    fn unavailable_native_uses_mf_before_software() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let params = EncodeParams::new(1280, 720, 30, 8000);
+        let mut calls = Vec::new();
+        let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
+            calls.push(backend);
+            if backend == Backend::Native {
+                Err(EncodeError::Unsupported)
+            } else {
+                Ok(fake_open(backend))
+            }
+        };
+        encoder
+            .select_with(&params, QualityTier::Speed, true, &mut open)
+            .unwrap();
+        drop(open);
+        assert_eq!(calls, [Backend::Native, Backend::Mf]);
+        assert_eq!(encoder.name(), "MF test");
+        assert!(!encoder.fallback_reason().is_empty());
+    }
+
+    #[test]
+    fn failed_mf_fallback_reaches_same_codec_software() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let params = EncodeParams::new(1280, 720, 30, 8000);
+        let mut calls = Vec::new();
+        let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
+            calls.push(backend);
+            if backend == Backend::Native || backend == Backend::Mf {
+                Err(EncodeError::Unsupported)
+            } else {
+                Ok(fake_open(backend))
+            }
+        };
+        encoder
+            .select_with(&params, QualityTier::Speed, true, &mut open)
+            .unwrap();
+        drop(open);
+        assert_eq!(calls, [Backend::Native, Backend::Mf, Backend::Software]);
+        assert_eq!(encoder.name(), "software test");
+        assert!(encoder.fallback_reason().contains("软件编码"));
+    }
+
+    #[test]
+    fn runtime_native_reconfigure_failure_falls_back_after_compatibility_check() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut old_params = EncodeParams::new(1280, 720, 30, 8000);
+        encoder.params = Some(old_params);
+        encoder.active = Some(ActiveEncoder {
+            backend: Backend::Native,
+            encoder: Box::new(FakeEncoder {
+                backend: Backend::Native,
+                fail_reconfigure: true,
+                keyframe: false,
+            }),
+        });
+        old_params.bitrate_kbps = 6000;
+        let mut calls = Vec::new();
+        let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
+            calls.push(backend);
+            if backend == Backend::Mf {
+                Err(EncodeError::Unsupported)
+            } else {
+                Ok(fake_open(backend))
+            }
+        };
+        assert_eq!(
+            encoder
+                .reconfigure_with(&old_params, QualityTier::Speed, &mut open)
+                .unwrap(),
+            ReconfigureResult::Rebuilt {
+                quality_applied: false,
+            },
+        );
+        drop(open);
+        assert_eq!(calls, [Backend::Mf, Backend::Software]);
+        assert_eq!(encoder.name(), "software test");
+        assert_eq!(encoder.params, Some(old_params));
+        assert!(!encoder.take_stream_restart());
+    }
+
+    #[test]
+    fn recovery_during_encode_marks_a_new_stream_and_forces_a_keyframe() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let params = EncodeParams::new(1280, 720, 30, 8000);
+        let mut open = |backend: Backend, _, _: &EncodeParams, _| Ok(fake_open(backend));
+        encoder
+            .reconfigure_with(&params, QualityTier::Speed, &mut open)
+            .unwrap();
+        assert!(!encoder.take_stream_restart());
+        encoder.recover_with(&mut open).unwrap();
+        let mut packets = Vec::new();
+        encoder.encode(&[], 33, &mut packets).unwrap();
+        assert_eq!(encoder.name(), "MF test");
+        assert!(encoder.take_stream_restart());
+        assert!(!encoder.take_stream_restart());
+        assert!(packets[0].keyframe);
+    }
+
+    #[test]
+    fn hdr_native_failure_never_downgrades_through_mf() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let mut params = EncodeParams::new(1280, 720, 30, 8000);
+        params.hdr = true;
+        let mut calls = Vec::new();
+        let mut open = |backend: Backend, _: vnt_proto::Codec, _: &EncodeParams, _: QualityTier| {
+            calls.push(backend);
+            Err(EncodeError::Unsupported)
+        };
+        assert!(encoder
+            .select_with(&params, QualityTier::Speed, true, &mut open)
+            .is_err());
+        drop(open);
+        assert_eq!(calls, [Backend::Native]);
+        assert!(encoder.active.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an installed Windows NVENC, QSV, or AMF driver"]
+    fn windows_encoder_initializes_and_encodes_with_native_backend() {
+        let mut encoder = WindowsEncoder::new(vnt_proto::Codec::Hevc);
+        let params = EncodeParams::new(1920, 1080, 30, 8000);
+        encoder.configure(&params).unwrap();
+        assert_eq!(
+            encoder.active.as_ref().map(|a| a.backend),
+            Some(Backend::Native)
+        );
+        eprintln!("hardware backend selected: {}", encoder.name());
+        assert!(encoder.fallback_reason().is_empty());
+
+        let pixels = vec![128; params.width as usize * params.height as usize * 4];
+        let mut packets = Vec::new();
+        encoder.encode(&pixels, 0, &mut packets).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].keyframe);
+        assert!(!packets[0].data.is_empty());
+    }
+
     #[test]
     #[ignore = "requires the installed Intel/NVIDIA/AMD driver and GPU"]
     fn native_vendor_samples_and_checked_bitrate_reset() {

@@ -2,6 +2,8 @@
 
 Status: implemented
 
+Windows 服务预算转发、满媒体队列时的控制派发与 MF 码率回读由[低码率修复](../bug-fix/2026-12-09-windows-media-budget.md)补足；联合预算和外部反馈信任边界保持原义。
+
 Windows 混合模式的发送队列恢复唤醒由[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)补足；本篇的连接预算与公平准入约束继续有效。
 
 Mac 会话就绪和输入路径中的系统查询由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)收窄；本篇的网络状态、输入租约和拥塞控制保持原义。

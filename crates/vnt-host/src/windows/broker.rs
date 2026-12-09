@@ -44,6 +44,33 @@ struct Worker {
     channel: AgentChannel,
     metadata: Metadata,
 }
+
+// This dispatch runs only in the authenticated in-process screen worker.
+// Network clients enter serve_screens, which owns transport estimates.
+#[derive(Default)]
+struct MediaControl {
+    video_kbps: Option<u32>,
+}
+impl MediaControl {
+    fn accept(&mut self, message: &ControlMessage) -> bool {
+        match message {
+            ControlMessage::TransportEstimate(estimate) => {
+                self.video_kbps = Some(estimate.video_kbps);
+                true
+            }
+            ControlMessage::InputEvent(_)
+            | ControlMessage::RequestKeyframe
+            | ControlMessage::LinkFeedback(_) => true,
+            _ => false,
+        }
+    }
+
+    fn restored_budget(&self) -> Option<ControlMessage> {
+        self.video_kbps.map(|video_kbps| {
+            ControlMessage::TransportEstimate(pb::TransportEstimate { video_kbps })
+        })
+    }
+}
 #[derive(Clone)]
 struct Binding {
     input_moves: Option<tokio::sync::watch::Sender<Option<pb::ScreenPacket>>>,
@@ -1196,6 +1223,7 @@ async fn session(
     send(&mut remote, &ControlMessage::Welcome(welcome)).await?;
     let mut desktop_events = first.desktop.clone();
     let mut media = Some(first);
+    let mut media_control = MediaControl::default();
     let mut user: Option<Worker> = None;
     let mut audio_user: Option<Worker> = None;
     let mut audio_retry = std::time::Instant::now() - Duration::from_secs(3);
@@ -1240,6 +1268,7 @@ async fn session(
     };
     let mut udp_video = (transport != vnt_proto::Transport::Tcp)
         .then(|| VideoSender::with_repair(udp.clone(), id, fec.clone(), video_repair.clone()));
+    let mut pending_video: Option<video::PendingVideo> = None;
     let start = std::time::Instant::now();
     let mut last_activity = std::time::Instant::now();
     let mut last_video_stats = std::time::Instant::now();
@@ -1258,6 +1287,7 @@ async fn session(
     .await?;
     loop {
         let video_capacity = udp_video.as_ref().map(VideoSender::capacity_waiter);
+        let video_pending = pending_video.is_some();
         tokio::select! {
             _=cancel.cancelled()=>{
                 let _ = send(
@@ -1418,9 +1448,7 @@ async fn session(
                         }
                     }
                     ControlMessage::InputEvent(_) if !cfg.allow_control => {}
-                    msg @ (ControlMessage::InputEvent(_)
-                    | ControlMessage::RequestKeyframe
-                    | ControlMessage::LinkFeedback(_)) => {
+                    msg if media_control.accept(&msg) => {
                         if let ControlMessage::LinkFeedback(report)=&msg {if let Some(fec)=&fec{fec.feedback(report);}}
                         if let Some(w) = media.as_mut() {
                             if ready && matches!(msg, ControlMessage::InputEvent(_)) && !input_received {
@@ -1450,8 +1478,13 @@ async fn session(
                     _ => {}
                 }
             },
+            sent=async { pending_video.as_mut().unwrap().await }, if video_pending => {
+                sent.context("转发采集视频失败")?;
+                pending_video = None;
+            },
             received=async{
                 receive_agent(&mut media.as_mut().unwrap().channel, &mut desktop_events, async {
+                    if video_pending { std::future::pending::<()>().await; }
                     if let Some(ready) = video_capacity { ready.await?; }
                     Ok(())
                 }, region.is_none()).await
@@ -1466,6 +1499,7 @@ async fn session(
                                     continue;
                                 };
                                 if changed {
+                                    pending_video = None;
                                     desktop_switch_started = std::time::Instant::now();
                                     generation = generation.wrapping_add(1).max(1);
                                     file_epoch.store(generation, std::sync::atomic::Ordering::Release);
@@ -1532,7 +1566,11 @@ async fn session(
                 };
                 match received {
                     Ok(Some(ControlMessage::VideoFrame(mut frame))) => {
-                        if let Some(d) = &mut frame.dependencies { video_epoch.map(generation as u64, d); }
+                        if let Some(dependencies) = &mut frame.dependencies {
+                            if !video_epoch.map(generation as u64, dependencies) {
+                                continue;
+                            }
+                        }
                         if udp_config_pending { continue; }
                         if transport != vnt_proto::Transport::Tcp && frame.dependencies.is_none() && !video_recovery.accepts(frame.keyframe) {
                             continue;
@@ -1551,7 +1589,7 @@ async fn session(
                                 elapsed_ms=desktop_switch_started.elapsed().as_millis(), "新桌面首个关键帧恢复");
                         }
                         if transport == vnt_proto::Transport::Tcp {
-                            remote.send_owned(ControlMessage::VideoFrame(frame)).await?;
+                            pending_video = Some(video::forward_video(&remote, frame));
                         } else if let Some(addr) = *target.read().await {
                             let frame_seq = seq;
                             seq = seq.wrapping_add(1);
@@ -1667,6 +1705,9 @@ async fn session(
                         if video_closed {send(&mut w.channel,&ControlMessage::StopVideo(pb::StopVideo{acknowledged:false})).await?;}
                         let synchronized = async {
                             send(&mut w.channel, &ControlMessage::ScreenThrottle(pb::ScreenThrottle { background })).await?;
+                            if let Some(budget) = media_control.restored_budget() {
+                                send(&mut w.channel, &budget).await?;
+                            }
                             send(&mut w.channel, &ControlMessage::RequestKeyframe).await
                         }.await;
                         if let Err(error) = synchronized {
@@ -1674,6 +1715,9 @@ async fn session(
                             tracing::warn!("新桌面代理尚未就绪，将重试：{error}");
                             continue;
                         }
+                        // A retained send belongs to the previous agent. It must
+                        // never complete after the replacement configuration.
+                        pending_video = None;
                         if let Some(sender) = udp_video.as_mut() {
                             sender.reset(udp.clone(), id).await;
                             video_recovery.dropped();
@@ -1795,6 +1839,7 @@ async fn session(
                         }
                     }
                     if ready || media.is_some() {
+                        pending_video = None;
                         media_retry.reset(std::time::Instant::now());
                         if let Some(t) = recovery.user.take() {
                             t.abort();
@@ -2051,6 +2096,197 @@ fn serve_screens(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_full_media_lane_does_not_delay_input_control_or_drop_encoded_references() {
+        let (host, mut client) = vnt_net::session::local_pair();
+        let mut writer = host.fork_writer().unwrap();
+        for pts_ms in [1, 2] {
+            writer
+                .send_owned(ControlMessage::VideoFrame(pb::VideoFrame {
+                    pts_ms,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        }
+        let mut pending = video::forward_video(
+            &host,
+            pb::VideoFrame {
+                pts_ms: 3,
+                ..Default::default()
+            },
+        );
+        let mut host = host;
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("full media lane accepted a frame: {result:?}"),
+            result = client.send(&ControlMessage::Ping(pb::Ping { timestamp_ms: 42 })) => result.unwrap(),
+        }
+        let received = tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::select! {
+                biased;
+                result = &mut pending => panic!("media advanced without a consumer: {result:?}"),
+                message = host.recv() => message.unwrap().unwrap(),
+            }
+        })
+        .await
+        .expect("media backpressure blocked the service control loop");
+        assert!(matches!(received, ControlMessage::Ping(p) if p.timestamp_ms == 42));
+        for pts in [1, 2] {
+            assert!(
+                matches!(client.recv().await.unwrap(), Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == pts)
+            );
+        }
+        pending.await.unwrap();
+        assert!(
+            matches!(client.recv().await.unwrap(), Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == 3)
+        );
+
+        // A real desktop change cancels the pending old-generation frame.
+        for pts_ms in [4, 5] {
+            writer
+                .send_owned(ControlMessage::VideoFrame(pb::VideoFrame {
+                    pts_ms,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        }
+        let mut stale = video::forward_video(
+            &host,
+            pb::VideoFrame {
+                pts_ms: 6,
+                ..Default::default()
+            },
+        );
+        tokio::select! {
+            biased;
+            result = &mut stale => panic!("full queue unexpectedly drained: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(stale);
+        for pts in [4, 5] {
+            assert!(
+                matches!(client.recv().await.unwrap(), Some(ControlMessage::VideoFrame(frame)) if frame.pts_ms == pts)
+            );
+        }
+        writer
+            .send_owned(ControlMessage::Ping(pb::Ping { timestamp_ms: 7 }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.recv().await.unwrap(),
+            Some(ControlMessage::Ping(_))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), client.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn media_recovery_restores_only_the_latest_connection_budget() {
+        let mut control = MediaControl::default();
+        assert!(control.restored_budget().is_none());
+        for video_kbps in [6006, 4500, 3000] {
+            assert!(
+                control.accept(&ControlMessage::TransportEstimate(pb::TransportEstimate {
+                    video_kbps,
+                }))
+            );
+        }
+        assert!(control.accept(&ControlMessage::RequestKeyframe));
+        assert!(!control.accept(&ControlMessage::SendSas));
+        assert!(
+            matches!(control.restored_budget(), Some(ControlMessage::TransportEstimate(estimate)) if estimate.video_kbps == 3000)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_transport_budget_reaches_the_encoder_through_the_service_relay() {
+        let host = Arc::new(crate::server::AgentHost::new(crate::server::ServerConfig {
+            password: "budget-relay-test".into(),
+            port: 0,
+            monitor_index: 0,
+            region: None,
+            fps: 30,
+            bitrate_kbps: 8000,
+            hardware_encode: false,
+            audio: false,
+            view_only: true,
+            synthetic: true,
+            clipboard: crate::clipboard::ClipboardService::with_writer(Arc::new(|_, _| {})),
+        }));
+        let name = format!(
+            r"\\.\pipe\VntRemote.BudgetRelayTest.{}",
+            native::random().unwrap()
+        );
+        let pipe = native::pipe(&name, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;BU)", true).unwrap();
+        let connecting = tokio::spawn(async move { native::connect(&name).await.unwrap() });
+        pipe.connect().await.unwrap();
+        let mut relay = ControlChannel::new(connecting.await.unwrap());
+        let serving = tokio::spawn(async move { host.serve(pipe).await });
+        relay
+            .send(&ControlMessage::Hello(pb::Hello {
+                system: vnt_proto::system::local() as i32,
+                color_depth: 24,
+                desktop_effects: Some(Default::default()),
+                capabilities: vnt_proto::platform_capabilities(),
+                proto_ver: vnt_proto::PROTO_VER,
+                codecs: vec![pb::Codec::H264 as i32],
+                fps: 30,
+                bitrate_kbps: 8000,
+                transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        vnt_net::auth::respond(&mut relay, "budget-relay-test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            relay.recv().await.unwrap(),
+            Some(ControlMessage::Welcome(_))
+        ));
+
+        // Reuse the service's control dispatch, not a direct agent-only send.
+        // The outer screen router computes this payload share from its wire budget.
+        let message = ControlMessage::TransportEstimate(pb::TransportEstimate { video_kbps: 3000 });
+        let mut control = MediaControl::default();
+        if control.accept(&message) {
+            relay.send(&message).await.unwrap();
+        }
+        let applied = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match relay.recv().await.unwrap().unwrap() {
+                    ControlMessage::StatsReport(stats) if stats.applied_bitrate_kbps == 3000 => {
+                        assert_eq!(stats.target_fps, 30);
+                        assert_eq!(stats.applied_fps, 30);
+                        break;
+                    }
+                    ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        relay
+            .send(&ControlMessage::SessionEnd(pb::SessionEnd {
+                reason: "done".into(),
+            }))
+            .await
+            .unwrap();
+        drop(relay);
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        applied.expect("service relay discarded the connection scheduler's encoder budget");
+    }
+
     #[test]
     fn pooled_capture_is_bound_to_device_name_across_monitor_reordering() {
         use crate::config::{AppConfig, CaptureTarget};

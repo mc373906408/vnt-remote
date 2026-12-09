@@ -797,9 +797,14 @@ mod tests {
             applied_fps: 30,
             applied_bitrate_kbps: 8000,
             loss_permille: Some(0),
+            encoder: Some(pb::EncoderStatus {
+                name: "MF HEVC".into(),
+                hardware: true,
+                fallback_reason: "原生硬件编码不可用".into(),
+            }),
             ..Default::default()
         };
-        let frame = ControlMessage::StatsReport(stats).encode_frame();
+        let frame = ControlMessage::StatsReport(stats.clone()).encode_frame();
         let decoded = decode_message(MessageType::StatsReport, &frame[5..]).unwrap();
         assert!(matches!(decoded, ControlMessage::StatsReport(value) if value == stats));
     }
