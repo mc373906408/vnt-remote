@@ -93,8 +93,14 @@ jobs:
           if ($env:RELEASE_REPOSITORY -ne '${{ github.repository }}' -and !$env:RELEASE_TOKEN) {
             throw 'Publishing to another repository requires a RELEASE_TOKEN secret with contents write access to that repository.'
           }
-      - name: Install Inno Setup
-        run: choco install innosetup --version=6.4.3 --yes --no-progress
+      - name: Ensure Inno Setup compiler is available
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Build Inno Setup installer and updater
         run: npm run build:installed
       - name: Sign Inno Setup updater and publish update manifest
