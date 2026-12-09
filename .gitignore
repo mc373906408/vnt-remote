@@ -44,4 +44,3 @@ Thumbs.db
 # Generated Windows service sidecar
 /src-tauri/binaries/
 /src-tauri/native-runtime/
-/src-tauri/tauri.release.conf.json

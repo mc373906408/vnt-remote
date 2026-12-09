@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 export function appendDownloadTable(release, androidRelease) {
   const platforms = [
-    ['Windows', 'x64', '安装版', /_x64-setup\.exe$/i],
+    ['Windows', 'x64', '安装版', /-windows-x64-setup\.exe$/i],
     ['Windows', 'x64', '免安装版', /-windows-x64-portable\.zip$/i],
     ['macOS 14+', 'Apple Silicon (arm64)', '免安装版', /-macos-arm64-portable\.app\.zip$/i],
   ];

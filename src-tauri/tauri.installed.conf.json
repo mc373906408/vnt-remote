@@ -6,9 +6,8 @@
     "beforeBuildCommand": "python scripts/build-video-deps.py && node scripts/stage-video-runtime.mjs && npm run build && node scripts/build-service.mjs"
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis"],
-    "externalBin": ["binaries/vnt-service"],
-    "resources": { "native-runtime/*.dll": ".", "native-runtime/licenses/": "licenses/" }
+    "active": false,
+    "targets": [],
+    "externalBin": []
   }
 }

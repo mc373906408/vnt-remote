@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 
 const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'));
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -24,19 +24,3 @@ if (!process.env.TAURI_SIGNING_PRIVATE_KEY || !process.env.TAURI_SIGNING_PRIVATE
     'Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets',
   );
 }
-// Keep ordinary local builds unsigned; release builds must produce signed updater artifacts.
-writeFileSync(
-  'src-tauri/tauri.release.conf.json',
-  JSON.stringify(
-    {
-      bundle: { createUpdaterArtifacts: true },
-      plugins: {
-        updater: {
-          endpoints: [`https://github.com/${repository}/releases/latest/download/latest.json`],
-        },
-      },
-    },
-    null,
-    2,
-  ) + '\n',
-);

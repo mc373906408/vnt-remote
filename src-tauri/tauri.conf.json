@@ -36,13 +36,7 @@
       "../vendor/opus/COPYING": "licenses/opus-COPYING.txt",
       "licenses/openh264-LICENSE.txt": "licenses/openh264-LICENSE.txt"
     },
-    "externalBin": [],
-    "windows": {
-      "nsis": {
-        "installMode": "perMachine",
-        "installerHooks": "installer/hooks.nsh"
-      }
-    }
+    "externalBin": []
   },
   "plugins": {
     "updater": {

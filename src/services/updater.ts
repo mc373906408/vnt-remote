@@ -74,7 +74,7 @@ async function installUpdate() {
   state.phase = 'installing';
   state.error = '';
   try {
-    // Windows updater starts NSIS and exits the entire app, including remote windows.
+    // Windows updater starts the signed installer and exits the app, including remote windows.
     await api.desktopUpdateHandoff(true);
     await update.install();
   } catch (error) {
