@@ -59,9 +59,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: >-
-          cargo test --workspace --exclude vnt-remote --locked --
-          --skip server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput
+          cargo test --workspace --exclude vnt-remote --exclude vnt-host --locked --
           --skip udp::tests::sustained_alternating_frames_with_idr_bursts_keep_full_rate_without_loss
+      - name: Windows host regressions
+        run: >-
+          cargo test -p vnt-host --locked -- --test-threads=1
+          --skip server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput
       - name: Isolated keyframe throughput regression
         run: cargo test -p vnt-host --lib --locked server::managed_session_tests::keyframe_refresh_preserves_single_screen_throughput -- --exact --nocapture --test-threads=1
       - name: Isolated UDP throughput regression
