@@ -75,6 +75,27 @@ describe('native display state', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+  it('tracks an embedded cursor only on the current presented stream', async () => {
+    const presented = {
+      type: 'rendererStats',
+      streamId: 1,
+      generation: 1,
+      frameReady: true,
+      cursorEmbedded: true,
+      stats: {},
+    } as const;
+    receive(presented);
+    expect(display.cursorEmbedded.value).toBe(true);
+    receive({ ...presented, streamId: 2, cursorEmbedded: false });
+    expect(display.cursorEmbedded.value).toBe(true);
+    receive({ ...presented, cursorEmbedded: false });
+    expect(display.cursorEmbedded.value).toBe(false);
+    receive(presented);
+    receive({ type: 'streamInfo', streamId: 1, generation: 2 });
+    await nextTick();
+    receive(presented);
+    expect(display.cursorEmbedded.value).toBe(false);
+  });
   it('shows runtime fallback only for the current stream generation and clears it on switch', async () => {
     const fallback = { name: 'MF HEVC', hardware: true, fallbackReason: '原生硬件编码不可用' };
     receive({ type: 'screenStats', streamId: 1, generation: 1, encoder: fallback });

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     thread::JoinHandle,
@@ -317,6 +317,7 @@ pub struct Session {
     wake: Arc<Wake>,
     metadata: Mutex<HashMap<String, serde_json::Value>>,
     hardware_codecs: Vec<String>,
+    show_remote_cursor: AtomicBool,
     event: Event,
     request: Keyframe,
 }
@@ -335,13 +336,22 @@ impl Session {
             wake: Default::default(),
             metadata: Default::default(),
             hardware_codecs,
+            show_remote_cursor: AtomicBool::new(true),
             event,
             request,
         })
     }
+    /// Set the negotiated cursor policy before attaching any views.
+    pub fn set_remote_cursor_visible(&self, visible: bool) {
+        self.show_remote_cursor.store(visible, Ordering::Relaxed);
+    }
+
     pub fn text(&self, value: serde_json::Value) {
         let kind = value["type"].as_str().unwrap_or("");
         if kind == "cursor" {
+            if !self.show_remote_cursor.load(Ordering::Relaxed) {
+                return;
+            }
             let Some(id) = value["streamId"]
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
@@ -571,6 +581,7 @@ impl Session {
         );
         let view_label = label.clone();
         let wake = self.wake.clone();
+        let show_remote_cursor = self.show_remote_cursor.load(Ordering::Relaxed);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("video-present".into()).spawn(move || {
             let mut gpu=devices.current();
@@ -580,6 +591,7 @@ impl Session {
             let mut current = None;
             let mut last_viewport = Viewport::default();
             let mut last_cursor=0;
+            let mut cursor_embedded=false;
             let mut samples = VecDeque::new();
             let mut last_epoch=0;
             let mut last_config_epoch=0;
@@ -631,10 +643,13 @@ impl Session {
                     last_config_epoch=config_epoch;
                 }
                 if frame.is_some() { current=frame; }
-                if (!viewport.visible || current.is_none()) && (!cleared || last_viewport!=viewport) {
+                // Windows can briefly hide the viewport while changing window mode.
+                // Stream invalidation clears current independently of viewport visibility.
+                if (current.is_none() || (!cfg!(windows) && !viewport.visible)) && (!cleared || last_viewport!=viewport) {
                     cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;
                 }
                 let mut first_frame=false;
+                let mut cursor_changed=false;
                 if viewport.visible {
                     if let Some((_, _, _, sequence, _)) = current.as_ref() {
                         if previous != (id, generation, *sequence) || last_viewport != viewport || last_cursor!=cursor_revision {
@@ -653,7 +668,11 @@ impl Session {
                                 acquired=Some(Instant::now());
                                 stream.acquired.store(frame.3,Ordering::Release);
                                 selected_cursor=stream.cursor.revision;
-                                let cursor=stream.cursor.overlay(frame.4.frame.cursor_embedded);
+                                let cursor=if show_remote_cursor {
+                                    stream.cursor.overlay(frame.4.frame.cursor_embedded)
+                                } else {
+                                    Default::default()
+                                };
                                 let output=frame.0.clone();selected=Some(frame);Some((output,cursor))
                             }) {
                                 Ok(true) => {
@@ -663,6 +682,8 @@ impl Session {
                                     let mut s=stats.lock().unwrap();
                                     if previous.2 != *sequence {
                                         first_frame=previous.2==0;
+                                        cursor_changed=cursor_embedded!=trace.frame.cursor_embedded;
+                                        cursor_embedded=trace.frame.cursor_embedded;
                                         s.displayed+=1;s.lag_ms=received.elapsed().as_millis() as u32;
                                         s.pending_ms=acquired.unwrap().saturating_duration_since(*decoded).as_secs_f64()*1000.0;
                                         let submitted=vnt_proto::transport::now_us();
@@ -710,7 +731,7 @@ impl Session {
                         }
                     }
                 }
-                if first_frame || last_stats.elapsed() >= Duration::from_millis(500) {
+                if first_frame || cursor_changed || last_stats.elapsed() >= Duration::from_millis(500) {
                     let mut s=stats.lock().unwrap(); let elapsed=last_stats.elapsed().as_secs_f64();
                     s.fps=((s.frames.saturating_sub(last_frames)) as f64/elapsed).round() as u32;
                     s.displayed_fps=((s.displayed.saturating_sub(last_displayed)) as f64/elapsed).round() as u32;
@@ -724,7 +745,7 @@ impl Session {
                         last_log=Instant::now();
                     }
                     last_frames=s.frames; last_displayed=s.displayed;last_bytes=s.bytes; last_stats=Instant::now();
-                    let value=serde_json::json!({"type":"rendererStats", "viewLabel":view_label,"streamId":id,"generation":generation,"stats":*s,"frameReady":previous.2!=0});
+                    let value=serde_json::json!({"type":"rendererStats", "viewLabel":view_label,"streamId":id,"generation":generation,"stats":*s,"frameReady":previous.2!=0,"cursorEmbedded":cursor_embedded});
                     drop(s);event(value);
                 }
                 let _ = gpu.poll();

@@ -567,15 +567,7 @@ async fn create_view(
 fn create_view_on_main_thread(window: &tauri::WebviewWindow) -> Result<(usize, usize), String> {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_CLIPCHILDREN,
-        };
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-        unsafe {
-            let style = GetWindowLongW(hwnd, GWL_STYLE);
-            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_CLIPCHILDREN.0 as i32));
-        }
         Ok((hwnd.0 as usize, hwnd.0 as usize))
     }
     #[cfg(target_os = "macos")]

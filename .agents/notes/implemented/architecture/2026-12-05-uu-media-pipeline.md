@@ -2,7 +2,9 @@
 
 Status: implemented
 
-MF 运行时码率的可修改查询、真实回读和 GPU 输入池复用见[低码率修复](../bug-fix/2026-12-09-windows-media-budget.md)；不支持热更的驱动仍须明确公告重配。
+MF 运行时码率的可修改查询、真实回读和 GPU 输入池复用见[媒体预算修复](../bug-fix/2026-12-09-windows-media-budget.md)。不支持热更的驱动仍须明确公告重配。1080p30 桌面的 MF HEVC 编码速度与画质取舍见[画质档位](../bug-fix/2026-12-10-mf-hevc-desktop-quality.md)。
+
+DXGI 报告系统光标可能进入像素时，共享采集按[单光标修复](../bug-fix/2026-12-10-absolute-cursor-source.md)切换到可排除系统指针的后端。
 
 Windows duplication 原地恢复、QSV 码率 Reset 与转发容量唤醒见[画面恢复修复](../bug-fix/2026-12-08-windows-stream-recovery.md)，真实桌面切换与配置公告约束继续有效。
 
@@ -28,7 +30,7 @@ Windows 会话构造曾先创建 MF，默认适配器初始化失败时也会先
 
 ## Decision
 
-Windows 使用 D3D11VA 和原生 D3D11 flip-model 可等待交换链，共享设备和上下文锁，独立四槽 GPU 展示纹理池，等待可显示后取最新帧。实际屏幕显示与提交显示分别计时；没有显示时间戳时实际显示项为空。支持时允许撕裂，不支持时同步呈现；硬解失败保留同格式软解。macOS 使用原生 Metal，共用 Rust 显示接口。
+Windows 使用 D3D11VA 和 DirectComposition 的 D3D11 flip-model 可等待交换链，共享设备和上下文锁，独立四槽 GPU 展示纹理池，等待可显示后取最新帧。视频图层位于 WebView2 子窗口下方并同步呈现。实际屏幕显示与提交显示分别计时，缺少显示时间戳时实际显示项为空。硬解失败保留同格式软解。macOS 使用原生 Metal，共用 Rust 显示接口。窗口层与静止画面处理见 [Windows 静止文字与全屏呈现](../bug-fix/2026-12-10-windows-static-video-and-fullscreen.md)。
 
 DXGI 优先，WGC/GDI 按能力兜底。GPU 完成裁剪、缩放和 NV12 转换。Windows 会话在首帧配置时按采集适配器尝试 NVENC/AMF/QSV，随后尝试默认适配器。原生创建或配置失败后才创建 MF，再回退同格式软件。启动只对原生样本未验证通过的格式探测 MF。HDR 与 4:4:4 使用上层的带原因格式降级。重配区分热应用与重建，全部候选失败时保留原实例与已应用的参数。采集率与提交率分离。
 

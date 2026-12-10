@@ -520,8 +520,9 @@ onUnmounted(() => {
         :class="{
           'hide-local-cursor':
             !viewOnly &&
-            (session.mouseMode ?? 'absolute') === 'absolute' &&
-            decoder.frameReady.value,
+            (session.mouseMode ?? 'absolute') !== 'relative' &&
+            decoder.frameReady.value &&
+            decoder.cursorEmbedded.value,
         }"
       ></div>
 

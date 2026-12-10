@@ -46,6 +46,7 @@ export function useNativeDisplay(
   const commandError = ref('');
   const lastError = ref('');
   const frameReady = ref(false);
+  const cursorEmbedded = ref(false);
   const transport = ref({ control: true, files: true, media: true });
   const screenStats = shallowRef<ClientStats | null>(null);
   const stats = ref({
@@ -199,6 +200,7 @@ export function useNativeDisplay(
     ) {
       Object.assign(stats.value, message.stats);
       frameReady.value = Boolean(message.frameReady);
+      cursorEmbedded.value = frameReady.value && message.cursorEmbedded === true;
       lastError.value = stats.value.reason;
     } else if (
       message.type === 'screenStats' &&
@@ -227,6 +229,7 @@ export function useNativeDisplay(
     [activeStreamId, () => selected.value?.generation],
     () => {
       frameReady.value = false;
+      cursorEmbedded.value = false;
       stats.value.pipeline = null;
       stats.value.input = null;
       screenStats.value = null;
@@ -317,6 +320,7 @@ export function useNativeDisplay(
     streamInfo,
     desktop,
     frameReady,
+    cursorEmbedded,
     lastError,
     transport,
     stats,

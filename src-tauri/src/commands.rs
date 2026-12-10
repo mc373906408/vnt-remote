@@ -610,6 +610,9 @@ pub async fn client_connect(
     if !resolution_notice.is_empty() {
         info.resolution_reason = resolution_notice;
     }
+    video
+        .renderer
+        .set_remote_cursor_visible(info.view_only || info.mouse_mode == "relative");
     video.set_control(handle.control_tx.clone());
     connections.commit(generation, handle)?;
     connections.video = Some(video);

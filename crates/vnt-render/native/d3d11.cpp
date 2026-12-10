@@ -1,4 +1,5 @@
 #include "d3d11.hpp"
+#include <dcomp.h>
 #include <array>
 #include <chrono>
 #include <thread>
@@ -200,34 +201,99 @@ struct DxSubmission {
     uint64_t sequence;
     ComPtr<ID3D11Query> complete, disjoint, begin, end;
 };
+struct DxSwapChain {
+    ComPtr<IDXGISwapChain2> chain;
+    const UINT width,height;
+    const bool hdr;
+    HANDLE ready=nullptr;
+
+    DxSwapChain(IDXGIFactory2 *factory, ID3D11Device *device, UINT w, UINT h, bool hdr_format)
+        : width(w),height(h),hdr(hdr_format) {
+        DXGI_SWAP_CHAIN_DESC1 desc={};
+        desc.Width=width; desc.Height=height;
+        desc.Format=hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
+        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        desc.Scaling=DXGI_SCALING_STRETCH; desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        ComPtr<IDXGISwapChain1> initial;
+        dx_check(factory->CreateSwapChainForComposition(device,&desc,nullptr,&initial));
+        dx_check(initial.As(&chain));
+        dx_check(chain->SetMaximumFrameLatency(1));
+        if (hdr) {
+            ComPtr<IDXGISwapChain3> colors;
+            dx_check(chain.As(&colors));
+            auto space=DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            UINT support=0;
+            dx_check(colors->CheckColorSpaceSupport(space,&support));
+            if (!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+                throw std::runtime_error("Display color space unavailable");
+            dx_check(colors->SetColorSpace1(space));
+        }
+        ready=chain->GetFrameLatencyWaitableObject();
+        if (!ready) throw std::runtime_error("Missing swapchain frame latency event");
+    }
+    ~DxSwapChain() { CloseHandle(ready); }
+};
 struct DxDisplay {
     DxHandle gpu;
     DxPainter painter;
-    ComPtr<IDXGISwapChain2> swap;
-    HANDLE ready=nullptr;
-    UINT width=1,height=1,flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    bool tearing=false, acquired=false;
-    bool hdr_format=false;
+    HWND window;
+    ComPtr<IDXGIFactory2> factory;
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> visual;
+    std::unique_ptr<DxSwapChain> swap;
+    HMONITOR monitor=nullptr;
+    ComPtr<IDXGIOutput6> output;
+    bool acquired=false;
     uint64_t sequence=0,completed=0;
     double gpu_ms=-1;
     std::deque<DxSubmission> pending;
-    DxDisplay(DxHandle device, HWND window) : gpu(std::move(device)),painter(gpu) {
+    DxDisplay(DxHandle device, HWND hwnd) : gpu(std::move(device)),painter(gpu),window(hwnd) {
         ComPtr<IDXGIDevice> dxgi; dx_check(gpu->device.As(&dxgi));
         ComPtr<IDXGIAdapter> adapter; dx_check(dxgi->GetAdapter(&adapter));
-        ComPtr<IDXGIFactory2> factory; dx_check(adapter->GetParent(IID_PPV_ARGS(&factory)));
-        ComPtr<IDXGIFactory5> modern;
-        if (SUCCEEDED(factory.As(&modern))) { BOOL supported=FALSE; tearing=SUCCEEDED(modern->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&supported,sizeof(supported))) && supported; }
-        if (tearing) flags|=DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        DXGI_SWAP_CHAIN_DESC1 desc={}; desc.Width=width; desc.Height=height; desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
-        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD; desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE; desc.Flags=flags;
-        ComPtr<IDXGISwapChain1> initial;
-        dx_check(factory->CreateSwapChainForHwnd(gpu->device.Get(),window,&desc,nullptr,nullptr,&initial));
-        dx_check(initial.As(&swap)); dx_check(swap->SetMaximumFrameLatency(1));
-        ready=swap->GetFrameLatencyWaitableObject(); if (!ready) throw std::runtime_error("Missing swapchain frame latency event");
-        factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER);
+        dx_check(adapter->GetParent(IID_PPV_ARGS(&factory)));
+        // The video visual lives under the WebView child windows and follows
+        // the same composed path across windowed and borderless fullscreen modes.
+        dx_check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&composition)));
+        dx_check(composition->CreateTargetForHwnd(window,FALSE,&target));
+        dx_check(composition->CreateVisual(&visual));
+        dx_check(target->SetRoot(visual.Get()));
+        dx_check(composition->Commit());
     }
-    ~DxDisplay() { if (ready) CloseHandle(ready); }
+    ~DxDisplay() {
+        target->SetRoot(nullptr);
+        composition->Commit();
+    }
+    bool monitor_supports_hdr() {
+        // A composition swap chain does not implement GetContainingOutput.
+        HMONITOR current=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
+        const bool refresh=!factory->IsCurrent();
+        if (current!=monitor || refresh) {
+            if (refresh) {
+                ComPtr<IDXGIFactory2> updated;
+                if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&updated)))) return false;
+                factory=std::move(updated);
+            }
+            monitor=current;
+            output.Reset();
+            for (UINT i=0; !output; ++i) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (FAILED(factory->EnumAdapters1(i,&adapter))) break;
+                for (UINT j=0; ; ++j) {
+                    ComPtr<IDXGIOutput> candidate;
+                    if (FAILED(adapter->EnumOutputs(j,&candidate))) break;
+                    DXGI_OUTPUT_DESC desc={};
+                    if (SUCCEEDED(candidate->GetDesc(&desc)) && desc.Monitor==monitor) {
+                        candidate.As(&output);
+                        break;
+                    }
+                }
+            }
+        }
+        DXGI_OUTPUT_DESC1 desc={};
+        return output && SUCCEEDED(output->GetDesc1(&desc)) && desc.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    }
     void retire() {
         while (!pending.empty() && dx_complete(*gpu,pending.front().complete.Get())) {
             auto &p=pending.front(); UINT64 begin=0,end=0; D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint={};
@@ -239,48 +305,48 @@ struct DxDisplay {
         }
     }
     bool prepare(const VntViewport &v) {
-        { DxLock lock(gpu->mutex); if (gpu->lost()) throw std::runtime_error("D3D11 device lost"); retire(); if (pending.size()>=4) return false;
-          if (width!=v.window_width || height!=v.window_height) {
-            if (!v.window_width || !v.window_height) return false;
-            gpu->context->OMSetRenderTargets(0,nullptr,nullptr);
-            dx_check(swap->ResizeBuffers(2,v.window_width,v.window_height,DXGI_FORMAT_UNKNOWN,flags)); width=v.window_width; height=v.window_height;
-          }
+        if (!v.window_width || !v.window_height) return false;
+        {
+            DxLock lock(gpu->mutex);
+            if (gpu->lost()) throw std::runtime_error("D3D11 device lost");
+            retire();
+            if (pending.size()>=4) return false;
         }
+        if (!swap || swap->width!=v.window_width || swap->height!=v.window_height) return true;
         // Do not hold the device/context mutex while waiting for DWM.
         if (acquired) return true;
-        DWORD result=WaitForSingleObject(ready,16);
+        DWORD result=WaitForSingleObject(swap->ready,16);
         if (result==WAIT_FAILED) throw std::runtime_error("Swapchain wait failed");
         acquired=result==WAIT_OBJECT_0;
         return acquired;
     }
     uint64_t draw(const VntFrameInfo *info,const VntViewport &v) {
         DxLock lock(gpu->mutex);
-        bool requested=info && info->transfer==16;
-        if(requested!=hdr_format) {
-            gpu->context->OMSetRenderTargets(0,nullptr,nullptr);
-            dx_check(swap->ResizeBuffers(2,width,height,requested?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,flags));
-            ComPtr<IDXGISwapChain3> colors;dx_check(swap.As(&colors));
-            auto space=requested?DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-            UINT support=0;dx_check(colors->CheckColorSpaceSupport(space,&support));
-            if(!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))throw std::runtime_error("Display color space unavailable");
-            dx_check(colors->SetColorSpace1(space));hdr_format=requested;
+        const bool hdr=info && info->transfer==16;
+        std::unique_ptr<DxSwapChain> replacement;
+        if (!swap || swap->width!=v.window_width || swap->height!=v.window_height || swap->hdr!=hdr) {
+            // Leave the previous picture attached while the new size draws its first frame.
+            replacement=std::make_unique<DxSwapChain>(factory.Get(),gpu->device.Get(),v.window_width,v.window_height,hdr);
+            if (WaitForSingleObject(replacement->ready,0)==WAIT_FAILED)
+                throw std::runtime_error("Swapchain wait failed");
         }
-        painter.linear_output=hdr_format;painter.hdr_display=false;
-        if(hdr_format) {
-            ComPtr<IDXGIOutput> out;
-            if(SUCCEEDED(swap->GetContainingOutput(&out))) {ComPtr<IDXGIOutput6> modern;DXGI_OUTPUT_DESC1 d={};
-                if(SUCCEEDED(out.As(&modern)) && SUCCEEDED(modern->GetDesc1(&d)))painter.hdr_display=d.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-            }
-        }
-        ComPtr<ID3D11Texture2D> back; dx_check(swap->GetBuffer(0,IID_PPV_ARGS(&back)));
-        ComPtr<ID3D11RenderTargetView> target; dx_check(gpu->device->CreateRenderTargetView(back.Get(),nullptr,&target));
+        auto chain=replacement?replacement->chain.Get():swap->chain.Get();
+        painter.linear_output=hdr;
+        painter.hdr_display=hdr && monitor_supports_hdr();
+        ComPtr<ID3D11Texture2D> back; dx_check(chain->GetBuffer(0,IID_PPV_ARGS(&back)));
+        ComPtr<ID3D11RenderTargetView> render_target; dx_check(gpu->device->CreateRenderTargetView(back.Get(),nullptr,&render_target));
         DxSubmission submission={++sequence,dx_query(*gpu,D3D11_QUERY_EVENT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP_DISJOINT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP),dx_query(*gpu,D3D11_QUERY_TIMESTAMP)};
         gpu->context->Begin(submission.disjoint.Get()); gpu->context->End(submission.begin.Get());
-        painter.draw(target.Get(),info,v,sequence);
+        painter.draw(render_target.Get(),info,v,sequence);
         gpu->context->End(submission.end.Get()); gpu->context->End(submission.disjoint.Get()); gpu->context->End(submission.complete.Get());
         pending.push_back(std::move(submission));
         acquired=false;
-        dx_check(swap->Present(tearing?0:1,tearing?DXGI_PRESENT_ALLOW_TEARING:0));
+        dx_check(chain->Present(1,0));
+        if (replacement) {
+            dx_check(visual->SetContent(chain));
+            dx_check(composition->Commit());
+            swap=std::move(replacement);
+        }
         return sequence;
     }
 };
