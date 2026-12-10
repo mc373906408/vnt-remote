@@ -26,6 +26,7 @@ mod keyboard;
 #[path = "keyboard_macos.rs"]
 mod keyboard;
 mod logging;
+mod gpui_viewer;
 mod platform;
 #[cfg(windows)]
 mod region_picker;
@@ -90,6 +91,7 @@ impl EventSink for WindowEventSink {
         use tauri::Emitter;
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload_json) {
             use tauri::Manager;
+            gpui_viewer::event(&self.1, event, &value);
             let children: Vec<_> = self
                 .0
                 .state::<AppState>()
@@ -197,6 +199,7 @@ pub fn run() {
     let builder = builder.device_event_filter(tauri::DeviceEventFilter::Always);
     builder
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
             app.manage(video::Views::default());
             logging::init(&app.path().app_data_dir()?)?;
             let store = config::ConfigStore::new(&app.path().app_data_dir()?);
@@ -292,25 +295,18 @@ pub fn run() {
                     return;
                 }
             }
+            #[cfg(target_os = "macos")]
             if window.label() != "main"
                 && matches!(
                     event,
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 )
             {
-                #[cfg(target_os = "macos")]
-                {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        video::request_close(window);
-                    } else {
-                        video::destroyed(window.app_handle(), window.label());
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    video::close(window.app_handle(), window.label());
-                    remote_windows::close_window(window.app_handle(), window.label());
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    video::request_close(window);
+                } else {
+                    video::destroyed(window.app_handle(), window.label());
                 }
                 return;
             }
@@ -324,8 +320,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             video::video_capabilities,
+            #[cfg(target_os = "macos")]
             video::video_attach,
+            #[cfg(target_os = "macos")]
             video::video_viewport,
+            #[cfg(target_os = "macos")]
             video::video_detach,
             commands::app_edition,
             commands::computer_name,
@@ -350,7 +349,9 @@ pub fn run() {
             commands::local_ip,
             commands::open_control_window,
             commands::control_window_params,
+            #[cfg(target_os = "macos")]
             remote_windows::detach_screen,
+            #[cfg(target_os = "macos")]
             remote_windows::screen_window_context,
             commands::client_connect,
             commands::client_disconnect,

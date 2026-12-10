@@ -253,13 +253,17 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
     let mut pixels = background.clone();
     let mut decoded = 0;
     let mut largest = 0;
-    for frame in 0..180 {
+    let mut keyframes = Vec::new();
+    for frame in 0..360 {
         if frame == 90 {
             params.bitrate_kbps = 5600;
             params.peak_bitrate_kbps = 6900;
             let result = encoder.reconfigure(&params, quality).unwrap();
             eprintln!("QSV VBR budget update: {result:?}");
             assert!(encoder.is_variable_bitrate());
+        }
+        if frame == 330 {
+            encoder.force_keyframe().unwrap();
         }
         pixels.copy_from_slice(&background);
         let x = 96 + frame % 60 * 10;
@@ -274,6 +278,9 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
         assert!(encoder.is_variable_bitrate(), "{}", encoder.name());
         assert_eq!(packets.len(), 1, "lookahead or dropped input at {frame}");
         let packet = packets.pop().unwrap();
+        if packet.keyframe {
+            keyframes.push(frame);
+        }
         assert!(packet.data.len() * 8 <= params.peak_bitrate_kbps as usize * 100);
         largest = largest.max(packet.data.len());
         for result in decoder.decode(&packet.data, packet.pts_ms as u32).unwrap() {
@@ -287,8 +294,10 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
         gpu.probe_import(Arc::new(result)).unwrap();
         decoded += 1;
     }
-    assert_eq!(decoded, 180);
-    eprintln!("QSV VBR: decoded and imported {decoded} frames, largest payload {largest} bytes");
+    assert_eq!(decoded, 360);
+    // A driver may require a new sequence at a rate change.
+    assert!(matches!(keyframes.as_slice(), [0, 330] | [0, 90, 330]));
+    eprintln!("QSV VBR: decoded and imported {decoded} frames, keyframes {keyframes:?}, largest payload {largest} bytes");
 }
 
 #[test]

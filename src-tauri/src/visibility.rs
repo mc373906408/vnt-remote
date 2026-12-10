@@ -71,18 +71,7 @@ pub fn start(app: tauri::AppHandle) {
             timer.tick().await;
             // Native calls must run outside application locks: Windows can dispatch
             // lifecycle events while retrieving window state.
-            let minimized = app
-                .webview_windows()
-                .into_iter()
-                .map(|(label, window)| {
-                    (
-                        label,
-                        window.is_minimized().unwrap_or(false)
-                            || !window.is_visible().unwrap_or(true),
-                    )
-                })
-                .collect::<HashMap<_, _>>();
-            crate::video::visibility(&app, &minimized);
+            let minimized = crate::gpui_viewer::visibility();
             let state = app.state::<crate::AppState>();
             let clients = state.client.lock().unwrap();
             for (owner, connection) in clients.iter() {

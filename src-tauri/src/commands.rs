@@ -514,22 +514,38 @@ pub async fn client_connect(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     window: tauri::WebviewWindow,
+    params: ConnectParams,
+) -> Result<crate::client::ClientSessionInfo, String> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| (monitor.size().width, monitor.size().height));
+    connect_control(app, &state, window.label(), params, monitor, None).await
+}
+
+pub(crate) async fn connect_control(
+    app: tauri::AppHandle,
+    state: &AppState,
+    label: &str,
     mut params: ConnectParams,
+    monitor: Option<(u32, u32)>,
+    gpu: Option<std::sync::Arc<vnt_render::gpu::Gpu>>,
 ) -> Result<crate::client::ClientSessionInfo, String> {
     params.validate()?;
-    crate::video::negotiate(&mut params).await?;
+    crate::video::negotiate_on(&mut params, gpu.clone()).await?;
     let mut resolution_notice = state
         .resolution_notices
         .lock()
         .unwrap()
-        .get(window.label())
+        .get(label)
         .cloned()
         .unwrap_or_default();
     if params.resolution_mode != "none" && (params.target_width == 0 || params.target_height == 0) {
-        match window.current_monitor() {
-            Ok(Some(monitor)) => {
-                params.target_width = monitor.size().width;
-                params.target_height = monitor.size().height;
+        match monitor {
+            Some((width, height)) => {
+                params.target_width = width;
+                params.target_height = height;
             }
             _ => {
                 params.resolution_mode = "none".into();
@@ -537,16 +553,12 @@ pub async fn client_connect(
             }
         }
     }
-    if state
-        .child_windows
-        .lock()
-        .unwrap()
-        .contains_key(window.label())
-    {
+    if state.child_windows.lock().unwrap().contains_key(label) {
         return Err("子窗口不能建立独立连接".into());
     }
-    let label = window.label().to_string();
+    let label = label.to_owned();
     crate::remote_windows::close_children(&app, &label);
+    #[cfg(target_os = "macos")]
     crate::video::close(&app, &label);
     let (generation, cancel) = state
         .client
@@ -571,8 +583,9 @@ pub async fn client_connect(
     let clipboard = state.clipboard.clone();
     let video_event = crate::video::event(app.clone(), label.clone(), generation, sink.3.clone());
     let hardware = params.hardware_codecs.clone();
-    let video = tauri::async_runtime::spawn_blocking(move || {
-        crate::video::VideoSession::new(hardware, video_event)
+    let video = tauri::async_runtime::spawn_blocking(move || match gpu {
+        Some(gpu) => crate::video::VideoSession::new_on(gpu, hardware, video_event),
+        None => crate::video::VideoSession::new(hardware, video_event),
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -655,6 +668,7 @@ pub async fn client_disconnect(
         return Ok(());
     }
     crate::remote_windows::close_children(&app, window.label());
+    #[cfg(target_os = "macos")]
     crate::video::close(&app, window.label());
     let mut clients = state.client.lock().unwrap();
     let Some(connections) = clients.get_mut(window.label()) else {
@@ -1032,18 +1046,7 @@ pub async fn open_control_window(
         .lock()
         .unwrap()
         .insert(label.clone(), Default::default());
-    let result = tauri::WebviewWindowBuilder::new(
-        &app,
-        &label,
-        tauri::WebviewUrl::App("index.html?remote=1".into()),
-    )
-    .title(format!("{} · VNT Remote", params.host))
-    .inner_size(1280.0, 800.0)
-    .min_inner_size(800.0, 520.0)
-    // 自绘标题栏：连接信息合并进标题栏，与主窗口保持一致
-    .decorations(false)
-    .transparent(true)
-    .build();
+    let result = crate::gpui_viewer::open(app, label.clone(), params).await;
     if let Err(error) = result {
         state.resolution_notices.lock().unwrap().remove(&label);
         state.window_params.lock().unwrap().remove(&label);

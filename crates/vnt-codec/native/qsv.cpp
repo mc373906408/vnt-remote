@@ -105,7 +105,9 @@ struct Qsv:Backend {
             params.mfx.RateControlMethod=mode;
             set_rate(params,p.kbps,use_vbr?p.peak_kbps:p.kbps,p.fps,use_vbr);
             const auto requested_target=effective_kbps(params,params.mfx.TargetKbps);
-            params.mfx.GopPicSize=mfxU16(p.gop);params.mfx.GopRefDist=1;params.mfx.NumRefFrame=1;params.mfx.IdrInterval=0;
+            params.mfx.GopPicSize=use_vbr?0:mfxU16(p.gop);
+            params.mfx.GopRefDist=1;params.mfx.NumRefFrame=1;params.mfx.IdrInterval=0;
+            if(use_vbr)params.mfx.GopOptFlag=MFX_GOP_STRICT;
             auto &f=params.mfx.FrameInfo;f.FourCC=p.full_chroma?MFX_FOURCC_Y410:p.hdr?MFX_FOURCC_P010:MFX_FOURCC_NV12;f.BitDepthLuma=f.BitDepthChroma=p.hdr?10:8;f.Shift=p.hdr && !p.full_chroma?1:0;
             if(p.hdr) {if(codec!=2)throw std::runtime_error("HDR requires HEVC");params.mfx.CodecProfile=p.full_chroma?MFX_PROFILE_HEVC_REXT:MFX_PROFILE_HEVC_MAIN10;}f.ChromaFormat=p.full_chroma?MFX_CHROMAFORMAT_YUV444:MFX_CHROMAFORMAT_YUV420;f.PicStruct=MFX_PICSTRUCT_PROGRESSIVE;
             f.Width=mfxU16((p.width+15)&~15);f.Height=mfxU16((p.height+15)&~15);f.CropW=mfxU16(p.width);f.CropH=mfxU16(p.height);f.FrameRateExtN=p.fps;f.FrameRateExtD=1;
@@ -115,7 +117,10 @@ struct Qsv:Backend {
             option.NalHrdConformance=MFX_CODINGOPTION_OFF;
             option.VuiNalHrdParameters=MFX_CODINGOPTION_OFF;
             option2.Header={MFX_EXTBUFF_CODING_OPTION2,sizeof(option2)};option2.LookAheadDepth=0;option2.ExtBRC=MFX_CODINGOPTION_OFF;
-            if(use_vbr)option2.MBBRC=MFX_CODINGOPTION_ON;
+            if(use_vbr) {
+                option2.MBBRC=MFX_CODINGOPTION_ON;
+                option2.AdaptiveI=MFX_CODINGOPTION_OFF;
+            }
             signal.Header={MFX_EXTBUFF_VIDEO_SIGNAL_INFO,sizeof(signal)};signal.ColourDescriptionPresent=1;signal.ColourPrimaries=p.hdr?9:1;signal.TransferCharacteristics=p.hdr?16:1;signal.MatrixCoefficients=p.hdr?9:1;signal.VideoFullRange=0;
             extensions[0]=&option.Header;extensions[1]=&option2.Header;extensions[2]=&signal.Header;params.ExtParam=extensions;params.NumExtParam=3;
             if(p.full_chroma && !p.hdr)throw std::runtime_error("QSV 8-bit 4:4:4 input is not implemented");
@@ -155,9 +160,8 @@ struct Qsv:Backend {
     bool bitrate(uint32_t kbps,uint32_t peak_kbps) override {
         const bool use_vbr=vbr_supported_profile && !vbr_rejected && peak_kbps>kbps;
         if(use_vbr!=variable_bitrate())return false;
-        // Keep the allocated buffer and multiplier. A fresh in-band IDR lets
-        // supported QSV drivers reset their rates without replacing the encoder/device
-        // or making the controller rebuild its decoder and display.
+        // Keep the allocated buffer and multiplier so a rate-only change can
+        // preserve the reconstructed reference image when the driver allows it.
         auto next=params;
         auto multiplier=std::max(1u,unsigned(params.mfx.BRCParamMultiplier));
         if((kbps+multiplier-1)/multiplier>65535 || (use_vbr && peak_kbps/multiplier>65535))return false;
@@ -168,10 +172,14 @@ struct Qsv:Backend {
         const auto requested=effective_kbps(next,next.mfx.TargetKbps);
         mfxExtEncoderResetOption reset={};
         reset.Header={MFX_EXTBUFF_ENCODER_RESET_OPTION,sizeof(reset)};
-        reset.StartNewSequence=MFX_CODINGOPTION_ON;
+        reset.StartNewSequence=use_vbr?MFX_CODINGOPTION_OFF:MFX_CODINGOPTION_ON;
         mfxExtBuffer *reset_extensions[]={extensions[0],extensions[1],extensions[2],&reset.Header};
         next.ExtParam=reset_extensions;next.NumExtParam=4;
         auto status=MFXVideoENCODE_Reset(session,&next);
+        if(use_vbr && (status==MFX_ERR_INVALID_VIDEO_PARAM || status==MFX_ERR_INCOMPATIBLE_VIDEO_PARAM || status==MFX_ERR_UNSUPPORTED)) {
+            reset.StartNewSequence=MFX_CODINGOPTION_ON;
+            status=MFXVideoENCODE_Reset(session,&next);
+        }
         if(status<0){check(MFXVideoENCODE_Reset(session,&params),"QSV restore after rejected reset");return false;}
         auto actual=next;check(MFXVideoENCODE_GetVideoParam(session,&actual),"QSV reconfigure readback");
         // A positive status (notably WRN_INCOMPATIBLE_VIDEO_PARAM on rate

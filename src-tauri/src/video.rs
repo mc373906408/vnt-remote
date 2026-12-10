@@ -34,9 +34,19 @@ fn capabilities() -> Result<Vec<serde_json::Value>, String> {
     Ok(result)
 }
 pub async fn negotiate(params: &mut crate::client::ConnectParams) -> Result<(), String> {
-    let caps = tauri::async_runtime::spawn_blocking(capabilities)
-        .await
-        .map_err(|e| e.to_string())??;
+    negotiate_on(params, None).await
+}
+
+pub async fn negotiate_on(
+    params: &mut crate::client::ConnectParams,
+    device: Option<Arc<vnt_render::gpu::Gpu>>,
+) -> Result<(), String> {
+    let caps = tauri::async_runtime::spawn_blocking(move || match device {
+        Some(device) => Ok(vnt_render::probe(&device)),
+        None => capabilities(),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     params.codecs.retain(|codec| {
         caps.iter().any(|c| {
             c["codec"] == codec.as_str() && (c["hardware"] == true || c["software"] == true)
@@ -148,6 +158,14 @@ impl VideoSession {
         hardware: Vec<String>,
         event: vnt_render::session::Event,
     ) -> Result<Arc<Self>, String> {
+        Self::new_on(gpu()?, hardware, event)
+    }
+
+    pub fn new_on(
+        device: Arc<vnt_render::gpu::Gpu>,
+        hardware: Vec<String>,
+        event: vnt_render::session::Event,
+    ) -> Result<Arc<Self>, String> {
         let control: Arc<
             Mutex<Option<tokio::sync::mpsc::Sender<vnt_proto::control::ControlMessage>>>,
         > = Default::default();
@@ -189,7 +207,7 @@ impl VideoSession {
             }
             notify(value);
         });
-        let renderer = vnt_render::Session::new(gpu()?, hardware, renderer_event, request);
+        let renderer = vnt_render::Session::new(device, hardware, renderer_event, request);
         let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
         let (queue, render) = (inbox.clone(), renderer.clone());
         let worker = std::thread::Builder::new()
@@ -244,6 +262,7 @@ impl VideoSession {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resolve(
     window: &tauri::WebviewWindow,
     state: &crate::AppState,
@@ -278,12 +297,14 @@ pub async fn video_capabilities() -> Result<Vec<serde_json::Value>, String> {
         .map_err(|e| e.to_string())?
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct Views(
     Mutex<HashMap<String, NativeView>>,
     Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     Mutex<HashSet<String>>,
 );
+#[cfg(target_os = "macos")]
 struct NativeView {
     renderer: Arc<vnt_render::Session>,
     handle: Option<usize>,
@@ -291,6 +312,7 @@ struct NativeView {
     // Native operations are serialized by Session; tokens reject stale attach completions.
 }
 
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub async fn video_attach(
     window: tauri::WebviewWindow,
@@ -380,6 +402,7 @@ pub async fn video_attach(
         .filter_map(|value| route_message(value, &routes, &label))
         .collect())
 }
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn video_viewport(
     window: tauri::WebviewWindow,
@@ -418,6 +441,7 @@ pub fn video_viewport(
         .viewport(window.label(), target.stream_id, viewport);
     Ok(())
 }
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn video_detach(
     window: tauri::WebviewWindow,
@@ -429,9 +453,11 @@ pub fn video_detach(
     close(window.app_handle(), window.label());
     Ok(())
 }
+#[cfg(target_os = "macos")]
 pub fn close(app: &tauri::AppHandle, label: &str) {
     close_token(app, label, None);
 }
+#[cfg(target_os = "macos")]
 pub fn visibility(app: &tauri::AppHandle, hidden: &HashMap<String, bool>) {
     let views: Vec<_> = app
         .state::<Views>()
@@ -445,6 +471,7 @@ pub fn visibility(app: &tauri::AppHandle, hidden: &HashMap<String, bool>) {
         renderer.suspend(&label, hidden.get(&label).copied().unwrap_or(true));
     }
 }
+#[cfg(target_os = "macos")]
 fn close_token(
     app: &tauri::AppHandle,
     label: &str,
@@ -457,6 +484,7 @@ fn close_token(
         }
     }
 }
+#[cfg(target_os = "macos")]
 fn take_view(
     app: &tauri::AppHandle,
     label: &str,
@@ -530,6 +558,7 @@ pub fn destroyed(app: &tauri::AppHandle, label: &str) {
         crate::remote_windows::close_window(&app, &label);
     });
 }
+#[cfg(target_os = "macos")]
 async fn create_view(
     window: &tauri::WebviewWindow,
     token: Arc<std::sync::atomic::AtomicBool>,
@@ -564,30 +593,19 @@ async fn create_view(
         .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())?
 }
+#[cfg(target_os = "macos")]
 fn create_view_on_main_thread(window: &tauri::WebviewWindow) -> Result<(usize, usize), String> {
-    #[cfg(windows)]
-    {
-        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        Ok((hwnd.0 as usize, hwnd.0 as usize))
+    let view = window.ns_view().map_err(|e| e.to_string())? as usize;
+    let handle = unsafe { vnt_video_view_create(view as *mut _) };
+    if handle.is_null() {
+        return Err("创建 Metal 视图失败".into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let view = window.ns_view().map_err(|e| e.to_string())? as usize;
-        let handle = unsafe { vnt_video_view_create(view as *mut _) };
-        if handle.is_null() {
-            return Err("创建 Metal 视图失败".into());
-        }
-        let surface = unsafe { vnt_video_view_layer(handle) };
-        Ok((handle as usize, surface as usize))
-    }
+    let surface = unsafe { vnt_video_view_layer(handle) };
+    Ok((handle as usize, surface as usize))
 }
+#[cfg(target_os = "macos")]
 fn destroy_view(app: &tauri::AppHandle, handle: usize) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app.run_on_main_thread(move || unsafe { vnt_video_view_destroy(handle as *mut _) });
-    }
-    #[cfg(windows)]
-    let _ = (app, handle);
+    let _ = app.run_on_main_thread(move || unsafe { vnt_video_view_destroy(handle as *mut _) });
 }
 #[cfg(target_os = "macos")]
 unsafe extern "C" {

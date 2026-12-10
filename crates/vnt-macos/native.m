@@ -671,6 +671,7 @@ void *vnt_keyboard_open(uintptr_t pointer) {
             __weak VNTKeyboard *weak = k;
             k.monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown|NSEventMaskKeyUp|NSEventMaskFlagsChanged) handler:^NSEvent *(NSEvent *event) {
                 VNTKeyboard *strong = weak; if (!strong) return event;
+                if (event.keyCode == 103) return event; // F11 toggles the local viewer's fullscreen mode.
                 [strong.lock lock]; BOOL active = keyboardActive(strong);
                 if (!active) { [strong.lock unlock]; return event; }
                 BOOL down = event.type == NSEventTypeKeyDown;

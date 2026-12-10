@@ -1,6 +1,8 @@
+#[cfg(target_os = "macos")]
+use crate::gpu::Display;
 use crate::{
     decoder::{Decoder, Frame},
-    gpu::{Devices, Display, Gpu, Viewport},
+    gpu::{Devices, Gpu, Viewport},
 };
 use anyhow::Result;
 use bytes::Bytes;
@@ -133,14 +135,22 @@ pub type Event = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 pub type Keyframe = Arc<dyn Fn(u32, u32) + Send + Sync>;
 #[derive(Default)]
 struct Wake {
+    #[cfg(target_os = "macos")]
     version: Mutex<u64>,
+    #[cfg(target_os = "macos")]
     changed: Condvar,
+    window_changed: tokio::sync::watch::Sender<()>,
 }
 impl Wake {
     fn notify(&self) {
-        *self.version.lock().unwrap() += 1;
-        self.changed.notify_all();
+        #[cfg(target_os = "macos")]
+        {
+            *self.version.lock().unwrap() += 1;
+            self.changed.notify_all();
+        }
+        self.window_changed.send_replace(());
     }
+    #[cfg(target_os = "macos")]
     fn wait(&self, last: &mut u64, retry: bool) {
         let current = self.version.lock().unwrap();
         let (current, _) = self
@@ -254,7 +264,7 @@ impl Stream {
                     Err(error) => {
                         if cfg.video_format != 0 { downgrade(error.to_string()); break; }
                         status.lock().unwrap().metrics.drop_frame("decodeFailure",1);
-                        decoder = None; arrivals.clear(); *output.lock().unwrap() = None;
+                        decoder = None; arrivals.clear();
                         if use_hardware { hardware_failures += 1; if sequence==0 || hardware_failures >= 2 { use_hardware = false; } }
                         status.lock().unwrap().reason = if !use_hardware && hardware {format!("硬解失败，已降级软件解码：{error}")} else {format!("解码重建：{error}")};
                         let mut state = q.0.lock().unwrap();
@@ -276,16 +286,66 @@ impl Stream {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 pub struct NativeWindow {
     pub handle: usize,
 }
-// A numeric HWND/NSView address is only used on the rendering thread after creation on the UI thread.
+
+pub struct WindowFrame {
+    frame: Arc<Frame>,
+    cursor: crate::cursor::Overlay,
+    acquired: Arc<AtomicU64>,
+    trace: crate::telemetry::DecodedTrace,
+    stats: Arc<Mutex<Stats>>,
+    fps: u32,
+    received: Instant,
+    decoded: Instant,
+    pub stamp: [u64; 4],
+    pub cursor_embedded: bool,
+}
+
+impl WindowFrame {
+    pub fn size(&self) -> (u32, u32) {
+        (self.frame.info.width, self.frame.info.height)
+    }
+    /// # Safety
+    /// The target is borrowed from GPUI and belongs to the painter's device.
+    pub unsafe fn paint(
+        &self,
+        painter: &mut crate::gpu::WindowPainter,
+        target: crate::gpu::WindowTarget,
+        viewport: Viewport,
+    ) -> Result<()> {
+        let acquired = Instant::now();
+        let acquired_us = vnt_proto::transport::now_us();
+        unsafe {
+            painter.paint(target, self.frame.clone(), &self.cursor, viewport)?;
+        }
+        let sequence = self.stamp[2];
+        if self.acquired.fetch_max(sequence, Ordering::AcqRel) < sequence {
+            let submitted_us = vnt_proto::transport::now_us();
+            let mut stats = self.stats.lock().unwrap();
+            stats.displayed += 1;
+            stats.lag_ms = self.received.elapsed().as_millis() as u32;
+            stats.pending_ms = acquired.saturating_duration_since(self.decoded).as_secs_f64() * 1000.;
+            stats.submit_ms = acquired.elapsed().as_secs_f64() * 1000.;
+            stats.metrics.submitted(&self.trace, acquired_us, submitted_us, self.fps);
+            drop(stats);
+            crate::telemetry::record(self.stamp[0] as u32, self.stamp[1] as u32,
+                self.frame.info.pts, &self.trace, acquired_us, submitted_us);
+        }
+        Ok(())
+    }
+}
+// The retained CAMetalLayer is created on the UI thread.
+#[cfg(target_os = "macos")]
 impl NativeWindow {
     unsafe fn target(self) -> usize {
         self.handle
     }
 }
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct ViewState {
     closed: bool,
@@ -293,11 +353,13 @@ struct ViewState {
     stream: u32,
     viewport: Viewport,
 }
+#[cfg(target_os = "macos")]
 struct View {
     state: Arc<(Mutex<ViewState>, Condvar)>,
     wake: Arc<Wake>,
     worker: Option<JoinHandle<()>>,
 }
+#[cfg(target_os = "macos")]
 impl Drop for View {
     fn drop(&mut self) {
         self.state.0.lock().unwrap().closed = true;
@@ -312,7 +374,9 @@ impl Drop for View {
 pub struct Session {
     devices: Arc<Devices>,
     streams: Arc<Mutex<HashMap<u32, Stream>>>,
+    #[cfg(target_os = "macos")]
     views: Mutex<HashMap<String, View>>,
+    #[cfg(target_os = "macos")]
     view_operations: Mutex<()>,
     wake: Arc<Wake>,
     metadata: Mutex<HashMap<String, serde_json::Value>>,
@@ -322,6 +386,54 @@ pub struct Session {
     request: Keyframe,
 }
 impl Session {
+    pub fn window_stats(&self, id: u32) -> Option<Stats> {
+        let streams = self.streams.lock().unwrap();
+        let stream = streams.get(&id)?;
+        let queue_size = stream.queue.0.lock().unwrap().packets.len();
+        let mut stats = stream.stats.lock().unwrap().clone();
+        drop(streams);
+        stats.queue_size = queue_size;
+        stats.pipeline = stats.metrics.snapshot();
+        stats.p95_ms = stats.pipeline.stages.get("receiveToSubmit").map_or(0, |q| q.p95_ms.round() as u32);
+        Some(stats)
+    }
+
+    pub fn observe_window_frames(&self) -> tokio::sync::watch::Receiver<()> {
+        self.wake.window_changed.subscribe()
+    }
+    pub fn window_frame(&self, id: u32) -> Option<WindowFrame> {
+        let streams = self.streams.lock().unwrap();
+        let stream = streams.get(&id)?;
+        let (frame, received, decoded, sequence, trace) = stream.latest.lock().unwrap().as_ref()?.clone();
+        let cursor_embedded = trace.frame.cursor_embedded;
+        let draw_cursor = self.show_remote_cursor.load(Ordering::Relaxed) && !cursor_embedded;
+        let cursor = if draw_cursor {
+            stream.cursor.overlay(cursor_embedded)
+        } else {
+            Default::default()
+        };
+        Some(WindowFrame {
+            frame,
+            cursor,
+            cursor_embedded,
+            trace,
+            stats: stream.stats.clone(),
+            fps: stream.config.fps,
+            received,
+            decoded,
+            acquired: stream.acquired.clone(),
+            stamp: [
+                u64::from(id),
+                u64::from(stream.config.generation),
+                sequence,
+                if draw_cursor {
+                    stream.cursor.revision
+                } else {
+                    0
+                },
+            ],
+        })
+    }
     pub fn new(
         gpu: Arc<Gpu>,
         hardware_codecs: Vec<String>,
@@ -331,7 +443,9 @@ impl Session {
         Arc::new(Self {
             devices: Arc::new(Devices::new(gpu)),
             streams: Default::default(),
+            #[cfg(target_os = "macos")]
             views: Default::default(),
+            #[cfg(target_os = "macos")]
             view_operations: Default::default(),
             wake: Default::default(),
             metadata: Default::default(),
@@ -460,14 +574,16 @@ impl Session {
                 q.reset = true;
                 q.needs_keyframe = true;
                 q.epoch += 1;
-                *stream.latest.lock().unwrap() = None;
+                if kind == "desktopState" {
+                    *stream.latest.lock().unwrap() = None;
+                }
                 stream.cursor.hide();
                 stream.queue.1.notify_one();
             }
         }
         if matches!(
             kind,
-            "screensState" | "streamInfo" | "desktopState" | "transportState"
+            "screensState" | "streamInfo" | "desktopState" | "transportState" | "screenStats" | "inputStats"
         ) {
             self.metadata.lock().unwrap().insert(
                 format!(
@@ -547,6 +663,7 @@ impl Session {
         if request {
             (self.request)(stream_id, generation);
         }
+        #[cfg(target_os = "macos")]
         for view in self.views.lock().unwrap().values() {
             view.state.1.notify_one();
         }
@@ -558,6 +675,7 @@ impl Session {
         output
     }
     /// Native window must remain alive until detach returns.
+    #[cfg(target_os = "macos")]
     pub fn attach(
         &self,
         label: String,
@@ -643,9 +761,7 @@ impl Session {
                     last_config_epoch=config_epoch;
                 }
                 if frame.is_some() { current=frame; }
-                // Windows can briefly hide the viewport while changing window mode.
-                // Stream invalidation clears current independently of viewport visibility.
-                if (current.is_none() || (!cfg!(windows) && !viewport.visible)) && (!cleared || last_viewport!=viewport) {
+                if (current.is_none() || !viewport.visible) && (!cleared || last_viewport!=viewport) {
                     cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;
                 }
                 let mut first_frame=false;
@@ -766,6 +882,7 @@ impl Session {
         );
         Ok(())
     }
+    #[cfg(target_os = "macos")]
     pub fn viewport(&self, label: &str, stream: u32, viewport: Viewport) {
         let views = self.views.lock().unwrap();
         if viewport.visible {
@@ -790,11 +907,13 @@ impl Session {
         }
         self.wake.notify();
     }
+    #[cfg(target_os = "macos")]
     pub fn detach(&self, label: &str) {
         let _operation = self.view_operations.lock().unwrap();
         let view = self.views.lock().unwrap().remove(label);
         drop(view);
     }
+    #[cfg(target_os = "macos")]
     pub fn suspend(&self, label: &str, suspended: bool) {
         if let Some(view) = self.views.lock().unwrap().get(label) {
             let mut state = view.state.0.lock().unwrap();
@@ -807,6 +926,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
         self.views.get_mut().unwrap().clear();
         self.streams.lock().unwrap().clear();
     }

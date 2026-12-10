@@ -24,7 +24,7 @@ struct MetalDevice {
     id<MTLCommandQueue> queue;
     std::mutex mutex;
     std::atomic<bool> lost{false};
-    MetalDevice() : device(MTLCreateSystemDefaultDevice()) {
+    explicit MetalDevice(id<MTLDevice> device = MTLCreateSystemDefaultDevice()) : device(device) {
         metal_check(device!=nil,"Cannot create Metal device");
         queue=[device newCommandQueueWithMaxCommandBufferCount:16];
         metal_check(queue!=nil,"Cannot create Metal command queue");

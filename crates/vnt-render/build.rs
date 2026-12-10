@@ -35,7 +35,7 @@ fn main() {
             .file("native/d3d11.cpp")
             .flag("/std:c++17")
             .flag("/EHsc");
-        for lib in ["d3d11", "dxgi", "d3dcompiler", "dcomp"] {
+        for lib in ["d3d11", "dxgi", "d3dcompiler"] {
             println!("cargo:rustc-link-lib={lib}");
         }
     } else {

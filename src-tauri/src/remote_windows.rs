@@ -60,6 +60,7 @@ pub fn close_children(app: &tauri::AppHandle, owner: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn close_window(app: &tauri::AppHandle, label: &str) {
     let state = app.state::<AppState>();
     let child = state.child_windows.lock().unwrap().remove(label);
@@ -133,6 +134,7 @@ pub fn close_window(app: &tauri::AppHandle, label: &str) {
     let _ = app.emit_to("main", "remote://closed", label.to_string());
 }
 
+#[cfg(target_os = "macos")]
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenWindowContext {
@@ -142,6 +144,7 @@ pub struct ScreenWindowContext {
     clipboard_enabled: bool,
 }
 
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn screen_window_context(
     window: tauri::WebviewWindow,
@@ -214,6 +217,7 @@ pub fn screen_window_context(
     })
 }
 
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub async fn detach_screen(
     app: tauri::AppHandle,

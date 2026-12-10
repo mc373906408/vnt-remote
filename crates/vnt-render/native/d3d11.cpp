@@ -1,5 +1,4 @@
 #include "d3d11.hpp"
-#include <dcomp.h>
 #include <array>
 #include <chrono>
 #include <thread>
@@ -203,45 +202,52 @@ struct DxSubmission {
 };
 struct DxSwapChain {
     ComPtr<IDXGISwapChain2> chain;
-    const UINT width,height;
-    const bool hdr;
+    UINT width,height;
+    bool hdr;
     HANDLE ready=nullptr;
+    static constexpr UINT flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
-    DxSwapChain(IDXGIFactory2 *factory, ID3D11Device *device, UINT w, UINT h, bool hdr_format)
+    DxSwapChain(IDXGIFactory2 *factory, ID3D11Device *device, HWND window, UINT w, UINT h, bool hdr_format)
         : width(w),height(h),hdr(hdr_format) {
         DXGI_SWAP_CHAIN_DESC1 desc={};
         desc.Width=width; desc.Height=height;
         desc.Format=hdr?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount=2;
-        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
-        desc.Scaling=DXGI_SCALING_STRETCH; desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD; desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        desc.Scaling=DXGI_SCALING_STRETCH; desc.Flags=flags;
         ComPtr<IDXGISwapChain1> initial;
-        dx_check(factory->CreateSwapChainForComposition(device,&desc,nullptr,&initial));
+        dx_check(factory->CreateSwapChainForHwnd(device,window,&desc,nullptr,nullptr,&initial));
+        dx_check(factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER));
         dx_check(initial.As(&chain));
         dx_check(chain->SetMaximumFrameLatency(1));
-        if (hdr) {
-            ComPtr<IDXGISwapChain3> colors;
-            dx_check(chain.As(&colors));
-            auto space=DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-            UINT support=0;
-            dx_check(colors->CheckColorSpaceSupport(space,&support));
-            if (!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
-                throw std::runtime_error("Display color space unavailable");
-            dx_check(colors->SetColorSpace1(space));
-        }
+        if (hdr) set_colors();
         ready=chain->GetFrameLatencyWaitableObject();
         if (!ready) throw std::runtime_error("Missing swapchain frame latency event");
     }
     ~DxSwapChain() { CloseHandle(ready); }
+    void set_colors() {
+        ComPtr<IDXGISwapChain3> colors;
+        dx_check(chain.As(&colors));
+        const auto space=hdr?DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        UINT support=0;
+        dx_check(colors->CheckColorSpaceSupport(space,&support));
+        if (!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+            throw std::runtime_error("Display color space unavailable");
+        dx_check(colors->SetColorSpace1(space));
+    }
+    void resize(UINT w, UINT h, bool hdr_format) {
+        const auto format=hdr_format?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM;
+        dx_check(chain->ResizeBuffers(0,w,h,format,flags));
+        const bool color_changed=hdr!=hdr_format;
+        width=w; height=h; hdr=hdr_format;
+        if (color_changed) set_colors();
+    }
 };
 struct DxDisplay {
     DxHandle gpu;
     DxPainter painter;
     HWND window;
     ComPtr<IDXGIFactory2> factory;
-    ComPtr<IDCompositionDevice> composition;
-    ComPtr<IDCompositionTarget> target;
-    ComPtr<IDCompositionVisual> visual;
     std::unique_ptr<DxSwapChain> swap;
     HMONITOR monitor=nullptr;
     ComPtr<IDXGIOutput6> output;
@@ -253,20 +259,8 @@ struct DxDisplay {
         ComPtr<IDXGIDevice> dxgi; dx_check(gpu->device.As(&dxgi));
         ComPtr<IDXGIAdapter> adapter; dx_check(dxgi->GetAdapter(&adapter));
         dx_check(adapter->GetParent(IID_PPV_ARGS(&factory)));
-        // The video visual lives under the WebView child windows and follows
-        // the same composed path across windowed and borderless fullscreen modes.
-        dx_check(DCompositionCreateDevice(dxgi.Get(),IID_PPV_ARGS(&composition)));
-        dx_check(composition->CreateTargetForHwnd(window,FALSE,&target));
-        dx_check(composition->CreateVisual(&visual));
-        dx_check(target->SetRoot(visual.Get()));
-        dx_check(composition->Commit());
-    }
-    ~DxDisplay() {
-        target->SetRoot(nullptr);
-        composition->Commit();
     }
     bool monitor_supports_hdr() {
-        // A composition swap chain does not implement GetContainingOutput.
         HMONITOR current=MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST);
         const bool refresh=!factory->IsCurrent();
         if (current!=monitor || refresh) {
@@ -323,14 +317,14 @@ struct DxDisplay {
     uint64_t draw(const VntFrameInfo *info,const VntViewport &v) {
         DxLock lock(gpu->mutex);
         const bool hdr=info && info->transfer==16;
-        std::unique_ptr<DxSwapChain> replacement;
-        if (!swap || swap->width!=v.window_width || swap->height!=v.window_height || swap->hdr!=hdr) {
-            // Leave the previous picture attached while the new size draws its first frame.
-            replacement=std::make_unique<DxSwapChain>(factory.Get(),gpu->device.Get(),v.window_width,v.window_height,hdr);
-            if (WaitForSingleObject(replacement->ready,0)==WAIT_FAILED)
-                throw std::runtime_error("Swapchain wait failed");
+        // Standalone validation windows own one HWND swapchain. GPUI supplies
+        // its existing back buffer through vnt_gpu_window_paint in the app.
+        if (!swap) {
+            swap=std::make_unique<DxSwapChain>(factory.Get(),gpu->device.Get(),window,v.window_width,v.window_height,hdr);
+        } else if (swap->width!=v.window_width || swap->height!=v.window_height || swap->hdr!=hdr) {
+            swap->resize(v.window_width,v.window_height,hdr);
         }
-        auto chain=replacement?replacement->chain.Get():swap->chain.Get();
+        auto chain=swap->chain.Get();
         painter.linear_output=hdr;
         painter.hdr_display=hdr && monitor_supports_hdr();
         ComPtr<ID3D11Texture2D> back; dx_check(chain->GetBuffer(0,IID_PPV_ARGS(&back)));
@@ -342,11 +336,6 @@ struct DxDisplay {
         pending.push_back(std::move(submission));
         acquired=false;
         dx_check(chain->Present(1,0));
-        if (replacement) {
-            dx_check(visual->SetContent(chain));
-            dx_check(composition->Commit());
-            swap=std::move(replacement);
-        }
         return sequence;
     }
 };
@@ -360,6 +349,57 @@ extern "C" void *vnt_gpu_create(char *error,size_t size) {
         ComPtr<ID3D11Multithread> protection; dx_check(gpu->context.As(&protection)); protection->SetMultithreadProtected(TRUE);
         return new DxHandle(std::move(gpu));
     } catch(const std::exception &e) { dx_error(error,size,e.what()); return nullptr; }
+}
+extern "C" void *vnt_gpu_from_d3d11(void *device,char *error,size_t size) {
+    try {
+        auto gpu=std::make_shared<DxDevice>();
+        gpu->device=static_cast<ID3D11Device *>(device);
+        gpu->device->GetImmediateContext(&gpu->context);
+        ComPtr<ID3D11Multithread> protection;
+        dx_check(gpu->context.As(&protection));
+        protection->SetMultithreadProtected(TRUE);
+        return new DxHandle(std::move(gpu));
+    } catch(const std::exception &e) { dx_error(error,size,e.what()); return nullptr; }
+}
+
+struct DxWindowPainter {
+    DxHandle gpu;
+    DxPainter painter;
+    uint64_t sequence=0, completed=0;
+    std::deque<std::pair<uint64_t,ComPtr<ID3D11Query>>> pending;
+
+    explicit DxWindowPainter(DxHandle device):gpu(std::move(device)),painter(gpu){}
+    void retire() {
+        while(!pending.empty() && dx_complete(*gpu,pending.front().second.Get())) {
+            completed=pending.front().first;
+            pending.pop_front();
+        }
+    }
+};
+extern "C" void *vnt_gpu_window_painter_create(void *p,char *error,size_t size) {
+    try {return new DxWindowPainter(*static_cast<DxHandle *>(p));}
+    catch(const std::exception &e) {dx_error(error,size,e.what());return nullptr;}
+}
+extern "C" void vnt_gpu_window_painter_destroy(void *p) {delete static_cast<DxWindowPainter *>(p);}
+extern "C" uint64_t vnt_gpu_window_paint(void *p,void *target,const VntFrameInfo *info,
+    const VntViewport *viewport,const VntCursor *cursor,uint64_t *completed,char *error,size_t size) {
+    try {
+        auto window=static_cast<DxWindowPainter *>(p);
+        auto &gpu=*window->gpu;
+        DxLock lock(gpu.mutex);
+        if(gpu.lost())throw std::runtime_error("D3D11 device lost");
+        window->retire(); *completed=window->completed;
+        auto query=dx_query(gpu,D3D11_QUERY_EVENT);
+        window->painter.cursor(cursor);
+        gpu.context->OMSetBlendState(nullptr,nullptr,~0u);
+        gpu.context->OMSetDepthStencilState(nullptr,0);
+        gpu.context->RSSetState(nullptr);
+        const auto seq=++window->sequence;
+        window->painter.draw(static_cast<ID3D11RenderTargetView *>(target),info,*viewport,seq);
+        gpu.context->End(query.Get());
+        window->pending.emplace_back(seq,std::move(query));
+        return seq;
+    } catch(const std::exception &e) {dx_error(error,size,e.what());return 0;}
 }
 extern "C" void vnt_gpu_destroy(void *p) { delete static_cast<DxHandle *>(p); }
 extern "C" int vnt_gpu_lost(void *p,int invalidate) { auto gpu=*static_cast<DxHandle *>(p); DxLock lock(gpu->mutex); if(invalidate) gpu->invalidated=true; return gpu->lost(); }
