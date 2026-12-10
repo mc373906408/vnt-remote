@@ -89,17 +89,11 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo test -p vnt-remote --lib --locked
 VNT_TEST_NATIVE_GPU=1 bash scripts/test-macos-native.sh
 cargo test -p vnt-capture --test desktop_idle -- --ignored --test-threads=1
 
-# 交互桌面：打开合成视频窗口，验证提交率及隐藏恢复，全程无音频
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_display_probe --features custom-protocol --locked
-
-# 交互桌面：生产连接/原生绑定/关闭路径的静音本机 TCP 与混合会话回归
-VNT_VIDEO_TRACE_DIR=target/macos-session-trace MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release -p vnt-remote --example macos_session_probe --features custom-protocol --locked
-
-# 交互桌面：快速验证后台输入检查与主线程视口更新的锁顺序，不测持续帧率
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo run -p vnt-remote --example macos_session_probe --features custom-protocol --locked -- --input-only
+# 交互桌面：为 GPUI 客户端提供静音合成视频流
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release -p vnt-remote --example android_fixture --locked
 ```
 
-`macos_display_probe` 使用正常 AppKit 事件循环，在独立线程投递合成 H.264 帧；Retina 窗口可见、隐藏恢复、全屏和返回窗口阶段分别要求解码至少 150 帧、提交比例至少 98%。它不采集屏幕、不连接网络，也不读取应用配置。`macos_session_probe` 复用生产连接、原生视图绑定和关闭函数，以静音合成本机服务测试固定 60 秒的 TCP/混合连接，再测试全屏往返、重复关闭及绑定与关闭竞争；关闭期间检测主线程响应。并发输入回归同时调用后台输入归属和主线程 `video_viewport`，每轮至少 100 次输入、20 次有效视口更新，1 秒响应期限不变；`--input-only` 仅运行这两轮并发回归。它使用临时配置和空剪贴板实现。持续帧率回归使用 release 构建，避免未优化的合成图生成限制供帧。人工验证完整客户端的 `android_fixture` 默认关闭音频生成，优先使用硬件编码，并输出现有的视频发送诊断；帧率由连接协商，合成源与真实采集复用相同的绝对截止时间调度器。
+打开打包的客户端连接合成流，分别验证 TCP 与混合传输模式。拖动标题栏、最大化及还原、F11 往返、最小化及恢复。打开右侧详情，检查视频区域位置和尺寸，并导出性能统计。最后重复连接和关闭，在 Retina 窗口和外接屏上检查输入坐标。完整客户端使用 GPUI 的窗口和 Metal drawable，与手动连接路径相同。`android_fixture` 默认关闭音频生成，优先使用硬件编码，帧率由连接协商。
 
 原生剪贴板提供器回归测试使用私有测试粘贴板，不请求权限、抓屏或修改系统剪贴板：
 

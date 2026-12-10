@@ -234,13 +234,13 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
         Decoder::new(codec.as_str(), params.width, params.height, true, &gpu).unwrap();
     let stride = params.width as usize * 4;
     let mut background = vec![0; stride * params.height as usize];
-    for (index, pixel) in background.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in background.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = index % (stride / 4);
         let y = index / (stride / 4);
         pixel.copy_from_slice(&[35 + (y / 17 + x / 31) as u8, 68 + (y / 11) as u8, 55, 255]);
     }
     let mut panel = vec![0; 960 * 540 * 4];
-    for (index, pixel) in panel.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in panel.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = index % 960;
         let y = index / 960;
         let luminance = if y % 19 < 2 || (x % 11 <= 2 && y % 19 < 11) {
@@ -267,7 +267,7 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
         }
         pixels.copy_from_slice(&background);
         let x = 96 + frame % 60 * 10;
-        for (row, source) in panel.chunks_exact(960 * 4).enumerate() {
+        for (row, source) in panel.as_chunks::<{ 960 * 4 }>().0.iter().enumerate() {
             let start = (row + 120) * stride + x * 4;
             pixels[start..start + source.len()].copy_from_slice(source);
         }

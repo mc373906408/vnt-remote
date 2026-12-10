@@ -90,6 +90,38 @@ impl Viewer {
         .detach();
     }
 
+    #[cfg(target_os = "macos")]
+    fn clipboard_offer(&self) -> Option<(String, u32)> {
+        let info = self.info.as_ref().filter(|info| !info.view_only)?;
+        let key = info.clipboard_connection_id.parse().ok()?;
+        let offer = self
+            .app
+            .state::<crate::AppState>()
+            .clipboard
+            .file_offer(key)?;
+        Some((info.clipboard_connection_id.clone(), offer.offer_id))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save_clipboard_files(&mut self, connection: String, offer: u32, cx: &mut Context<Self>) {
+        self.release();
+        let app = self.app.clone();
+        let result = tauri::async_runtime::spawn(async move {
+            crate::commands::clipboard_save_files(app.state(), connection, offer).await
+        });
+        cx.spawn(async move |view, cx| {
+            let error = match result.await {
+                Ok(result) => result.err(),
+                Err(error) => Some(error.to_string()),
+            };
+            let _ = view.update(cx, |view, cx| {
+                view.diagnostics_error = error;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn details_panel(
         &self,
         window: &Window,
@@ -300,7 +332,7 @@ impl Viewer {
                 body = body.child(format!("{label} · {value}"));
             }
         }
-        div()
+        let panel = div()
             .id("connection-details")
             .absolute()
             .top(px(48.))
@@ -341,6 +373,17 @@ impl Viewer {
             ))
             .when_some(self.diagnostics_error.clone(), |panel, error| {
                 panel.child(error)
-            })
+            });
+        #[cfg(target_os = "macos")]
+        let panel = panel.when_some(self.clipboard_offer(), |panel, (connection, offer)| {
+            panel.child(control(
+                "save-file-offer",
+                "剪贴板文件另存为…",
+                cx.listener(move |view, _, _, cx| {
+                    view.save_clipboard_files(connection.clone(), offer, cx);
+                }),
+            ))
+        });
+        panel
     }
 }

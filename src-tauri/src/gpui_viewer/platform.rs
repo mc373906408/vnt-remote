@@ -25,7 +25,7 @@ mod native {
     use gpui_platform_windows::WindowsPlatform;
     use windows::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{IsIconic, SetCursor},
+        UI::WindowsAndMessaging::{IsIconic, SetCursor, ShowWindowAsync, SW_RESTORE},
     };
 
     pub(crate) use gpui_renderer_d3d11::BackgroundPaintGuard as PaintGuard;
@@ -78,6 +78,14 @@ mod native {
 
         pub(crate) fn minimized(&self) -> bool {
             unsafe { IsIconic(HWND(self.0 as *mut _)).as_bool() }
+        }
+
+        pub(crate) fn toggle_maximized(&self, window: &Window) {
+            if window.is_maximized() {
+                let _ = unsafe { ShowWindowAsync(HWND(self.0 as *mut _), SW_RESTORE) };
+            } else {
+                window.zoom_window();
+            }
         }
 
         pub(crate) fn capture_keyboard(
@@ -179,6 +187,10 @@ mod native {
             let visible: Bool = unsafe { msg_send![self.window, isVisible] };
             let minimized: Bool = unsafe { msg_send![self.window, isMiniaturized] };
             !visible.as_bool() || minimized.as_bool()
+        }
+
+        pub(crate) fn toggle_maximized(&self, window: &Window) {
+            window.zoom_window();
         }
 
         pub(crate) fn capture_keyboard(

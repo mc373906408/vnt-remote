@@ -1173,9 +1173,11 @@ impl Render for Viewer {
                 .child(control(
                     "maximize",
                     if maximized { "还原" } else { "最大化" },
-                    |_, window, _| {
-                        window.zoom_window();
-                    },
+                    cx.listener(|view, _, window, _| {
+                        if let Some(native) = &view.native {
+                            native.toggle_maximized(window);
+                        }
+                    }),
                 ))
             })
             .child(control("close", "×", |_, window, _| {

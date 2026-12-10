@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-对 QSV 的低延迟 VBR 关闭自适应 I 帧，要求严格 GOP，并交由驱动处理未指定的 GOP 长度。率更新先尝试保留编码序列和参考图。驱动返回参数不兼容或不支持时，重试新序列。连接建立、重配和明确的恢复请求继续生成关键帧。
+Windows 桌面会话使用 30 秒的 GOP。QSV 的 VBR 和 CBR 都使用显式 GOP、关闭自适应 I 帧并要求严格 GOP。VBR 率更新先尝试保留编码序列和参考图，遇到驱动不兼容再使用新序列。连接建立、重配和明确的恢复请求继续生成关键帧。
 
 ## Alternatives considered
 
@@ -21,6 +21,7 @@ Status: implemented
 - `10.17.0.73` 控制 `10.17.0.74`，1080p、30 fps 上限、8 Mbps、HEVC、混合传输。被控端桌面上的同一个动画窗口运行约 22 秒。旧 QSV 抓到 11 个关键帧，改动后抓到 0 个。窗口中央静止区域的相邻采样平均亮度差最大值从 10.88 降到 2.20，超过 3 的采样从 37 个降到 0 个。两轮采样分别为 1206 和 740 个，PktMon 的 NIC 抓包存在分片合并，提交帧率以控制端为准。
 - QSV VBR 编码、D3D11VA 解码及 GPU 导入共 360 帧。第 90 帧热更新码率，第 330 帧明确请求关键帧。实测关键帧位于 0、330，最大负载 64,893 字节。
 - 使用本地交互任务在 `10.17.0.74` 移动系统鼠标。DXGI 探针记录到 457 次独立指针更新。旧接收端在移动前后都继续接近 30 fps，尚需从实际采集路径区分重复发布与真实桌面更新。
+- 原型用户会话的后续 24 秒采样仍有 16 个关键帧，周期大多为 2 秒。编码初始化和重配都从桌面策略取 GOP，覆盖 QSV 从 VBR 转入 CBR 和选择其他编码后端的情况。
 
 ## Consequences
 
@@ -28,3 +29,4 @@ Status: implemented
 
 - [静止文字与全屏呈现](2026-12-10-windows-static-video-and-fullscreen.md)
 - [Windows 低码率桌面画质](../architecture/2026-12-10-bounded-desktop-rate-control.md)
+- [Windows 与 macOS 共用远控窗口](../architecture/2026-12-10-gpui-remote-windows.md)
