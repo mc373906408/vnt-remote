@@ -1,5 +1,4 @@
 #include "metal.hpp"
-extern "C" bool vnt_video_layer_hdr_supported(void *layer);
 
 // The queue is shared with the decoder's copy pass. All commits are ordered.
 static const char *shader=R"(
@@ -209,7 +208,6 @@ struct MetalDisplay {
         auto state=completion;auto device=gpu;uint64_t seq=sequence+1;
         std::lock_guard<std::mutex> lock(gpu->mutex);
         auto command=[gpu->queue commandBuffer];metal_check(command!=nil,"Cannot create Metal command buffer");
-        painter.hdr_display=vnt_video_layer_hdr_supported((__bridge void *)layer);
         painter.draw(command,drawable.texture,frame,v);
         [command presentDrawable:drawable];
         [command addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
@@ -226,10 +224,10 @@ struct MetalDisplay {
 extern "C" void *vnt_gpu_create(char *error,size_t size) {
     @autoreleasepool {try {return new MetalHandle(std::make_shared<MetalDevice>());}catch(const std::exception &e){metal_error(error,size,e.what());return nullptr;}}
 }
-extern "C" void *vnt_gpu_from_metal(void *device, char *error, size_t size) {
+extern "C" void *vnt_gpu_from_metal(void *device, void *queue, char *error, size_t size) {
     @autoreleasepool {
         try {
-            return new MetalHandle(std::make_shared<MetalDevice>((__bridge id<MTLDevice>)device));
+            return new MetalHandle(std::make_shared<MetalDevice>((__bridge id<MTLDevice>)device, (__bridge id<MTLCommandQueue>)queue));
         } catch (const std::exception &e) { metal_error(error, size, e.what()); return nullptr; }
     }
 }

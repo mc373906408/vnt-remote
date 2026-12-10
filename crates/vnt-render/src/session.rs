@@ -1,5 +1,3 @@
-#[cfg(target_os = "macos")]
-use crate::gpu::Display;
 use crate::{
     decoder::{Decoder, Frame},
     gpu::{Devices, Gpu, Viewport},
@@ -135,33 +133,11 @@ pub type Event = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 pub type Keyframe = Arc<dyn Fn(u32, u32) + Send + Sync>;
 #[derive(Default)]
 struct Wake {
-    #[cfg(target_os = "macos")]
-    version: Mutex<u64>,
-    #[cfg(target_os = "macos")]
-    changed: Condvar,
     window_changed: tokio::sync::watch::Sender<()>,
 }
 impl Wake {
     fn notify(&self) {
-        #[cfg(target_os = "macos")]
-        {
-            *self.version.lock().unwrap() += 1;
-            self.changed.notify_all();
-        }
         self.window_changed.send_replace(());
-    }
-    #[cfg(target_os = "macos")]
-    fn wait(&self, last: &mut u64, retry: bool) {
-        let current = self.version.lock().unwrap();
-        let (current, _) = self
-            .changed
-            .wait_timeout_while(
-                current,
-                Duration::from_millis(if retry { 5 } else { 100 }),
-                |value| *value == *last,
-            )
-            .unwrap();
-        *last = *current;
     }
 }
 
@@ -286,12 +262,6 @@ impl Stream {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-pub struct NativeWindow {
-    pub handle: usize,
-}
-
 pub struct WindowFrame {
     frame: Arc<Frame>,
     cursor: crate::cursor::Overlay,
@@ -328,56 +298,30 @@ impl WindowFrame {
             let mut stats = self.stats.lock().unwrap();
             stats.displayed += 1;
             stats.lag_ms = self.received.elapsed().as_millis() as u32;
-            stats.pending_ms = acquired.saturating_duration_since(self.decoded).as_secs_f64() * 1000.;
+            stats.pending_ms = acquired
+                .saturating_duration_since(self.decoded)
+                .as_secs_f64()
+                * 1000.;
             stats.submit_ms = acquired.elapsed().as_secs_f64() * 1000.;
-            stats.metrics.submitted(&self.trace, acquired_us, submitted_us, self.fps);
+            stats
+                .metrics
+                .submitted(&self.trace, acquired_us, submitted_us, self.fps);
             drop(stats);
-            crate::telemetry::record(self.stamp[0] as u32, self.stamp[1] as u32,
-                self.frame.info.pts, &self.trace, acquired_us, submitted_us);
+            crate::telemetry::record(
+                self.stamp[0] as u32,
+                self.stamp[1] as u32,
+                self.frame.info.pts,
+                &self.trace,
+                acquired_us,
+                submitted_us,
+            );
         }
         Ok(())
     }
 }
-// The retained CAMetalLayer is created on the UI thread.
-#[cfg(target_os = "macos")]
-impl NativeWindow {
-    unsafe fn target(self) -> usize {
-        self.handle
-    }
-}
-#[cfg(target_os = "macos")]
-#[derive(Default)]
-struct ViewState {
-    closed: bool,
-    suspended: bool,
-    stream: u32,
-    viewport: Viewport,
-}
-#[cfg(target_os = "macos")]
-struct View {
-    state: Arc<(Mutex<ViewState>, Condvar)>,
-    wake: Arc<Wake>,
-    worker: Option<JoinHandle<()>>,
-}
-#[cfg(target_os = "macos")]
-impl Drop for View {
-    fn drop(&mut self) {
-        self.state.0.lock().unwrap().closed = true;
-        self.state.1.notify_all();
-        self.wake.notify();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
 pub struct Session {
     devices: Arc<Devices>,
     streams: Arc<Mutex<HashMap<u32, Stream>>>,
-    #[cfg(target_os = "macos")]
-    views: Mutex<HashMap<String, View>>,
-    #[cfg(target_os = "macos")]
-    view_operations: Mutex<()>,
     wake: Arc<Wake>,
     metadata: Mutex<HashMap<String, serde_json::Value>>,
     hardware_codecs: Vec<String>,
@@ -394,7 +338,11 @@ impl Session {
         drop(streams);
         stats.queue_size = queue_size;
         stats.pipeline = stats.metrics.snapshot();
-        stats.p95_ms = stats.pipeline.stages.get("receiveToSubmit").map_or(0, |q| q.p95_ms.round() as u32);
+        stats.p95_ms = stats
+            .pipeline
+            .stages
+            .get("receiveToSubmit")
+            .map_or(0, |q| q.p95_ms.round() as u32);
         Some(stats)
     }
 
@@ -404,7 +352,8 @@ impl Session {
     pub fn window_frame(&self, id: u32) -> Option<WindowFrame> {
         let streams = self.streams.lock().unwrap();
         let stream = streams.get(&id)?;
-        let (frame, received, decoded, sequence, trace) = stream.latest.lock().unwrap().as_ref()?.clone();
+        let (frame, received, decoded, sequence, trace) =
+            stream.latest.lock().unwrap().as_ref()?.clone();
         let cursor_embedded = trace.frame.cursor_embedded;
         let draw_cursor = self.show_remote_cursor.load(Ordering::Relaxed) && !cursor_embedded;
         let cursor = if draw_cursor {
@@ -443,10 +392,6 @@ impl Session {
         Arc::new(Self {
             devices: Arc::new(Devices::new(gpu)),
             streams: Default::default(),
-            #[cfg(target_os = "macos")]
-            views: Default::default(),
-            #[cfg(target_os = "macos")]
-            view_operations: Default::default(),
             wake: Default::default(),
             metadata: Default::default(),
             hardware_codecs,
@@ -583,7 +528,12 @@ impl Session {
         }
         if matches!(
             kind,
-            "screensState" | "streamInfo" | "desktopState" | "transportState" | "screenStats" | "inputStats"
+            "screensState"
+                | "streamInfo"
+                | "desktopState"
+                | "transportState"
+                | "screenStats"
+                | "inputStats"
         ) {
             self.metadata.lock().unwrap().insert(
                 format!(
@@ -663,272 +613,12 @@ impl Session {
         if request {
             (self.request)(stream_id, generation);
         }
-        #[cfg(target_os = "macos")]
-        for view in self.views.lock().unwrap().values() {
-            view.state.1.notify_one();
-        }
     }
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let values = self.metadata.lock().unwrap();
         let mut output: Vec<_> = values.values().cloned().collect();
         output.sort_by_key(|v| if v["type"] == "screensState" { 0 } else { 1 });
         output
-    }
-    /// Native window must remain alive until detach returns.
-    #[cfg(target_os = "macos")]
-    pub fn attach(
-        &self,
-        label: String,
-        window: NativeWindow,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<()> {
-        let _operation = self.view_operations.lock().unwrap();
-        anyhow::ensure!(
-            !cancelled.load(std::sync::atomic::Ordering::Acquire),
-            "Display attachment was cancelled"
-        );
-        let old = self.views.lock().unwrap().remove(&label);
-        drop(old);
-        let state = Arc::new((Mutex::new(ViewState::default()), Condvar::new()));
-        let (thread_state, streams, devices, event, request) = (
-            state.clone(),
-            self.streams.clone(),
-            self.devices.clone(),
-            self.event.clone(),
-            self.request.clone(),
-        );
-        let view_label = label.clone();
-        let wake = self.wake.clone();
-        let show_remote_cursor = self.show_remote_cursor.load(Ordering::Relaxed);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new().name("video-present".into()).spawn(move || {
-            let mut gpu=devices.current();
-            let display = unsafe { Display::new(gpu.clone(), window.target()) };
-            let mut display = match display { Ok(d) => { let _ = ready_tx.send(Ok(())); Some(d) }, Err(e) => { let _ = ready_tx.send(Err(e.to_string())); return; } };
-            let mut previous = (0,0,0); let mut last_stats = Instant::now(); let mut last_frames=0; let mut last_displayed=0; let mut last_bytes=0;
-            let mut current = None;
-            let mut last_viewport = Viewport::default();
-            let mut last_cursor=0;
-            let mut cursor_embedded=false;
-            let mut samples = VecDeque::new();
-            let mut last_epoch=0;
-            let mut last_config_epoch=0;
-            let mut cleared=false;
-            let mut display_failures=0;
-            let mut wake_version=0;
-            let mut retry_present=false;
-            let mut last_log=Instant::now();
-            loop {
-                wake.wait(&mut wake_version,retry_present);
-                retry_present=false;
-                let (id, viewport, closed) = {
-                    let s = thread_state.0.lock().unwrap();
-                    let mut viewport=s.viewport;
-                    if s.suspended {viewport.visible=false;viewport.window_width=0;viewport.window_height=0;}
-                    (s.stream, viewport, s.closed)
-                };
-                if closed { break; }
-                if gpu.is_lost() || !Arc::ptr_eq(&gpu,&devices.current()) {
-                    drop(display.take());
-                    match devices.recover().and_then(|new|unsafe{Display::new(new.clone(),window.target()).map(|display|(new,display))}) {
-                        Ok((new,recreated))=>{
-                            gpu=new;display=Some(recreated);current=None;last_viewport=Viewport::default();
-                            for stream in streams.lock().unwrap().values() {
-                                let mut q=stream.queue.0.lock().unwrap();q.packets.clear();q.reset=true;q.needs_keyframe=true;q.epoch+=1;
-                                *stream.latest.lock().unwrap()=None;stream.queue.1.notify_all();
-                                request(stream.config.stream_id,stream.config.generation);
-                            }
-                        }
-                        Err(error)=>{event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"reason":error.to_string()}));break;}
-                    }
-                }
-                let (frame, stats, generation, queue, epoch, config_epoch, fps, cursor_revision) = {
-                    let map = streams.lock().unwrap();
-                    let Some(stream) = map.get(&id) else {
-                        current=None;
-                        if !cleared || last_viewport!=viewport {cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;}
-                        let _=gpu.poll();
-                        continue;
-                    };
-                    let q = stream.queue.0.lock().unwrap();
-                    let frame = stream.latest.lock().unwrap().clone();
-                    (frame, stream.stats.clone(), stream.config.generation, q.packets.len(), q.epoch, stream.config.epoch, stream.config.fps, stream.cursor.revision)
-                };
-                if previous.0 != id || previous.1 != generation || last_epoch!=epoch || last_config_epoch!=config_epoch {
-                    current=None; previous=(id,generation,0);last_frames=0;last_displayed=0;last_bytes=0;samples.clear();
-                    if last_epoch!=epoch {let s=stats.lock().unwrap();last_frames=s.frames;last_displayed=s.displayed;last_bytes=s.bytes;}
-                    last_epoch=epoch;
-                    last_config_epoch=config_epoch;
-                }
-                if frame.is_some() { current=frame; }
-                if (current.is_none() || !viewport.visible) && (!cleared || last_viewport!=viewport) {
-                    cleared=display.as_mut().unwrap().clear(viewport).unwrap_or(false);last_viewport=viewport;
-                }
-                let mut first_frame=false;
-                let mut cursor_changed=false;
-                if viewport.visible {
-                    if let Some((_, _, _, sequence, _)) = current.as_ref() {
-                        if previous != (id, generation, *sequence) || last_viewport != viewport || last_cursor!=cursor_revision {
-                            let started=Instant::now();
-                            let mut selected=None;
-                            let mut acquired=None;
-                            let mut selected_cursor=0;
-                            match display.as_mut().unwrap().draw_latest_cursor(viewport, || {
-                                let state=thread_state.0.lock().unwrap();
-                                if state.closed || state.suspended || state.stream!=id || state.viewport!=viewport {return None;}
-                                let map=streams.lock().unwrap();
-                                let stream=map.get(&id)?;
-                                let q=stream.queue.0.lock().unwrap();
-                                if stream.config.generation!=generation || stream.config.epoch!=config_epoch || q.epoch!=epoch || q.closed {return None;}
-                                let frame=stream.latest.lock().unwrap().clone().or_else(||current.clone())?;
-                                acquired=Some(Instant::now());
-                                stream.acquired.store(frame.3,Ordering::Release);
-                                selected_cursor=stream.cursor.revision;
-                                let cursor=if show_remote_cursor {
-                                    stream.cursor.overlay(frame.4.frame.cursor_embedded)
-                                } else {
-                                    Default::default()
-                                };
-                                let output=frame.0.clone();selected=Some(frame);Some((output,cursor))
-                            }) {
-                                Ok(true) => {
-                                    let (frame, received, decoded, sequence, trace)=selected.as_ref().unwrap();
-                                    display_failures=0;
-                                    cleared=false;
-                                    let mut s=stats.lock().unwrap();
-                                    if previous.2 != *sequence {
-                                        first_frame=previous.2==0;
-                                        cursor_changed=cursor_embedded!=trace.frame.cursor_embedded;
-                                        cursor_embedded=trace.frame.cursor_embedded;
-                                        s.displayed+=1;s.lag_ms=received.elapsed().as_millis() as u32;
-                                        s.pending_ms=acquired.unwrap().saturating_duration_since(*decoded).as_secs_f64()*1000.0;
-                                        let submitted=vnt_proto::transport::now_us();
-                                        let acquired_us=submitted.saturating_sub(acquired.unwrap().elapsed().as_micros() as u64);
-                                        s.metrics.submitted(trace,acquired_us,submitted,fps);
-                                        s.pipeline=s.metrics.snapshot();
-                                        crate::telemetry::record(id,generation,frame.info.pts,trace,acquired_us,submitted);
-                                        event(serde_json::json!({"type":"cursorMode","streamId":id,"generation":generation,"embedded":trace.frame.cursor_embedded}));
-                                        samples.push_back(s.lag_ms);if samples.len()>240 {samples.pop_front();}
-                                    }
-                                    s.acquire_ms=acquired.unwrap().duration_since(started).as_secs_f64()*1000.0;
-                                    s.submit_ms=acquired.unwrap().elapsed().as_secs_f64()*1000.0;
-                                    previous=(id,generation,*sequence);last_viewport=viewport;
-                                    last_cursor=selected_cursor;
-                                    current=selected;
-                                }
-                                Ok(false) => {retry_present=true;},
-                                Err(e) => {
-                                    let failed = {
-                                        let map = streams.lock().unwrap();
-                                        map.get(&id).filter(|s| s.config.generation == generation && s.config.epoch == config_epoch && s.config.video_format != 0).map(|s| {
-                                            let mut q = s.queue.0.lock().unwrap();
-                                            let notify = q.close();
-                                            s.queue.1.notify_all(); *s.latest.lock().unwrap() = None;
-                                            (notify, s.config.epoch)
-                                        })
-                                    };
-                                    if let Some((notify, epoch)) = failed {
-                                        current = None;
-                                        if notify { event(serde_json::json!({"type":"videoFormatDowngrade","streamId":id,"generation":generation,"epoch":epoch,"reason":e.to_string()})); }
-                                        continue;
-                                    }
-                                    display_failures+=1;
-                                    if display_failures>=3 {
-                                        event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"streamId":id,"generation":generation,"reason":format!("无法恢复原生显示：{e}")}));break;
-                                    }
-                                    stats.lock().unwrap().reason = format!("视频显示恢复中：{e}");
-                                    drop(display.take());
-                                    match unsafe { Display::new(gpu.clone(), window.target()) } {
-                                        Ok(recreated)=>{display=Some(recreated);last_viewport=Viewport::default();}
-                                        Err(error)=>{event(serde_json::json!({"type":"rendererError","viewLabel":view_label,"streamId":id,"generation":generation,"reason":error.to_string()}));break;}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if first_frame || cursor_changed || last_stats.elapsed() >= Duration::from_millis(500) {
-                    let mut s=stats.lock().unwrap(); let elapsed=last_stats.elapsed().as_secs_f64();
-                    s.fps=((s.frames.saturating_sub(last_frames)) as f64/elapsed).round() as u32;
-                    s.displayed_fps=((s.displayed.saturating_sub(last_displayed)) as f64/elapsed).round() as u32;
-                    s.bitrate_kbps=(s.bytes.saturating_sub(last_bytes) as f64*8.0/elapsed/1000.0).round() as u32;
-                    s.queue_size=queue;
-                    s.gpu_ms=display.as_ref().and_then(Display::gpu_ms);
-                    let mut sorted:Vec<_>=samples.iter().copied().collect();sorted.sort_unstable();
-                    s.p95_ms=sorted.get(sorted.len().saturating_sub(1)*95/100).copied().unwrap_or(0);
-                    if last_log.elapsed()>=Duration::from_secs(5) {
-                        log::info!("native-video stream={id} generation={generation} decoded_fps={} submitted_fps={} decode_ms={:.2} pending_ms={:.2} acquire_ms={:.2} submit_ms={:.2} gpu_ms={:?} queue={} dropped={}",s.fps,s.displayed_fps,s.decode_ms,s.pending_ms,s.acquire_ms,s.submit_ms,s.gpu_ms,s.queue_size,s.dropped_decoded);
-                        last_log=Instant::now();
-                    }
-                    last_frames=s.frames; last_displayed=s.displayed;last_bytes=s.bytes; last_stats=Instant::now();
-                    let value=serde_json::json!({"type":"rendererStats", "viewLabel":view_label,"streamId":id,"generation":generation,"stats":*s,"frameReady":previous.2!=0,"cursorEmbedded":cursor_embedded});
-                    drop(s);event(value);
-                }
-                let _ = gpu.poll();
-            }
-            let _ = gpu.wait();
-        })?;
-        if let Err(error) = ready_rx.recv()? {
-            let _ = worker.join();
-            anyhow::bail!(error);
-        }
-        self.views.lock().unwrap().insert(
-            label,
-            View {
-                state,
-                wake: self.wake.clone(),
-                worker: Some(worker),
-            },
-        );
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    pub fn viewport(&self, label: &str, stream: u32, viewport: Viewport) {
-        let views = self.views.lock().unwrap();
-        if viewport.visible {
-            for view in views
-                .iter()
-                .filter(|(other, _)| other.as_str() != label)
-                .map(|(_, view)| view)
-            {
-                let mut state = view.state.0.lock().unwrap();
-                if state.stream == stream {
-                    state.stream = 0;
-                    state.viewport.visible = false;
-                    view.state.1.notify_one();
-                }
-            }
-        }
-        if let Some(view) = views.get(label) {
-            let mut state = view.state.0.lock().unwrap();
-            state.stream = stream;
-            state.viewport = viewport;
-            view.state.1.notify_one();
-        }
-        self.wake.notify();
-    }
-    #[cfg(target_os = "macos")]
-    pub fn detach(&self, label: &str) {
-        let _operation = self.view_operations.lock().unwrap();
-        let view = self.views.lock().unwrap().remove(label);
-        drop(view);
-    }
-    #[cfg(target_os = "macos")]
-    pub fn suspend(&self, label: &str, suspended: bool) {
-        if let Some(view) = self.views.lock().unwrap().get(label) {
-            let mut state = view.state.0.lock().unwrap();
-            if state.suspended != suspended {
-                state.suspended = suspended;
-                self.wake.notify();
-            }
-        }
-    }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.views.get_mut().unwrap().clear();
-        self.streams.lock().unwrap().clear();
     }
 }
 

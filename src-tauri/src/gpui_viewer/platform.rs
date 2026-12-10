@@ -12,6 +12,8 @@ use vnt_render::gpu::{Gpu, WindowTarget};
 
 pub(super) struct PaintTarget {
     pub device: *mut c_void,
+    #[cfg(target_os = "macos")]
+    pub command_queue: *mut c_void,
     pub target: WindowTarget,
     pub width: u32,
     pub height: u32,
@@ -49,7 +51,10 @@ mod native {
 
     impl NativeWindow {
         pub(crate) fn new(window: &Window) -> Result<Self, String> {
-            match HasWindowHandle::window_handle(window).map_err(|error| error.to_string())?.as_raw() {
+            match HasWindowHandle::window_handle(window)
+                .map_err(|error| error.to_string())?
+                .as_raw()
+            {
                 RawWindowHandle::Win32(handle) => Ok(Self(handle.hwnd.get() as usize)),
                 _ => Err("获取远控窗口句柄失败".into()),
             }
@@ -62,7 +67,9 @@ mod native {
             gpui_renderer_d3d11::paint_window_background(self.0, move |target| {
                 paint(PaintTarget {
                     device: target.device,
-                    target: WindowTarget { render_target: target.render_target },
+                    target: WindowTarget {
+                        render_target: target.render_target,
+                    },
                     width: target.width,
                     height: target.height,
                 });
@@ -83,8 +90,8 @@ mod native {
         }
     }
 
-    pub(crate) unsafe fn borrow_device(raw: *mut c_void) -> anyhow::Result<Arc<Gpu>> {
-        unsafe { Gpu::from_d3d11(raw) }
+    pub(crate) unsafe fn borrow_device(target: &PaintTarget) -> anyhow::Result<Arc<Gpu>> {
+        unsafe { Gpu::from_d3d11(target.device) }
     }
 
     pub(crate) fn hide_cursor() {
@@ -98,7 +105,10 @@ mod native {
     use gpui::ApplicationHandle;
     use gpui_platform_apple::metal_renderer::paint_window_background;
     use gpui_platform_macos::MacPlatform;
-    use objc2::{class, msg_send, runtime::{AnyObject, Bool}};
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool},
+    };
     use std::cell::OnceCell;
 
     pub(crate) use gpui_platform_apple::metal_renderer::BackgroundPaintGuard as PaintGuard;
@@ -127,8 +137,9 @@ mod native {
 
     impl NativeWindow {
         pub(crate) fn new(window: &Window) -> Result<Self, String> {
-            let RawWindowHandle::AppKit(handle) =
-                HasWindowHandle::window_handle(window).map_err(|error| error.to_string())?.as_raw()
+            let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)
+                .map_err(|error| error.to_string())?
+                .as_raw()
             else {
                 return Err("获取远控窗口句柄失败".into());
             };
@@ -140,19 +151,28 @@ mod native {
             if window.is_null() || layer.is_null() {
                 return Err("获取远控窗口的 Metal 表面失败".into());
             }
-            Ok(Self { window, layer: layer as usize })
+            Ok(Self {
+                window,
+                layer: layer as usize,
+            })
         }
 
         pub(crate) fn register_background(
             &self,
             mut paint: impl FnMut(PaintTarget) -> bool + 'static,
         ) -> PaintGuard {
-            paint_window_background(self.layer, move |target| paint(PaintTarget {
-                device: target.device,
-                target: WindowTarget { command_buffer: target.command_buffer, texture: target.texture },
-                width: target.width,
-                height: target.height,
-            }))
+            paint_window_background(self.layer, move |target| {
+                paint(PaintTarget {
+                    device: target.device,
+                    command_queue: target.command_queue,
+                    target: WindowTarget {
+                        command_buffer: target.command_buffer,
+                        texture: target.texture,
+                    },
+                    width: target.width,
+                    height: target.height,
+                })
+            })
         }
 
         pub(crate) fn minimized(&self) -> bool {
@@ -171,12 +191,47 @@ mod native {
         }
     }
 
-    pub(crate) unsafe fn borrow_device(raw: *mut c_void) -> anyhow::Result<Arc<Gpu>> {
-        unsafe { Gpu::from_metal(raw) }
+    pub(crate) unsafe fn borrow_device(target: &PaintTarget) -> anyhow::Result<Arc<Gpu>> {
+        unsafe { Gpu::from_metal(target.device, target.command_queue) }
     }
 
     pub(crate) fn hide_cursor() {
         let _: () = unsafe { msg_send![class!(NSCursor), setHiddenUntilMouseMoves: Bool::YES] };
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+        fn CGGetLastMouseDelta(x: *mut i32, y: *mut i32);
+    }
+
+    pub(crate) struct RelativePointer(i64, i64);
+
+    impl RelativePointer {
+        pub(crate) fn capture() -> Result<Self, String> {
+            if unsafe { CGAssociateMouseAndMouseCursorPosition(0) } != 0 {
+                return Err("无法锁定鼠标指针".into());
+            }
+            hide_cursor();
+            Ok(Self(0, 0))
+        }
+
+        pub(crate) fn moved(&mut self) -> crate::client::InputArg {
+            let (mut x, mut y) = (0, 0);
+            unsafe { CGGetLastMouseDelta(&mut x, &mut y) };
+            self.0 += i64::from(x);
+            self.1 += i64::from(y);
+            crate::client::InputArg::MouseRelative {
+                total_x: self.0,
+                total_y: self.1,
+            }
+        }
+    }
+
+    impl Drop for RelativePointer {
+        fn drop(&mut self) {
+            unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        }
     }
 }
 

@@ -7,8 +7,6 @@ mod hdr_test;
 pub mod session;
 mod telemetry;
 pub use gpu::Viewport;
-#[cfg(target_os = "macos")]
-pub use session::NativeWindow;
 pub use session::Session;
 #[cfg(all(test, target_os = "macos"))]
 mod metal_test;

@@ -61,9 +61,17 @@ struct Open {
 fn receive_windows(mut rx: mpsc::Receiver<Open>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(open) = rx.recv().await {
-            let Open { app, label, params, ready } = open;
-            let result = cx.update(|cx| create(app, label, params, cx))
-                .await.map(|_| ()).map_err(|error| error.to_string());
+            let Open {
+                app,
+                label,
+                params,
+                ready,
+            } = open;
+            let result = cx
+                .update(|cx| create(app, label, params, None, cx))
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
             let _ = ready.send(result);
         }
     })
@@ -101,6 +109,7 @@ fn create(
     app: tauri::AppHandle,
     label: String,
     params: ConnectParams,
+    detached: Option<Detached>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<Viewer>>> {
     let title = format!("{} · VNT Remote", params.host);
@@ -122,7 +131,7 @@ fn create(
         move |window, cx| {
             #[cfg(target_os = "macos")]
             window.set_native_titlebar_visibility(false);
-            cx.new(|cx| Viewer::new(app, label, params, window, cx))
+            cx.new(|cx| Viewer::new(app, label, params, detached, window, cx))
         },
     )
 }
@@ -182,7 +191,7 @@ impl VideoPaint {
             .as_ref()
             .is_none_or(|(previous, _, _)| *previous != device)
         {
-            let new_device = unsafe { platform::borrow_device(target.device) }
+            let new_device = unsafe { platform::borrow_device(&target) }
                 .and_then(|gpu| Ok((device, gpu.clone(), WindowPainter::new(gpu)?)));
             match new_device {
                 Ok(gpu) => {
@@ -236,10 +245,18 @@ impl VideoPaint {
     }
 }
 
+#[derive(Clone)]
+struct Detached {
+    owner: String,
+    generation: u64,
+    stream: u32,
+}
+
 struct Viewer {
     app: tauri::AppHandle,
     label: String,
     params: ConnectParams,
+    detached: Option<Detached>,
     native: Option<NativeWindow>,
     focus: FocusHandle,
     telemetry: Telemetry,
@@ -258,6 +275,8 @@ struct Viewer {
     keyboard: Option<KeyboardCapture>,
     buttons: u8,
     relative: bool,
+    #[cfg(target_os = "macos")]
+    relative_pointer: Option<platform::RelativePointer>,
     refresh_at: Instant,
     heartbeat: Instant,
     latest: Option<[u64; 4]>,
@@ -271,6 +290,7 @@ impl Viewer {
         app: tauri::AppHandle,
         label: String,
         params: ConnectParams,
+        detached: Option<Detached>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -290,7 +310,10 @@ impl Viewer {
                 (None, None)
             }
         };
-        let telemetry = Arc::new(Mutex::new(HashMap::new()));
+        let telemetry = detached
+            .as_ref()
+            .and_then(|screen| TELEMETRY.get()?.lock().unwrap().get(&screen.owner).cloned())
+            .unwrap_or_default();
         TELEMETRY
             .get_or_init(Default::default)
             .lock()
@@ -313,19 +336,31 @@ impl Viewer {
         let connect_app = app.clone();
         let connect_label = label.clone();
         let connect_params = params.clone();
+        let existing = detached.clone();
         let (send, connected) = oneshot::channel();
         tauri::async_runtime::spawn(async move {
             let result = match first_paint.await {
                 Ok(Ok(device)) => {
-                    crate::commands::connect_control(
-                        connect_app.clone(),
-                        &connect_app.state::<AppState>(),
-                        &connect_label,
-                        connect_params,
-                        None,
-                        Some(device),
-                    )
-                    .await
+                    let state = connect_app.state::<AppState>();
+                    if let Some(screen) = existing {
+                        state
+                            .client
+                            .lock()
+                            .unwrap()
+                            .get(&screen.owner)
+                            .filter(|connection| connection.is_current(screen.generation))
+                            .and_then(|connection| connection.info.clone())
+                            .ok_or("会话已结束".into())
+                    } else {
+                        crate::commands::connect_control(
+                            connect_app.clone(),
+                            &state,
+                            &connect_label,
+                            connect_params,
+                            device,
+                        )
+                        .await
+                    }
                 }
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err("远程窗口已关闭".into()),
@@ -341,19 +376,30 @@ impl Viewer {
             }
         })
         .detach();
+        let window_handle = window.window_handle();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
-            if view
-                .update(cx, |view, cx| {
-                    if view.update_video() {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
-                break;
+            match view.update(cx, |view, cx| {
+                if view
+                    .detached
+                    .as_ref()
+                    .is_some_and(|screen| !view.screen_exists(screen))
+                {
+                    return false;
+                }
+                if view.update_video() {
+                    cx.notify();
+                }
+                true
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+                    break;
+                }
+                Err(_) => break,
             }
         })
         .detach();
@@ -361,6 +407,7 @@ impl Viewer {
             app,
             label,
             params,
+            detached,
             native,
             focus,
             telemetry,
@@ -379,6 +426,8 @@ impl Viewer {
             keyboard: None,
             buttons: 0,
             relative: false,
+            #[cfg(target_os = "macos")]
+            relative_pointer: None,
             refresh_at: Instant::now(),
             heartbeat: Instant::now(),
             latest: None,
@@ -388,16 +437,53 @@ impl Viewer {
         }
     }
 
+    fn connection<'a>(
+        &self,
+        clients: &'a HashMap<String, crate::connections::Connections>,
+    ) -> Option<&'a crate::connections::Connections> {
+        let owner = self
+            .detached
+            .as_ref()
+            .map_or(&self.label, |screen| &screen.owner);
+        clients.get(owner).filter(|connection| {
+            self.detached
+                .as_ref()
+                .is_none_or(|screen| connection.is_current(screen.generation))
+        })
+    }
+
+    fn screen_exists(&self, screen: &Detached) -> bool {
+        let state = self.app.state::<AppState>();
+        let clients = state.client.lock().unwrap();
+        self.connection(&clients)
+            .and_then(|connection| connection.handle.as_ref())
+            .is_some_and(|handle| {
+                !handle.is_closed()
+                    && handle
+                        .bridge
+                        .views
+                        .lock()
+                        .unwrap()
+                        .get(&screen.stream)
+                        .is_some_and(|view| view.label == self.label)
+            })
+    }
+
+    fn needs_screen_activation(&self, stream: u32) -> bool {
+        let state = self.app.state::<AppState>();
+        let clients = state.client.lock().unwrap();
+        self.connection(&clients)
+            .and_then(|connection| connection.handle.as_ref())
+            .is_some_and(|handle| handle.screens.lock().unwrap().active_stream_id != stream)
+    }
+
     fn connected(&mut self, result: Result<ClientSessionInfo, String>, cx: &mut Context<Self>) {
         self.connecting = false;
         match result {
             Ok(info) => {
                 let state = self.app.state::<AppState>();
-                let video = state
-                    .client
-                    .lock()
-                    .unwrap()
-                    .get(&self.label)
+                let video = self
+                    .connection(&state.client.lock().unwrap())
                     .and_then(|connection| connection.video.clone());
                 if let Some(video) = video {
                     let mut frames = video.renderer.observe_window_frames();
@@ -426,7 +512,7 @@ impl Viewer {
     }
 
     fn reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.connecting {
+        if self.connecting || self.detached.is_some() {
             return;
         }
         let Some(device) = self
@@ -440,6 +526,7 @@ impl Viewer {
         };
         self.release();
         self.render.borrow_mut().video = None;
+        self.telemetry.lock().unwrap().clear();
         self.latest = None;
         self.connecting = true;
         self.error = None;
@@ -453,8 +540,7 @@ impl Viewer {
                 &app.state::<AppState>(),
                 &label,
                 params,
-                None,
-                Some(device),
+                device,
             )
             .await;
             let _ = send.send(result);
@@ -476,18 +562,18 @@ impl Viewer {
         let screen_state = {
             let state = self.app.state::<AppState>();
             let clients = state.client.lock().unwrap();
-            clients
-                .get(&self.label)
+            self.connection(&clients)
                 .and_then(|c| c.handle.as_ref())
                 .map(|handle| {
                     (
                         handle.screens.clone(),
                         handle.visibility.clone(),
+                        handle.bridge.views.clone(),
                         handle.is_closed(),
                     )
                 })
         };
-        if let Some((screens, visibility, closed)) = screen_state {
+        if let Some((screens, visibility, views, closed)) = screen_state {
             if closed {
                 self.release();
                 let reason = self
@@ -501,8 +587,19 @@ impl Viewer {
                 changed |= self.error.as_ref() != Some(&reason);
                 self.error = Some(reason);
             } else {
-                let screens = screens.lock().unwrap().clone();
-                let active = screens.active_stream_id;
+                let mut screens = screens.lock().unwrap().clone();
+                let views = views.lock().unwrap();
+                screens.screens.retain(|s| match &self.detached {
+                    Some(screen) => s.stream_id == screen.stream,
+                    None => !views.contains_key(&s.stream_id),
+                });
+                drop(views);
+                let active = screens
+                    .screens
+                    .iter()
+                    .find(|s| s.available && s.stream_id == screens.active_stream_id)
+                    .or_else(|| screens.screens.iter().find(|s| s.available))
+                    .map_or(0, |screen| screen.stream_id);
                 let route = screens
                     .screens
                     .iter()
@@ -553,7 +650,13 @@ impl Viewer {
             .map(|frame| frame.stamp);
         changed |= latest != self.latest;
         self.latest = latest;
-        if let Some(error) = render.error.take() {
+        let renderer_error = self.telemetry.lock().unwrap().remove("renderer://error");
+        if let Some(error) = render.error.take().or_else(|| {
+            renderer_error
+                .as_ref()
+                .and_then(|value| value["reason"].as_str())
+                .map(str::to_owned)
+        }) {
             self.error = Some(error);
             changed = true;
         }
@@ -579,10 +682,13 @@ impl Viewer {
         if self.info.as_ref().is_none_or(|info| info.view_only) {
             return;
         }
-        let loss_tolerant = matches!(event, InputArg::MouseMove { .. } | InputArg::Heartbeat);
+        let loss_tolerant = matches!(
+            event,
+            InputArg::MouseMove { .. } | InputArg::MouseRelative { .. } | InputArg::Heartbeat
+        );
         let state = self.app.state::<AppState>();
         let clients = state.client.lock().unwrap();
-        let Some(handle) = clients.get(&self.label).and_then(|c| c.handle.as_ref()) else {
+        let Some(handle) = self.connection(&clients).and_then(|c| c.handle.as_ref()) else {
             return;
         };
         if !handle.control_available()
@@ -611,6 +717,8 @@ impl Viewer {
         drop(capture);
         self.buttons = 0;
         self.relative = false;
+        #[cfg(target_os = "macos")]
+        self.relative_pointer.take();
     }
 
     fn pointer(&mut self, position: Point<Pixels>, allow_capture: bool) -> bool {
@@ -651,11 +759,11 @@ impl Viewer {
             } else {
                 let state = self.app.state::<AppState>();
                 let clients = state.client.lock().unwrap();
-                if let Some((native, handle)) = self.native.as_ref().zip(clients
-                    .get(&self.label)
-                    .and_then(|c| c.handle.as_ref())
-                    .filter(|h| h.control_available()))
-                {
+                if let Some((native, handle)) = self.native.as_ref().zip(
+                    self.connection(&clients)
+                        .and_then(|c| c.handle.as_ref())
+                        .filter(|h| h.control_available()),
+                ) {
                     match native.capture_keyboard(handle, area, self.route) {
                         Ok(keyboard) => self.keyboard = Some(keyboard),
                         Err(error) => self.error = Some(error),
@@ -686,6 +794,14 @@ impl Viewer {
             && !self.relative
         {
             if self.pointer(position, false) {
+                #[cfg(target_os = "macos")]
+                match platform::RelativePointer::capture() {
+                    Ok(pointer) => self.relative_pointer = Some(pointer),
+                    Err(error) => {
+                        self.error = Some(error);
+                        return;
+                    }
+                }
                 self.relative = true;
                 self.pointer(position, true);
             }
@@ -703,13 +819,8 @@ impl Viewer {
 
     fn sas(&mut self, cx: &mut Context<Self>) {
         let state = self.app.state::<AppState>();
-        if let Some(handle) = state
-            .client
-            .lock()
-            .unwrap()
-            .get(&self.label)
-            .and_then(|c| c.handle.as_ref())
-        {
+        let clients = state.client.lock().unwrap();
+        if let Some(handle) = self.connection(&clients).and_then(|c| c.handle.as_ref()) {
             if let Err(error) = handle.send_sas() {
                 self.error = Some(error);
             }
@@ -717,17 +828,19 @@ impl Viewer {
         cx.notify();
     }
 
-    fn switch_screen(&mut self, stream: u32, cx: &mut Context<Self>) {
+    fn screen_command(&mut self, stream: u32, close: bool, cx: &mut Context<Self>) {
         self.release();
         let state = self.app.state::<AppState>();
-        if let Some(handle) = state
-            .client
-            .lock()
-            .unwrap()
-            .get(&self.label)
-            .and_then(|c| c.handle.as_ref())
-        {
-            let revision = handle.screens.lock().unwrap().revision;
+        let clients = state.client.lock().unwrap();
+        if let Some(handle) = self.connection(&clients).and_then(|c| c.handle.as_ref()) {
+            let screens = handle.screens.lock().unwrap();
+            if !close && screens.active_stream_id == stream {
+                self.screens_open = false;
+                cx.notify();
+                return;
+            }
+            let revision = screens.revision;
+            drop(screens);
             let previous = handle
                 .screen_input_enabled
                 .swap(false, std::sync::atomic::Ordering::AcqRel);
@@ -737,7 +850,7 @@ impl Viewer {
                     .try_send(ControlMessage::ScreenCommand(pb::ScreenCommand {
                         stream_id: stream,
                         revision,
-                        action: 0,
+                        action: i32::from(close),
                     }))
             {
                 handle
@@ -747,6 +860,67 @@ impl Viewer {
             }
         }
         self.screens_open = false;
+        cx.notify();
+    }
+
+    fn detach_screen(&mut self, stream: u32, cx: &mut Context<Self>) {
+        if self.detached.is_some() || self.screens.len() < 2 {
+            return;
+        }
+        self.release();
+        let state = self.app.state::<AppState>();
+        let clients = state.client.lock().unwrap();
+        let Some(connection) = self.connection(&clients) else {
+            return;
+        };
+        let Some(handle) = connection
+            .handle
+            .as_ref()
+            .filter(|handle| handle.control_available())
+        else {
+            return;
+        };
+        let id = state
+            .next_window
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let label = format!("remote-screen-{id}");
+        if let Err(error) = handle.bridge.detach(stream, label.clone()) {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        handle.bridge.refresh_views();
+        let child = Detached {
+            owner: self.label.clone(),
+            generation: connection.generation(),
+            stream,
+        };
+        drop(clients);
+        self.screens_open = false;
+        let app = self.app.clone();
+        let params = self.params.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .update(|cx| create(app.clone(), label, params, Some(child.clone()), cx))
+                .await;
+            if let Err(error) = result {
+                let state = app.state::<AppState>();
+                let clients = state.client.lock().unwrap();
+                if let Some(handle) = clients
+                    .get(&child.owner)
+                    .filter(|connection| connection.is_current(child.generation))
+                    .and_then(|connection| connection.handle.as_ref())
+                {
+                    handle.bridge.views.lock().unwrap().remove(&stream);
+                }
+                drop(clients);
+                let _ = view.update(cx, |view, cx| {
+                    view.error = Some(error.to_string());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -769,10 +943,15 @@ impl Drop for Viewer {
         if let Some(map) = VISIBILITY.get() {
             map.lock().unwrap().remove(&self.label);
         }
+        let video = self.render.borrow_mut().video.take();
+        if let Some(screen) = self.detached.take() {
+            close_detached(self.app.clone(), &self.label, screen);
+            tauri::async_runtime::spawn_blocking(move || drop(video));
+            return;
+        }
         let state = self.app.state::<AppState>();
         state.resolution_notices.lock().unwrap().remove(&self.label);
         let connection = state.client.lock().unwrap().remove(&self.label);
-        let video = self.render.borrow_mut().video.take();
         tauri::async_runtime::spawn_blocking(move || {
             drop(connection);
             drop(video);
@@ -781,12 +960,67 @@ impl Drop for Viewer {
     }
 }
 
+fn close_detached(app: tauri::AppHandle, label: &str, screen: Detached) {
+    let state = app.state::<AppState>();
+    let clients = state.client.lock().unwrap();
+    let Some(handle) = clients
+        .get(&screen.owner)
+        .filter(|connection| connection.is_current(screen.generation))
+        .and_then(|connection| connection.handle.as_ref())
+    else {
+        return;
+    };
+    let owns = handle
+        .bridge
+        .views
+        .lock()
+        .unwrap()
+        .get(&screen.stream)
+        .is_some_and(|view| view.label == label);
+    if !owns {
+        return;
+    }
+    handle.bridge.close_view(screen.stream);
+    drop(clients);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            {
+                let state = app.state::<AppState>();
+                let clients = state.client.lock().unwrap();
+                let Some(handle) = clients
+                    .get(&screen.owner)
+                    .filter(|connection| connection.is_current(screen.generation))
+                    .and_then(|connection| connection.handle.as_ref())
+                else {
+                    break;
+                };
+                let screens = handle.screens.lock().unwrap();
+                if handle.is_closed()
+                    || !screens.screens.iter().any(|s| s.stream_id == screen.stream)
+                {
+                    break;
+                }
+                if handle.control_available() {
+                    let _ = handle.control_tx.try_send(ControlMessage::ScreenCommand(
+                        pb::ScreenCommand {
+                            stream_id: screen.stream,
+                            revision: screens.revision,
+                            action: 1,
+                        },
+                    ));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+}
+
 fn route_id(route: ScreenInputTarget) -> (u32, u32, u64) {
     (route.stream_id, route.generation, route.revision)
 }
 
 fn control(
-    id: &'static str,
+    id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -811,6 +1045,8 @@ fn caption(area: Div, fullscreen: bool) -> Div {
     let area = area.on_mouse_down(MouseButton::Left, |event, window, _| {
         if event.click_count == 1 {
             window.start_window_move();
+        } else if event.click_count == 2 {
+            window.zoom_window();
         }
     });
     area
@@ -819,6 +1055,7 @@ fn caption(area: Div, fullscreen: bool) -> Div {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = window.is_fullscreen();
+        let maximized = window.is_maximized();
         let render = self.render.clone();
         let has_frame = self.latest.is_some();
         let toolbar = !fullscreen
@@ -861,95 +1098,128 @@ impl Render for Viewer {
         drop(stats);
         let throughput = ["downloadBytesPerSecond", "uploadBytesPerSecond"]
             .map(|key| traffic[key].as_f64().unwrap_or(0.) / 1024.);
-        let top =
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .h(px(36.))
-                .bg(rgb(0x151922))
-                .child(
-                    caption(
-                        div().h_full().flex().items_center().gap_2().px_1(),
-                        fullscreen,
-                    )
-                    .child(div().text_color(rgb(0x62bbff)).child("V"))
-                    .child(self.params.host.clone()),
+        let top = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(36.))
+            .bg(rgb(0x151922))
+            .child(
+                caption(
+                    div().h_full().flex().items_center().gap_2().px_1(),
+                    fullscreen,
                 )
-                .child(control(
-                    "screens",
-                    format!("{screen_name} ▾"),
-                    cx.listener(|view, _, _, cx| {
-                        view.screens_open = !view.screens_open;
-                        cx.notify();
-                    }),
-                ))
-                .child(
-                    caption(
-                        div().flex_1().h_full().flex().items_center().gap_2(),
-                        fullscreen,
-                    )
-                    .text_color(rgb(0xbac5d6))
-                    .child(format)
-                    .when(self.info.is_some(), |metrics| {
-                        metrics.child(format!("↓ {:.0} KB/s   ↑ {:.0} KB/s", throughput[0], throughput[1]))
-                    })
-                    .child(rtt),
+                .child(div().text_color(rgb(0x62bbff)).child("V"))
+                .child(self.params.host.clone()),
+            )
+            .child(control(
+                "screens",
+                format!("{screen_name} ▾"),
+                cx.listener(|view, _, _, cx| {
+                    view.screens_open = !view.screens_open;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                caption(
+                    div().flex_1().h_full().flex().items_center().gap_2(),
+                    fullscreen,
                 )
-                .when(
-                    self.info
-                        .as_ref()
-                        .is_some_and(|i| !i.view_only && i.host_edition == "installed"),
-                    |top| {
-                        top.child(control(
-                            "sas",
-                            "Ctrl+Alt+Del",
-                            cx.listener(|view, _, _, cx| view.sas(cx)),
-                        ))
-                    },
-                )
-                .child(control(
-                    "details",
-                    "详情",
-                    cx.listener(|view, _, _, cx| {
-                        view.release();
-                        view.details = !view.details;
-                        if view.details {
-                            view.sample_diagnostics();
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .child(control("minimize", "−", |_, window, _| {
+                .text_color(rgb(0xbac5d6))
+                .child(format)
+                .when(self.info.is_some(), |metrics| {
+                    metrics.child(format!(
+                        "↓ {:.0} KB/s   ↑ {:.0} KB/s",
+                        throughput[0], throughput[1]
+                    ))
+                })
+                .child(rtt),
+            )
+            .when(
+                self.info
+                    .as_ref()
+                    .is_some_and(|i| !i.view_only && i.host_edition == "installed"),
+                |top| {
+                    top.child(control(
+                        "sas",
+                        "Ctrl+Alt+Del",
+                        cx.listener(|view, _, _, cx| view.sas(cx)),
+                    ))
+                },
+            )
+            .child(control(
+                "details",
+                "详情",
+                cx.listener(|view, _, _, cx| {
+                    view.release();
+                    view.details = !view.details;
+                    if view.details {
+                        view.sample_diagnostics();
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(control(
+                "fullscreen",
+                if fullscreen { "退出全屏" } else { "全屏" },
+                cx.listener(|view, _, window, cx| view.toggle_fullscreen(window, cx)),
+            ))
+            .when(!fullscreen, |top| {
+                top.child(control("minimize", "−", |_, window, _| {
                     window.minimize_window()
                 }))
                 .child(control(
-                    "fullscreen",
-                    if fullscreen { "退出全屏" } else { "全屏" },
-                    cx.listener(|view, _, window, cx| view.toggle_fullscreen(window, cx)),
+                    "maximize",
+                    if maximized { "还原" } else { "最大化" },
+                    |_, window, _| {
+                        window.zoom_window();
+                    },
                 ))
-                .child(control("close", "×", |_, window, _| {
-                    window.remove_window()
-                }));
+            })
+            .child(control("close", "×", |_, window, _| {
+                window.remove_window()
+            }));
 
         let mut screen_list = div().flex().flex_wrap().gap_2().p_2().bg(rgb(0x151922));
         for screen in self.screens.iter().filter(|screen| screen.available) {
             let stream = screen.stream_id;
             screen_list = screen_list.child(
                 div()
-                    .id(("screen", stream as usize))
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .hover(|s| s.bg(rgb(0x26303e)))
-                    .child(format!(
-                        "{} · {}×{}",
-                        screen.name, screen.width, screen.height
-                    ))
-                    .on_click(cx.listener(move |view, _, _, cx| view.switch_screen(stream, cx))),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("screen", stream as usize))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .hover(|s| s.bg(rgb(0x26303e)))
+                            .child(format!(
+                                "{} · {}×{}",
+                                screen.name, screen.width, screen.height
+                            ))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.screen_command(stream, false, cx)
+                            })),
+                    )
+                    .when(self.detached.is_none() && self.screens.len() > 1, |row| {
+                        row.child(control(
+                            ("detach", stream as usize),
+                            "独立窗口",
+                            cx.listener(move |view, _, _, cx| view.detach_screen(stream, cx)),
+                        ))
+                        .child(control(
+                            ("stop-screen", stream as usize),
+                            "关闭屏幕",
+                            cx.listener(move |view, _, _, cx| {
+                                view.screen_command(stream, true, cx)
+                            }),
+                        ))
+                    }),
             );
         }
 
@@ -982,6 +1252,14 @@ impl Render for Viewer {
             )
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
                 view.pointer(event.position, true);
+                #[cfg(target_os = "macos")]
+                if let Some(movement) = view
+                    .relative_pointer
+                    .as_mut()
+                    .map(platform::RelativePointer::moved)
+                {
+                    view.send(movement);
+                }
             }))
             .on_scroll(cx.listener(|view, event: &ScrollEvent, _, _| {
                 if view.pointer(event.position, true) {
@@ -1006,7 +1284,14 @@ impl Render for Viewer {
                 .on_mouse_down(
                     button,
                     cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                        view.mouse_button(event.position, number, true);
+                        if let Some(route) = view
+                            .route
+                            .filter(|route| view.needs_screen_activation(route.stream_id))
+                        {
+                            view.screen_command(route.stream_id, false, cx);
+                        } else {
+                            view.mouse_button(event.position, number, true);
+                        }
                         cx.notify();
                     }),
                 )
@@ -1082,13 +1367,16 @@ impl Render for Viewer {
                         .items_center()
                         .gap_2()
                         .child(status)
-                        .when(self.error.is_some() && !self.connecting, |message| {
-                            message.child(control(
-                                "reconnect",
-                                "重新连接",
-                                cx.listener(|view, _, _, cx| view.reconnect(cx)),
-                            ))
-                        }),
+                        .when(
+                            self.error.is_some() && !self.connecting && self.detached.is_none(),
+                            |message| {
+                                message.child(control(
+                                    "reconnect",
+                                    "重新连接",
+                                    cx.listener(|view, _, _, cx| view.reconnect(cx)),
+                                ))
+                            },
+                        ),
                 )
             })
     }

@@ -16,8 +16,8 @@ fn main() {
     // The WebView tests and GPUI probe use the same Common Controls v6 manifest
     // as the application. tauri-build links this resource only for binaries.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let resource = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
-            .join("resource.lib");
+        let resource =
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("resource.lib");
         println!("cargo:rustc-link-arg-tests={}", resource.display());
         println!("cargo:rustc-link-arg-examples={}", resource.display());
     }

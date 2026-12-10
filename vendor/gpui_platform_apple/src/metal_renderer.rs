@@ -47,6 +47,7 @@ use std::{
 /// Borrowed objects valid during a window background paint callback.
 pub struct BackgroundTarget {
     pub device: *mut c_void,
+    pub command_queue: *mut c_void,
     pub command_buffer: *mut c_void,
     pub texture: *mut c_void,
     pub width: u32,
@@ -99,6 +100,7 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
+    command_queues: HashMap<u64, Retained<ProtocolObject<dyn MTLCommandQueue>>>,
 }
 
 impl Default for InstanceBufferPool {
@@ -106,6 +108,7 @@ impl Default for InstanceBufferPool {
         Self {
             buffer_size: 2 * 1024 * 1024,
             buffers: Vec::new(),
+            command_queues: HashMap::new(),
         }
     }
 }
@@ -405,7 +408,18 @@ impl MetalRenderer {
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
-        let command_queue = device.newCommandQueue().context("creating command queue")?;
+        // Windows in the same AppKit runtime can sample the same decoded
+        // textures. Reuse the queue so the decoder's copies precede both draws.
+        let command_queue = {
+            use std::collections::hash_map::Entry;
+            let mut pool = instance_buffer_pool.lock();
+            match pool.command_queues.entry(device.registryID()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => entry.insert(
+                    device.newCommandQueue().context("creating command queue")?,
+                ).clone(),
+            }
+        };
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         #[expect(
             clippy::arc_with_non_send_sync,
@@ -767,6 +781,7 @@ impl MetalRenderer {
                 };
                 paint(BackgroundTarget {
                     device: Retained::as_ptr(&self.device).cast_mut().cast(),
+                    command_queue: Retained::as_ptr(&command_queue).cast_mut().cast(),
                     command_buffer: Retained::as_ptr(&command_buffer).cast_mut().cast(),
                     texture: ptr::from_ref(texture).cast_mut().cast(),
                     width: texture.width() as u32,

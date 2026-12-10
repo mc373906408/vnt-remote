@@ -149,7 +149,12 @@ unsafe extern "C" {
 }
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn vnt_gpu_from_metal(device: *mut c_void, error: *mut c_char, size: usize) -> *mut c_void;
+    fn vnt_gpu_from_metal(
+        device: *mut c_void,
+        queue: *mut c_void,
+        error: *mut c_char,
+        size: usize,
+    ) -> *mut c_void;
     fn vnt_gpu_metal_painter_create(
         device: *mut c_void,
         error: *mut c_char,
@@ -194,11 +199,11 @@ impl Gpu {
         )))
     }
     /// # Safety
-    /// `device` points to a live MTLDevice. The returned GPU retains it.
+    /// `device` and `queue` point to the renderer's live Metal device and command queue.
     #[cfg(target_os = "macos")]
-    pub unsafe fn from_metal(device: *mut c_void) -> Result<Arc<Self>> {
+    pub unsafe fn from_metal(device: *mut c_void, queue: *mut c_void) -> Result<Arc<Self>> {
         let mut message = [0; 512];
-        let raw = unsafe { vnt_gpu_from_metal(device, message.as_mut_ptr(), message.len()) };
+        let raw = unsafe { vnt_gpu_from_metal(device, queue, message.as_mut_ptr(), message.len()) };
         Ok(Arc::new(Self(
             NonNull::new(raw).ok_or_else(|| error(&message))?,
         )))
@@ -413,7 +418,11 @@ impl WindowPainter {
         let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             drop(lease.take());
         });
-        let command = unsafe { &*target.command_buffer.cast::<ProtocolObject<dyn MTLCommandBuffer>>() };
+        let command = unsafe {
+            &*target
+                .command_buffer
+                .cast::<ProtocolObject<dyn MTLCommandBuffer>>()
+        };
         unsafe { command.addCompletedHandler(RcBlock::as_ptr(&block)) };
         Ok(())
     }

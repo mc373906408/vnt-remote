@@ -3032,6 +3032,12 @@ fn pipeline_loop(
             let target = congestion.target();
             let mut params =
                 vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            #[cfg(windows)]
+            {
+                // Desktop receivers can explicitly request recovery, so avoid
+                // periodic quality jumps from a short GOP on CBR and fallback encoders.
+                params.gop = fps.saturating_mul(30);
+            }
             params.full_chroma = full_chroma;
             params.hdr = hdr;
             params.peak_bitrate_kbps = target.peak_kbps;
@@ -3134,6 +3140,10 @@ fn pipeline_loop(
             congestion.attempted(now);
             let mut params =
                 vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+            #[cfg(windows)]
+            {
+                params.gop = fps.saturating_mul(30);
+            }
             params.full_chroma = full_chroma;
             params.hdr = hdr;
             params.peak_bitrate_kbps = target.peak_kbps;
