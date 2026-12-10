@@ -1021,7 +1021,7 @@ fn route_id(route: ScreenInputTarget) -> (u32, u32, u64) {
 
 fn control(
     id: impl Into<ElementId>,
-    text: impl Into<SharedString>,
+    content: impl IntoElement,
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -1031,8 +1031,39 @@ fn control(
         .rounded_md()
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x26303e)))
-        .child(text.into())
+        .child(content)
         .on_click(action)
+}
+
+fn maximize_icon(maximized: bool) -> Div {
+    let outline = rgb(0xeaf0fa);
+    let icon = div().relative().size(px(12.));
+    if maximized {
+        icon.child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .size(px(9.))
+                .border_t_1()
+                .border_r_1()
+                .border_color(outline),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .size(px(9.))
+                .border_1()
+                .border_color(outline),
+        )
+    } else {
+        icon.flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(10.)).border_1().border_color(outline))
+    }
 }
 
 fn caption(area: Div, fullscreen: bool) -> Div {
@@ -1172,7 +1203,7 @@ impl Render for Viewer {
                 }))
                 .child(control(
                     "maximize",
-                    if maximized { "还原" } else { "最大化" },
+                    maximize_icon(maximized),
                     cx.listener(|view, _, window, _| {
                         if let Some(native) = &view.native {
                             native.toggle_maximized(window);
