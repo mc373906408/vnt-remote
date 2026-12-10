@@ -4,6 +4,8 @@ Status: implemented
 
 Mac 真桌面与 uulan 的独占性能采样及编码器重建回归见[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)，继续遵守本篇的隔离原则。
 
+默认 CI 的功能覆盖和手动吞吐入口见 [CI 功能回归与吞吐基准](2026-12-10-functional-ci-and-throughput.md)。
+
 ## Problem
 
 自有仓库 [Checks 47833275035](https://github.com/mc373906408/vnt-remote/actions/runs/47833275035) 的 Windows 工作区测试在 `keyframe_refresh_preserves_single_screen_throughput` 失败：基线 6.5 fps，重复关键帧请求期间 5.5 fps，基线采样仅 13 帧，未达到原有 20 帧门槛。同一测试进程还并行运行软件编码、媒体 agent 和其他主机会话测试；历史本机批量运行也有基线不足，独立执行通过的记录。
@@ -16,7 +18,7 @@ Mac 真桌面与 uulan 的独占性能采样及编码器重建回归见[主机�
 
 ## Decision
 
-Windows 与 macOS CI 以独立步骤、精确名称和 `--test-threads=1` 运行主机关键帧吞吐和 UDP 回环吞吐用例。普通测试步骤过滤这两个已覆盖的用例。Windows 的 `vnt-host` 套件单独串行运行，使会话用例各自获得编码和传输资源。其他 Windows 包与 macOS 普通套件继续并行，所有用例沿用原有断言与超时。
+主机关键帧和 UDP 回环吞吐基准以精确名称和 `--test-threads=1` 分别在空闲的基准机执行。Windows CI 的 `vnt-host` 套件单独串行运行，使会话用例各自获得编码和传输资源。其他 Windows 包与 macOS 普通套件继续并行。
 
 主机测试在固定两秒窗口至少取得 20 帧，后续两秒的关键帧请求期间至少保留基线的 80%。测试使用 1280×720 合成源、软件 H.264 和 TCP 回环，验证连续关键帧请求期间的会话吞吐。UDP 测试按 30 fps 调度交替大小的帧与每 30 帧一次的 128 KiB 关键帧，要求 3.5 秒内按序交付 90 帧，数据完整且丢帧数为零。
 
@@ -39,7 +41,7 @@ Windows 与 macOS CI 以独立步骤、精确名称和 `--test-threads=1` 运行
 
 同一测试在本机独立进程启动，修复前首帧封包解码为空并报 `video session ended`；提前初始化时钟后，基线 30 fps、重复关键帧期间 29 fps，通过原有断言。失败、诊断和通过日志保存在 `target/fork-checks-20261207/throughput-*`。临时诊断代码不进入提交。
 
-该本机结果不证明 Windows runner 的隔离结果；Windows 与 macOS 以修复提交的完整 Checks 为准。macOS runner 两轮未分配到机器，取消原因是平台 arm64 容量不足，不能报告为代码测试失败或通过。
+本机基准记录对应独立进程和当时的机器负载。后续 CI 采用功能回归覆盖关键帧及数据报路径，具体范围见本篇开头的链接。
 
 ## Consequences
 

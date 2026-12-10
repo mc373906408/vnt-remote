@@ -1114,6 +1114,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "wall-clock throughput benchmark for a reference machine"]
     async fn sustained_alternating_frames_with_idr_bursts_keep_full_rate_without_loss() {
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut rx = UdpVideoReceiver::bind(tx.local_addr().unwrap())
