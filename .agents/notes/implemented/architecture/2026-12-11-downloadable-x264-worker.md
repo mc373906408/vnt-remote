@@ -28,6 +28,8 @@ Windows 在经过认证的会话协商到 H.264 软件编码后，从 MSYS2 清�
 
 本机用新编译的独立进程接收 64×64 静止画面，输入保持打开时即可解码三帧，首帧和指定帧为 IDR。`screen_transport_budget_reaches_the_encoder_through_the_service_relay` 从空缓存自动下载，实际协商到 x264，收到首帧后将预算从 8 Mbps 调到 3 Mbps 并观察到流代次推进。`software_only_session_uses_software_with_host_hardware_enabled` 在代理无法访问网络时复用已校验缓存，并检查 HEVC 软件后端拒绝创建。两项测试用 `cargo test --locked -p vnt-host --lib` 的对应名称筛选。
 
+依赖解析器的编码流回归始终验证软件 H.264，并根据 `probe_caps` 实际报告的硬件格式选择硬件样本。AV1 软件编码器不存在；AV1 码流样本仅在硬件编码器通过探测后验证。无编码器的 CI runner 不假定存在 HEVC 或 AV1 硬件，HEVC 与 AV1 软件拒绝路径由会话编码模式测试覆盖。
+
 `full_loop_software_h264_video_over_ws_bridge` 在隔离的本地应用数据目录中分别验证空缓存自动下载及后续离线复用。每次都走 TCP 和混合传输。模拟首选源返回 HTTP 403 时观察到向备用源发出请求。两个来源都拒绝时，主控收到错误，缓存目录中没有写入 DLL。
 
 `x264_runtime` 路径回归分别验证安装程序旁 worker 优先，以及 Cargo `OUT_DIR` 测试程序回退到 `debug/deps`。GitHub Windows workspace 检查运行 codec 单测时使用了该 `OUT_DIR` 布局。
@@ -38,6 +40,7 @@ Windows 在经过认证的会话协商到 H.264 软件编码后，从 MSYS2 清�
 - OpenH264 已集成，首次连接无需下载。相近实测码率下，滚动段的编码耗时更长，输出 290 帧，已编码帧的文字 SSIM 较低。
 - 进程内 x264 有更低的延迟。连同 GPL 版编码库分发组合二进制时须履行 GPL 的分发条件。已验证的外置进程符合本次接受的性能范围。[x264 授权](https://www.videolan.org/developers/x264.html)
 - 继续提供软件 HEVC 可服务只解码 HEVC 的旧配置。用户选择移除 HEVC 软件后端，自动协商可在有共同解码能力的情况下选择其他格式。
+- 使用 SVT-AV1 作为 Windows 软件编码回退。它可以在没有 AV1 硬件编码器的机器上提供 AV1，但维护额外的原生源码、构建步骤和实时 CPU 编码路径；AV1 软件编码被单独移除，解码仍由接收端提供。
 
 ## Consequences
 

@@ -3,7 +3,6 @@
 //! Windows 后端：
 //! - `native`：优先按适配器使用 NVENC / QSV / AMF，失败后才创建兼容后端
 //! - `mf`：Media Foundation 硬件兼容回退
-//! - `svt_av1`：SVT-AV1 纯软件兜底（无硬件 AV1 时）
 //! - `x264`：按需获取运行库的独立 H.264 编码进程
 //!
 //! 协商入口 [`probe_caps`] 输出本机编码能力，供服务端与客户端解码列表求交集；
@@ -25,11 +24,6 @@ pub mod native;
 pub mod openh264_enc;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
-
-#[cfg(windows)]
-pub mod svt_av1;
-#[cfg(windows)]
-pub mod svt_av1_ffi;
 
 use vnt_proto::negotiate::EncoderCap;
 
@@ -276,17 +270,6 @@ pub fn probe_caps() -> Vec<EncoderCap> {
                 name: "x264".into(),
             });
         }
-        // svt-av1 兜底：无硬件 AV1 时仍可协商 AV1（软编实时档位）
-        if svt_av1::SvtAv1Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
-            caps.push(EncoderCap {
-                hevc_hdr: false,
-                hevc_hdr444: false,
-                hevc444: false,
-                codec: vnt_proto::Codec::Av1,
-                hardware: false,
-                name: "svt-av1".into(),
-            });
-        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -369,7 +352,7 @@ fn sample_support(encoder: &mut dyn VideoEncoder) -> bool {
 /// 创建编码器：`hardware` 为被控端"硬件编码"开关。
 ///
 /// Windows 自动模式依次尝试原生硬编、MF 硬编和已协商格式的软件后端。
-/// 软件后端为 H.264 的 x264 和 AV1 的 SVT，HEVC 使用硬件编码。
+/// 软件后端仅提供 H.264；HEVC 和 AV1 使用硬件编码。
 pub fn create_encoder(
     codec: vnt_proto::Codec,
     hardware: bool,
@@ -393,22 +376,14 @@ pub fn create_encoder_for_mode(
     #[cfg(windows)]
     {
         if mode != EncoderMode::Software {
-            return Ok(Box::new(native::WindowsEncoder::new(
+            Ok(Box::new(native::WindowsEncoder::new(
                 codec,
                 mode == EncoderMode::Hardware,
-            )));
-        }
-        match codec {
-            vnt_proto::Codec::H264 => {
-                return Ok(Box::new(x264::X264Encoder::new()?));
-            }
-            vnt_proto::Codec::Av1 => {
-                if let Ok(e) = svt_av1::SvtAv1Encoder::new() {
-                    return Ok(Box::new(e));
-                }
-            }
-            vnt_proto::Codec::Hevc => {
-                return Err(EncodeError::Unsupported);
+            )))
+        } else {
+            match codec {
+                vnt_proto::Codec::H264 => Ok(Box::new(x264::X264Encoder::new()?)),
+                vnt_proto::Codec::Hevc | vnt_proto::Codec::Av1 => Err(EncodeError::Unsupported),
             }
         }
     }
@@ -422,12 +397,16 @@ pub fn create_encoder_for_mode(
             }
         }
         if codec == vnt_proto::Codec::H264 {
-            return Ok(Box::new(openh264_enc::OpenH264Encoder::new()?));
+            Ok(Box::new(openh264_enc::OpenH264Encoder::new()?))
+        } else {
+            Err(EncodeError::Unsupported)
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (codec, mode);
-    Err(EncodeError::Unsupported)
+    {
+        let _ = (codec, mode);
+        Err(EncodeError::Unsupported)
+    }
 }
 
 pub fn probe_hevc_hdr() -> bool {
@@ -569,5 +548,19 @@ mod parameter_tests {
         p.fps = 90;
         p.bitrate_kbps = 500001;
         assert!(p.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod software_encoder_policy_tests {
+    #[test]
+    fn av1_has_no_software_encoder() {
+        assert!(matches!(
+            super::create_encoder_for_mode(
+                vnt_proto::Codec::Av1,
+                vnt_proto::pb::EncoderMode::Software,
+            ),
+            Err(super::EncodeError::Unsupported)
+        ));
     }
 }

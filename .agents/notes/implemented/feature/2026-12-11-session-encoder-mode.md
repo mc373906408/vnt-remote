@@ -10,12 +10,14 @@ Status: implemented
 
 主控的「被控端编码」随新连接发送，设备预设可独立保存该选项。未指定时跟随被控端，沿用现有能力排序和回退。仅软件在协商时只保留软件编码器，并在构造和重建时走软件后端。仅硬件要求被控端允许硬件编码且选定格式存在可用的硬件编码器。Windows 的原生后端和 Media Foundation 均须满足硬件约束，运行中持续失败的屏幕进入现有恢复流程。软件编码下可独立开启主控硬件解码，视频格式按现有规则协商为 SDR 4:2:0。
 
+Windows 的软件编码仅支持 H.264；HEVC 与 AV1 只能使用通过探测的硬件编码器。软件模式明确选择 AV1 时，服务端拒绝连接并提示启用硬件编码或选择 H.264。[AV1 软件编码移除](../simplification/2026-12-12-remove-av1-software-encoder.md)
+
 `Hello.encoder_mode` 使用 tag 24，`Welcome.encoder_mode` 使用 tag 25，默认值 0 表示跟随被控端。旧设备预设缺少该字段时使用默认值。主控收到显式选项的握手确认后才接受会话，同时检查已就绪屏幕的编码器标志。旧被控端可以继续处理默认选项，显式选项需要支持确认字段的被控端。Windows 服务代理、免安装端和多屏工作流都携带同一选项，屏幕重建沿用它。实际编码器继续由按流代次发送的 `StatsReport.encoder` 报告。
 
 ## 关联笔记审计
 
 - 媒体链路笔记持有同格式回退和实际编码器上报契约。本篇定义会话级约束。[媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)
-- Windows 的 H.264 软件能力由独立 x264 进程提供。HEVC 需要硬件编码。[按需下载 x264](../architecture/2026-12-11-downloadable-x264-worker.md)
+- Windows 的 H.264 软件能力由独立 x264 进程提供。HEVC 与 AV1 需要硬件编码。[按需下载 x264](../architecture/2026-12-11-downloadable-x264-worker.md)
 - 视频格式能力与降级路径继续适用。仅软件进一步限制协商候选。[独立色度采样与 HDR](../architecture/2026-12-08-independent-chroma-hdr.md)
 - 协议实施笔记持有可选运行时遥测字段。编码方式的握手确认由本篇定义。[uulan v4 实施](../architecture/2026-12-08-uulan-v4-integration.md)
 - 媒体预算、帧率、QoS、测试与构建记录的约束独立适用。当前没有需要吸收或废弃的同类提案。

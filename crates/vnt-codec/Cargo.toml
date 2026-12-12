@@ -3,7 +3,7 @@ name = "vnt-codec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "vnt-remote video encoding: Media Foundation HW + H264/AV1 SW fallback"
+description = "vnt-remote video encoding: hardware codecs + software H.264"
 
 [dependencies]
 thiserror = { workspace = true }
@@ -34,7 +34,6 @@ name = "codec-probe"
 path = "src/bin/codec_probe.rs"
 
 [build-dependencies]
-cmake = "0.1"
 cc = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

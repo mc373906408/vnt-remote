@@ -323,11 +323,14 @@ async fn abrupt_tcp_close_across_codecs_does_not_leave_sessions_behind() {
     .await
     .unwrap();
     let addr = format!("127.0.0.1:{}", server.port).parse().unwrap();
-    // AV1/H264 有软编兜底必然可协商；HEVC 只有硬件路径，按探测结果动态判定
+    // H.264 有软编兜底；HEVC 和 AV1 按实际硬件能力动态判定。
     let caps = vnt_codec::probe_caps();
     let hevc_available = caps.iter().any(|c| c.codec == vnt_proto::Codec::Hevc);
+    let av1_available = caps
+        .iter()
+        .any(|c| c.codec == vnt_proto::Codec::Av1 && c.hardware);
     for (codecs, expect_welcome) in [
-        (vec![pb::Codec::Av1.into()], true),
+        (vec![pb::Codec::Av1.into()], av1_available),
         (vec![pb::Codec::H264.into()], true),
         (vec![pb::Codec::Hevc.into()], hevc_available),
     ] {
@@ -365,7 +368,7 @@ async fn abrupt_tcp_close_across_codecs_does_not_leave_sessions_behind() {
         if expect_welcome {
             assert!(
                 matches!(reply, Some(ControlMessage::Welcome(_))),
-                "有软编兜底的编解码应协商成功"
+                "已探测到的编解码能力应协商成功"
             );
             wait_for_session_count(&server, 1).await;
         } else {
@@ -971,9 +974,16 @@ async fn full_loop_video_over_ws_bridge() {
     video_over_ws_bridge(true, vec!["h264".into()], vnt_proto::Transport::Hybrid).await;
 }
 
-/// AV1 全链路（svt-av1 软编）：校验 OBU 码流格式随协商结果下发。
+/// AV1 硬件编码全链路：校验 OBU 码流格式随协商结果下发。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_loop_av1_video_over_ws_bridge() {
+async fn full_loop_hardware_av1_video_over_ws_bridge() {
+    if !vnt_codec::probe_caps()
+        .iter()
+        .any(|cap| cap.codec == vnt_proto::Codec::Av1 && cap.hardware)
+    {
+        eprintln!("skipping AV1 loopback: no verified hardware AV1 encoder");
+        return;
+    }
     video_over_ws_bridge(true, vec!["av1".into()], vnt_proto::Transport::Hybrid).await;
 }
 

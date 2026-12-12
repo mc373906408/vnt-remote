@@ -1271,6 +1271,10 @@ async fn handle_channel<
             && client_codecs.as_slice() == [vnt_proto::Codec::Hevc]
         {
             "HEVC 需要硬件编码，请启用硬件编码或选择 H.264"
+        } else if encoder_mode == pb::EncoderMode::Software
+            && client_codecs.as_slice() == [vnt_proto::Codec::Av1]
+        {
+            "AV1 需要硬件编码，请启用硬件编码或选择 H.264"
         } else {
             match requested_encoder_mode {
                 pb::EncoderMode::Auto => "无共同支持的编解码",

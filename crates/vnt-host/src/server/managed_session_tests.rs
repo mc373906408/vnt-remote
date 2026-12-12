@@ -1425,6 +1425,10 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Hevc, pb::EncoderMode::Software),
         Err(vnt_codec::EncodeError::Unsupported)
     ));
+    assert!(matches!(
+        vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Av1, pb::EncoderMode::Software),
+        Err(vnt_codec::EncodeError::Unsupported)
+    ));
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
@@ -1443,6 +1447,33 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     )
     .await
     .unwrap();
+    let mut av1_client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
+        .await
+        .unwrap();
+    av1_client
+        .send(&ControlMessage::Hello(pb::Hello {
+            encoder_mode: pb::EncoderMode::Software as i32,
+            system: vnt_proto::system::local() as i32,
+            proto_ver: vnt_proto::PROTO_VER,
+            desktop_effects: Some(Default::default()),
+            color_depth: 24,
+            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            codecs: vec![pb::Codec::Av1 as i32],
+            hardware_codecs: vec![pb::Codec::Av1 as i32],
+            fps: 15,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    vnt_net::auth::respond(&mut av1_client, "encoder-mode")
+        .await
+        .unwrap();
+    let Some(ControlMessage::Denied(denied)) = recv(&mut av1_client).await.unwrap() else {
+        panic!("software AV1 request was not denied");
+    };
+    assert!(denied.reason.contains("AV1 需要硬件编码"));
+
     let mut client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
         .await
         .unwrap();
