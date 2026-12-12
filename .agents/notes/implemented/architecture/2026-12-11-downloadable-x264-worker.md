@@ -12,6 +12,8 @@ Windows 在经过认证的会话协商到 H.264 软件编码后，从 MSYS2 清�
 
 安装包提供独立的 `vnt-x264-worker.exe` 及其对应源码和 GPL 许可。被控主程序与服务通过管道传输 YUV4MPEG2 帧及带长度的 Annex B 输出。编码进程以 `veryfast` 和 `zerolatency` 工作，每帧输出后立即刷新。IDR 请求随帧输入，现有进程即能响应。编码进程及其管道线程随编码器生命周期回收。下载的 DLL 由独立进程加载，主程序和服务的构建移除 x265 桥接及静态库依赖。[编码进程](../../../../tools/x264-worker/README.md)
 
+安装后的程序优先从主程序旁加载 worker。Cargo 将测试可执行文件放在 `OUT_DIR` 时，开发运行时沿 Cargo 的 debug/release profile 查找 `vnt-x264-worker.exe`，涵盖 profile 根目录和 `deps`。构建脚本将 worker 暂存到这两个位置，不依赖具体 crate fingerprint 或 Cargo 输出层级。
+
 链路继续下发目标和峰值预算。预算改变需要重新配置时，发送端先等待新进程就绪，再切换到新 IDR。接收端保留最近一次有效画面，等新代次输出。[码率预算](2026-12-10-bounded-desktop-rate-control.md) · [流重置画面](../bug-fix/2026-12-11-stream-reset-picture.md)
 
 ## Testing
@@ -27,6 +29,8 @@ Windows 在经过认证的会话协商到 H.264 软件编码后，从 MSYS2 清�
 本机用新编译的独立进程接收 64×64 静止画面，输入保持打开时即可解码三帧，首帧和指定帧为 IDR。`screen_transport_budget_reaches_the_encoder_through_the_service_relay` 从空缓存自动下载，实际协商到 x264，收到首帧后将预算从 8 Mbps 调到 3 Mbps 并观察到流代次推进。`software_only_session_uses_software_with_host_hardware_enabled` 在代理无法访问网络时复用已校验缓存，并检查 HEVC 软件后端拒绝创建。两项测试用 `cargo test --locked -p vnt-host --lib` 的对应名称筛选。
 
 `full_loop_software_h264_video_over_ws_bridge` 在隔离的本地应用数据目录中分别验证空缓存自动下载及后续离线复用。每次都走 TCP 和混合传输。模拟首选源返回 HTTP 403 时观察到向备用源发出请求。两个来源都拒绝时，主控收到错误，缓存目录中没有写入 DLL。
+
+`x264_runtime` 路径回归分别验证安装程序旁 worker 优先，以及 Cargo `OUT_DIR` 测试程序回退到 `debug/deps`。GitHub Windows workspace 检查运行 codec 单测时使用了该 `OUT_DIR` 布局。
 
 ## Alternatives considered
 

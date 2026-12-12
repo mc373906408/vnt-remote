@@ -24,8 +24,27 @@ struct Runtime<'a> {
 
 pub(super) fn worker_path() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
-    let worker = executable.with_file_name("vnt-x264-worker.exe");
-    (cfg!(target_arch = "x86_64") && worker.is_file()).then_some(worker)
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    worker_path_for(&executable)
+}
+
+fn worker_path_for(executable: &Path) -> Option<PathBuf> {
+    const WORKER: &str = "vnt-x264-worker.exe";
+    let adjacent = executable.with_file_name(WORKER);
+    if adjacent.is_file() {
+        return Some(adjacent);
+    }
+
+    let profile = executable.ancestors().find(|directory| {
+        directory
+            .file_name()
+            .is_some_and(|name| name == "debug" || name == "release")
+    })?;
+    [profile.join(WORKER), profile.join("deps").join(WORKER)]
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 pub(super) fn ensure() -> Result<PathBuf, EncodeError> {
@@ -136,4 +155,37 @@ fn install(directory: &Path, destination: &Path, runtime: &Runtime<'_>) -> io::R
         }
     }
     Err(io::Error::other("x264 下载包缺少运行库"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_out_dir_test_binary_finds_worker_in_profile_deps() {
+        let directory = tempfile::tempdir().unwrap();
+        let test_binary_dir = directory
+            .path()
+            .join("target/debug/build/vnt-codec/fingerprint/out");
+        let worker_dir = directory.path().join("target/debug/deps");
+        fs::create_dir_all(&test_binary_dir).unwrap();
+        fs::create_dir_all(&worker_dir).unwrap();
+        let executable = test_binary_dir.join("vnt-codec-test.exe");
+        let worker = worker_dir.join("vnt-x264-worker.exe");
+        fs::write(&executable, []).unwrap();
+        fs::write(&worker, []).unwrap();
+
+        assert_eq!(worker_path_for(&executable), Some(worker));
+    }
+
+    #[test]
+    fn packaged_worker_adjacent_to_executable_takes_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("vnt-service.exe");
+        let worker = directory.path().join("vnt-x264-worker.exe");
+        fs::write(&executable, []).unwrap();
+        fs::write(&worker, []).unwrap();
+
+        assert_eq!(worker_path_for(&executable), Some(worker));
+    }
 }
