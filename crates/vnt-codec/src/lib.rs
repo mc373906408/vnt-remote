@@ -2,10 +2,9 @@
 //!
 //! Windows 后端：
 //! - `native`：优先按适配器使用 NVENC / QSV / AMF，失败后才创建兼容后端
-//! - `mf`：Media Foundation MFT 兼容回退
+//! - `mf`：Media Foundation 硬件兼容回退
 //! - `svt_av1`：SVT-AV1 纯软件兜底（无硬件 AV1 时）
-//! - `openh264`：纯软件 H264 兜底
-//! - `kvazaar`：纯软件 HEVC 兜底
+//! - `x264`：按需获取运行库的独立 H.264 编码进程
 //!
 //! 协商入口 [`probe_caps`] 输出本机编码能力，供服务端与客户端解码列表求交集；
 //! 被控端关闭硬件编码时由上层过滤掉 `hardware` 能力并用
@@ -15,14 +14,14 @@ pub mod color;
 pub mod dependencies;
 
 #[cfg(windows)]
-pub mod kvazaar;
+pub mod x264;
 
 #[cfg(windows)]
 pub mod mf;
 #[cfg(windows)]
 pub mod native;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub mod openh264_enc;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
@@ -234,7 +233,7 @@ pub trait VideoEncoder: Send {
     fn force_keyframe(&mut self) -> Result<(), EncodeError>;
 }
 
-/// 探测本机可用编码能力（有序：硬件 AV1/HEVC/H264 → 软件 H264/HEVC/AV1）。
+/// 探测本机编码能力。可安装的 x264 在会话选定后准备运行库。
 ///
 /// 原生硬编未通过样本验证的格式才探测 MF：枚举到但 ActivateObject 失败的编码器
 /// （驱动异常等）不上报，避免协商出一个建不出来的格式。是否采纳硬件
@@ -254,7 +253,7 @@ pub fn probe_caps() -> Vec<EncoderCap> {
         .filter(|codec| !caps.iter().any(|cap| cap.hardware && cap.codec == *codec))
         .collect::<Vec<_>>();
         for mut cap in mf::probe_caps_for(&missing) {
-            match mf::MfEncoder::new_selected(cap.codec, cap.hardware) {
+            match mf::MfEncoder::new(cap.codec) {
                 Ok(mut encoder) => {
                     if sample_support(&mut encoder) {
                         cap.hardware = encoder.is_hardware();
@@ -267,25 +266,14 @@ pub fn probe_caps() -> Vec<EncoderCap> {
                 Err(e) => log::warn!("MF 编码器枚举到但创建失败，不上报: {cap:?}（{e}）"),
             }
         }
-        // openh264 兜底：确认可用后才上报（会做一次真实构建）
-        if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
+        if x264::installable() {
             caps.push(EncoderCap {
                 hevc_hdr: false,
                 hevc_hdr444: false,
                 hevc444: false,
                 codec: vnt_proto::Codec::H264,
                 hardware: false,
-                name: "openh264".into(),
-            });
-        }
-        if kvazaar::KvazaarEncoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
-            caps.push(EncoderCap {
-                hevc_hdr: false,
-                hevc_hdr444: false,
-                hevc444: false,
-                codec: vnt_proto::Codec::Hevc,
-                hardware: false,
-                name: "kvazaar".into(),
+                name: "x264".into(),
             });
         }
         // svt-av1 兜底：无硬件 AV1 时仍可协商 AV1（软编实时档位）
@@ -380,26 +368,39 @@ fn sample_support(encoder: &mut dyn VideoEncoder) -> bool {
 
 /// 创建编码器：`hardware` 为被控端"硬件编码"开关。
 ///
-/// Windows 开启时在 configure 阶段先创建原生 NVENC/QSV/AMF，失败后才创建 MF，
-/// MF 也不可用时回退同格式软件；macOS 使用 VideoToolbox。
-/// 关闭时直接使用软件后端（H264 → openh264，AV1 → SVT，HEVC → Kvazaar）。
-///
-/// **回退不得改变已协商的格式**：openh264 仅用于 H264 请求、svt-av1 仅用于
-/// AV1 请求，Kvazaar 仅用于 HEVC 请求；全部后端不可用时由上层结束会话。
+/// Windows 自动模式依次尝试原生硬编、MF 硬编和已协商格式的软件后端。
+/// 软件后端为 H.264 的 x264 和 AV1 的 SVT，HEVC 使用硬件编码。
 pub fn create_encoder(
     codec: vnt_proto::Codec,
     hardware: bool,
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    let mode = if hardware {
+        vnt_proto::pb::EncoderMode::Auto
+    } else {
+        vnt_proto::pb::EncoderMode::Software
+    };
+    create_encoder_for_mode(codec, mode)
+}
+
+/// Enforce the session encoder mode through backend creation and recovery.
+pub fn create_encoder_for_mode(
+    codec: vnt_proto::Codec,
+    mode: vnt_proto::pb::EncoderMode,
+) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    #[cfg(any(windows, target_os = "macos"))]
+    use vnt_proto::pb::EncoderMode;
+
     #[cfg(windows)]
     {
-        if hardware {
-            return Ok(Box::new(native::WindowsEncoder::new(codec)));
+        if mode != EncoderMode::Software {
+            return Ok(Box::new(native::WindowsEncoder::new(
+                codec,
+                mode == EncoderMode::Hardware,
+            )));
         }
         match codec {
             vnt_proto::Codec::H264 => {
-                if let Ok(e) = openh264_enc::OpenH264Encoder::new() {
-                    return Ok(Box::new(e));
-                }
+                return Ok(Box::new(x264::X264Encoder::new()?));
             }
             vnt_proto::Codec::Av1 => {
                 if let Ok(e) = svt_av1::SvtAv1Encoder::new() {
@@ -407,15 +408,17 @@ pub fn create_encoder(
                 }
             }
             vnt_proto::Codec::Hevc => {
-                return Ok(Box::new(kvazaar::KvazaarEncoder::new()?));
+                return Err(EncodeError::Unsupported);
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if hardware {
-            if let Ok(e) = videotoolbox::VtEncoder::new(codec) {
-                return Ok(Box::new(e));
+        if mode != EncoderMode::Software {
+            match videotoolbox::VtEncoder::new(codec) {
+                Ok(e) => return Ok(Box::new(e)),
+                Err(error) if mode == EncoderMode::Hardware => return Err(error),
+                Err(_) => {}
             }
         }
         if codec == vnt_proto::Codec::H264 {
@@ -423,7 +426,7 @@ pub fn create_encoder(
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (codec, hardware);
+    let _ = (codec, mode);
     Err(EncodeError::Unsupported)
 }
 

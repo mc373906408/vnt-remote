@@ -94,6 +94,7 @@ async fn connection_limit_releases_capacity_after_a_peer_disconnects() {
         hevc444: false,
         mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
+        encoder_mode: Default::default(),
         hardware_codecs: Vec::new(),
         color_depth: 24,
         desktop_effects: Some(Default::default()),
@@ -221,6 +222,7 @@ async fn closing_controller_windows_allows_reconnect_without_restarting_shared_s
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,
@@ -339,6 +341,7 @@ async fn abrupt_tcp_close_across_codecs_does_not_leave_sessions_behind() {
                 hevc444: false,
                 mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 desktop_effects: Some(Default::default()),
@@ -422,6 +425,7 @@ async fn independent_connections_preserve_requested_stream_settings() {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,
@@ -610,6 +614,7 @@ async fn invalid_stream_preferences_are_denied_before_claiming_session() {
                 hevc444: false,
                 mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: depth,
                 desktop_effects: Some(Default::default()),
@@ -684,6 +689,7 @@ async fn concurrent_handshakes_get_independent_sessions() {
                 hevc444: false,
                 mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 desktop_effects: Some(Default::default()),
@@ -777,6 +783,7 @@ async fn server_stop_terminates_active_session() {
         hevc444: false,
         mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
+        encoder_mode: Default::default(),
         hardware_codecs: Vec::new(),
         color_depth: 24,
         desktop_effects: Some(Default::default()),
@@ -909,6 +916,7 @@ async fn udp_bind_requires_token() {
         hevc444: false,
         mouse_mode: 0,
         system: vnt_proto::system::local() as i32,
+        encoder_mode: Default::default(),
         hardware_codecs: Vec::new(),
         color_depth: 24,
         desktop_effects: Some(Default::default()),
@@ -969,11 +977,11 @@ async fn full_loop_av1_video_over_ws_bridge() {
     video_over_ws_bridge(true, vec!["av1".into()], vnt_proto::Transport::Hybrid).await;
 }
 
-/// Regression: HEVC-only clients must connect with host hardware encoding off.
+/// The host chooses the independent H.264 encoder with hardware off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_loop_software_hevc_video_over_ws_bridge() {
+async fn full_loop_software_h264_video_over_ws_bridge() {
     for transport in [vnt_proto::Transport::Tcp, vnt_proto::Transport::Hybrid] {
-        video_over_ws_bridge_with_encoding(true, vec!["hevc".into()], transport, false).await;
+        video_over_ws_bridge_with_encoding(true, vec!["h264".into()], transport, false).await;
     }
 }
 
@@ -1143,6 +1151,7 @@ async fn video_over_ws_bridge_with_color_depth(
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth,
             show_wallpaper: true,
@@ -1170,8 +1179,8 @@ async fn video_over_ws_bridge_with_color_depth(
     }
     if !hardware_encode {
         assert!(!info.hardware);
-        if info.codec == "hevc" {
-            assert_eq!(info.encoder_name, "kvazaar");
+        if cfg!(windows) && info.codec == "h264" {
+            assert_eq!(info.encoder_name, "x264");
         }
     }
     assert!(info.width > 0 && info.height > 0);
@@ -1322,6 +1331,7 @@ async fn tcp_and_hybrid_stream_together_without_udp_binding_for_tcp() {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,
@@ -1419,6 +1429,7 @@ async fn udp_unavailable_rejects_hybrid_but_tcp_streams() {
                 hevc444: false,
                 mouse_mode: 0,
                 system: vnt_proto::system::local() as i32,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 desktop_effects: Some(Default::default()),
@@ -1458,6 +1469,7 @@ async fn udp_unavailable_rejects_hybrid_but_tcp_streams() {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -1559,6 +1571,7 @@ async fn clipboard_disabled_preference_blocks_both_directions_from_connection_st
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -1655,6 +1668,7 @@ async fn clipboard_text_syncs_over_the_control_channel() {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -1741,6 +1755,7 @@ async fn clipboard_images_sync_over_tcp_in_both_directions() {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -1835,6 +1850,7 @@ async fn view_only_session_blocks_clipboard_and_advertises_the_flag() {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -1982,6 +1998,7 @@ async fn clipboard_native_reads_are_lazy_bidirectional_and_repeatable() {
             server_config_id: None,
             server_node_id: None,
             server_network_code: None,
+            encoder_mode: Default::default(),
             hardware_codecs: Vec::new(),
             color_depth: 24,
             show_wallpaper: true,
@@ -2324,6 +2341,7 @@ async fn desktop_switch_rejects_late_frames_from_the_previous_desktop() {
                 server_config_id: None,
                 server_node_id: None,
                 server_network_code: None,
+                encoder_mode: Default::default(),
                 hardware_codecs: Vec::new(),
                 color_depth: 24,
                 show_wallpaper: true,

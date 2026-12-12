@@ -1,4 +1,4 @@
-//! 静态构建 vendor/svt-av1 与 vendor/kvazaar（软件 AV1 / HEVC 兜底）。
+//! 静态构建 SVT-AV1，并编译 Windows 硬件编码桥接层。
 //!
 //! 首次构建用 CMake 静态编译 SvtAv1Enc（仅编码库，无 app/test），
 //! 之后由 cargo 按指纹跳过。非 Windows 平台不参与构建。
@@ -12,29 +12,6 @@ fn main() {
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     build_native(&manifest);
-    let kvazaar = manifest.join("../../vendor/kvazaar");
-    let dst = cmake::Config::new(&kvazaar)
-        .out_dir(PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("kvazaar"))
-        .profile("Release")
-        .define("BUILD_SHARED_LIBS", "OFF")
-        .define("BUILD_TESTS", "OFF")
-        .define("BUILD_KVAZAAR_BINARY", "OFF")
-        .define("USE_CRYPTO", "OFF")
-        .build();
-    println!("cargo:rustc-link-search=native={}/lib", dst.display());
-    cc::Build::new()
-        .debug(false)
-        .file(manifest.join("src/kvazaar_bridge.c"))
-        .include(kvazaar.join("src"))
-        .define("KVZ_STATIC_LIB", None)
-        .compile("vnt_kvazaar_bridge");
-    println!("cargo:rustc-link-lib=static=libkvazaar");
-    println!("cargo:rerun-if-changed={}", kvazaar.join("src").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        kvazaar.join("CMakeLists.txt").display()
-    );
-    println!("cargo:rerun-if-changed=src/kvazaar_bridge.c");
     let svt = manifest
         .parent()
         .and_then(|p| p.parent())
@@ -50,7 +27,7 @@ fn main() {
     };
 
     let dst = cmake::Config::new(&svt)
-        // Keep this real-time codec optimized like Kvazaar. Debug also enables
+        // Keep the real-time codec optimized. Debug also enables
         // NASM's CodeView output, which crashes NASM 3.02 on SVT's Win64 sources.
         .profile("Release")
         // Cargo may build feature/profile variants concurrently. SVT otherwise
@@ -95,11 +72,16 @@ fn build_native(manifest: &std::path::Path) {
         .unwrap_or_else(|| manifest.join("../../.cache/native-video/windows-x64"));
     assert!(
         sdk.join("include/vpl/mfxvideo.h").is_file()
-            && sdk.join("include/amf/core/Factory.h").is_file(),
+            && sdk.join("include/amf/core/Factory.h").is_file()
+            && sdk.join("bin/vnt-x264-worker.exe").is_file(),
         "Run python scripts/build-codec-deps.py before building Windows codecs"
     );
     println!("cargo:rerun-if-env-changed=VNT_VIDEO_SDK");
     println!("cargo:rerun-if-changed=native");
+    println!(
+        "cargo:rerun-if-changed={}",
+        sdk.join("bin/vnt-x264-worker.exe").display()
+    );
     cc::Build::new()
         .cpp(true)
         .std("c++17")
@@ -126,14 +108,15 @@ fn build_native(manifest: &std::path::Path) {
         .and_then(std::path::Path::parent)
         .expect("Cargo profile build directory")
         .to_path_buf();
-    let source = sdk.join("bin/libvpl.dll");
-    // Cargo also executes tests inside OUT_DIR. Keep that loader directory
-    // populated without assuming how many package/hash components it contains.
+    // Keep the hardware dispatcher and worker beside the app and its Cargo tests.
     for dir in [out_dir, profile.clone(), profile.join("deps")] {
         std::fs::create_dir_all(&dir).unwrap();
-        let destination = dir.join("libvpl.dll");
-        if std::fs::read(&source).ok() != std::fs::read(&destination).ok() {
-            std::fs::copy(&source, destination).unwrap();
+        for file in ["libvpl.dll", "vnt-x264-worker.exe"] {
+            let source = sdk.join("bin").join(file);
+            let destination = dir.join(file);
+            if std::fs::read(&source).ok() != std::fs::read(&destination).ok() {
+                std::fs::copy(&source, destination).unwrap();
+            }
         }
     }
 }

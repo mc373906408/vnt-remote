@@ -10,7 +10,7 @@ PR #5 的 Windows Checks 在 `node scripts/build-service.mjs --debug` 编译 SVT
 
 ## Decision
 
-`crates/vnt-codec/build.rs` 为 SVT 显式设置 CMake `Release` 配置，与已有 Kvazaar 原生构建一致。实时软件编码库保持优化，避免在应用 Debug 构建中进入 NASM 的 CodeView 生成路径。Rust 应用自身继续按 Cargo 请求的配置构建；SVT 的静态链接、动态 Release CRT、AVX512 关闭和每个 OUT_DIR 独立输出的约束继续有效。
+`crates/vnt-codec/build.rs` 为 SVT 显式设置 CMake `Release` 配置。实时软件编码库保持优化，避免在应用 Debug 构建中进入 NASM 的 CodeView 生成路径。Rust 应用自身按 Cargo 请求的配置构建。SVT 静态链接动态 Release CRT，关闭 AVX512，并隔离每个 OUT_DIR 的输出。
 
 这项设置位于共享构建脚本中，同时覆盖服务构建、Clippy、测试和发布入口。现有 Windows CI 的 Debug 服务构建保留，继续验证应用 Debug 配置能够构建这些原生依赖。
 
@@ -24,7 +24,7 @@ PR #5 的 Windows Checks 在 `node scripts/build-service.mjs --debug` 编译 SVT
 ## Alternatives considered
 
 - 在 CI 固定旧 NASM：能保留 SVT 原生 Debug 符号，但本地安装新汇编器或其他构建入口仍会失败，还需要维护包版本来源；不作为这次修复。
-- 修改 vendor 中的 CodeView 参数或修补 NASM：可以保留 C 代码的 Debug 配置，但引入额外第三方补丁维护，且实时软件编码仍缺少优化；采用现有 Kvazaar 已使用的 Release 依赖策略。
+- 修改 vendor 中的 CodeView 参数或修补 NASM，可以保留 C 代码的 Debug 配置。使用 Release 配置可以复用当时的依赖构建策略，并为实时软件编码启用优化。
 
 ## Testing
 
