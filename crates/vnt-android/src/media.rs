@@ -442,36 +442,7 @@ fn run(shared: Arc<Shared>) {
             failure = Some("解码输出停滞".into());
         }
         if let Some(reason) = failure {
-            stalls += 1;
-            fatal |= stalls >= 3;
-            let mut s = shared.state.lock().unwrap();
-            s.queue.reset();
-            s.revision += 1;
-            let event = s.event.clone();
-            let config = s.configs.get(&s.active).cloned();
-            if fatal {
-                s.failed = true;
-            } else {
-                shared.keyframe.store(true, Ordering::Release);
-            }
-            drop(s);
-            log::warn!("Native decoder recovery: {reason}; replace={fatal}");
-            if let Some(event) = event {
-                if fatal {
-                    if let Some(c) = config {
-                        event.emit_json(
-                            "client://decoderFailed",
-                            serde_json::json!({"name":c.name,"codec":c.codec,"reason":reason})
-                                .to_string(),
-                        );
-                    }
-                } else {
-                    event.emit_json(
-                        "client://videoReset",
-                        serde_json::json!({"reason":reason}).to_string(),
-                    );
-                }
-            }
+            recover(&shared, revision, &mut stalls, fatal, reason);
         }
         let s = shared.state.lock().unwrap();
         if s.queue.len() == 0 && pending.is_none() {
@@ -479,6 +450,43 @@ fn run(shared: Arc<Shared>) {
                 .wake
                 .wait_timeout(s, Duration::from_millis(2))
                 .unwrap();
+        }
+    }
+}
+fn recover(shared: &Shared, revision: u64, stalls: &mut u32, mut fatal: bool, reason: String) {
+    let mut s = shared.state.lock().unwrap();
+    // Surface destruction can invalidate the old MediaCodec while the
+    // replacement revision is already queued. Do not apply that stale
+    // error or its retry count to the decoder for the new Surface.
+    if s.revision != revision {
+        return;
+    }
+    *stalls += 1;
+    fatal |= *stalls >= 3;
+    s.queue.reset();
+    s.revision += 1;
+    let event = s.event.clone();
+    let config = s.configs.get(&s.active).cloned();
+    if fatal {
+        s.failed = true;
+    } else {
+        shared.keyframe.store(true, Ordering::Release);
+    }
+    drop(s);
+    log::warn!("Native decoder recovery: {reason}; replace={fatal}");
+    if let Some(event) = event {
+        if fatal {
+            if let Some(c) = config {
+                event.emit_json(
+                    "client://decoderFailed",
+                    serde_json::json!({"name":c.name,"codec":c.codec,"reason":reason}).to_string(),
+                );
+            }
+        } else {
+            event.emit_json(
+                "client://videoReset",
+                serde_json::json!({"reason":reason}).to_string(),
+            );
         }
     }
 }
@@ -491,6 +499,65 @@ fn clock_value(clock: &PtsClock, pts: u32) -> i64 {
 #[cfg(all(test, not(target_os = "android")))]
 mod surface_tests {
     use super::*;
+    #[derive(Default)]
+    struct Events(Mutex<Vec<String>>);
+    impl EventSink for Events {
+        fn emit_json(&self, event: &str, _: String) {
+            self.0.lock().unwrap().push(event.into());
+        }
+    }
+
+    #[test]
+    fn abandoned_surface_error_cannot_fail_the_replacement_or_spend_its_retry() {
+        let renderer = Renderer::new(30);
+        let events = Arc::new(Events::default());
+        renderer.begin(1, Vec::new(), events.clone());
+        renderer.surface(Some(Window(1)));
+        let old_revision = renderer.shared.state.lock().unwrap().revision;
+        renderer.surface(None);
+        renderer.surface(Some(Window(2)));
+        let revision = renderer.shared.state.lock().unwrap().revision;
+        let resets = renderer.shared.state.lock().unwrap().queue.resets;
+        let mut stalls = 1;
+
+        recover(
+            &renderer.shared,
+            old_revision,
+            &mut stalls,
+            true,
+            "abandoned Surface".into(),
+        );
+        let s = renderer.shared.state.lock().unwrap();
+        assert_eq!(s.revision, revision);
+        assert_eq!(s.queue.resets, resets);
+        assert!(!s.failed);
+        assert_eq!(stalls, 1);
+        assert!(events.0.lock().unwrap().is_empty());
+        drop(s);
+
+        // A real failure in the current revision still requests recovery and
+        // preserves the existing three-failure fallback policy.
+        recover(
+            &renderer.shared,
+            revision,
+            &mut stalls,
+            false,
+            "current stall".into(),
+        );
+        assert_eq!(stalls, 2);
+        assert!(!renderer.shared.state.lock().unwrap().failed);
+        assert_eq!(*events.0.lock().unwrap(), vec!["client://videoReset"]);
+        recover(
+            &renderer.shared,
+            revision + 1,
+            &mut stalls,
+            false,
+            "current stall".into(),
+        );
+        assert_eq!(stalls, 3);
+        assert!(renderer.shared.state.lock().unwrap().failed);
+    }
+
     #[test]
     fn resizing_the_same_window_does_not_reset_the_decoder_revision() {
         let renderer = Renderer::new(30);

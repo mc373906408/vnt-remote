@@ -64,6 +64,10 @@ UHD 630 上共用采集设备时，GPU 预处理提交和 QSV 等待呈 16ms 周
 
 `crates/vnt-render` 管理进程内 FFmpeg 解码和 GPU 绘制。`src-tauri/src/video.rs` 管理有界媒体队列，`gpui_viewer.rs` 管理窗口、流归属和输入。设备管理通过 Tauri 命令打开远控窗口，GPU 句柄与 AVFrame 保持在 Rust 原生链路内。Android 使用原生媒体实现，`dragFullWindows` 默认 false。
 
+Android 的 MediaCodec 错误按 renderer revision 隔离：Surface 销毁或替换后，旧实例返回的错误必须在状态锁内确认归属，过期结果不修改新代次的队列、失败标记或停滞次数。当前代次的真实错误继续按原规则恢复，不能在每次队列恢复重建时清零计数，否则连续三次停滞的回退失效。`abandoned_surface_error_cannot_fail_the_replacement_or_spend_its_retry` 回归覆盖旧错误隔离与当前错误恢复。
+
+`vnt-audio` 的桌面 PCM 转换、重采样与 `Player` 仅在 Windows、macOS 或单元测试中编译。Android 使用自身的 AudioTrack 输出，不编译未调用的桌面播放器；Opus 与抖动缓冲仍为共用模块。测试构建继续覆盖重采样、时钟漂移和队列代次。
+
 每流独立维护压缩队列、代次和关键帧等待；超过 8 帧或 100ms 的积压使参考链作废并请求关键帧。待显示槽只保留最新帧，已提交的 GPU 租约另行等待完成；四槽池满时丢弃展示候选并继续解码参考链。硬解初始化失败采用同格式软解，输出后发生错误先重建一次再降级。设备丢失重建设备和显示面，并让所有流等待新的关键帧。
 
 Agent 的 Desktop 通知记录发布时的采集代次，接收时可能已过期；恢复测试按线上公告、配置和关键帧的代次顺序判定，不能要求每条历史通知等于实时快照，见[持久会话恢复回归](../testing/2026-12-07-agent-epoch-recovery.md)。
