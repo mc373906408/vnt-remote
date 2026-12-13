@@ -497,7 +497,9 @@ impl ConfirmRegResponseMsg {
 }
 pub(crate) enum RequestMessage {
     Reg(RegRequestMsg),
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    // The client always registers with Reg; retain the old request encoder only
+    // for the wire-format round-trip test. Response decoding remains available.
+    #[cfg(test)]
     FastReg(FastRegRequestMsg),
     SubscriptionConfig(SubscriptionConfigFetchRequest),
     SubscriptionRegister(SubscriptionRegisterRequest),
@@ -511,6 +513,7 @@ impl RequestMessage {
     pub fn encode(self) -> BytesMut {
         let request_payload = match self {
             RequestMessage::Reg(reg) => RequestPayload::Reg(reg.to()),
+            #[cfg(test)]
             RequestMessage::FastReg(fast_reg) => RequestPayload::FastReg(fast_reg.to()),
             RequestMessage::SubscriptionConfig(request) => {
                 RequestPayload::SubscriptionConfig(request.to())

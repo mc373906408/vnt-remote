@@ -1,8 +1,6 @@
-use crate::{
-    format::Resampler,
-    jitter::{JitterBuffer, MAX_BUFFER_FRAMES},
-    Worker,
-};
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::{format::Resampler, jitter::JitterBuffer};
+use crate::{jitter::MAX_BUFFER_FRAMES, Worker};
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -168,6 +166,7 @@ fn render_run(
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) struct Player {
     input: Arc<Mutex<Input>>,
     revision: u64,
@@ -176,9 +175,11 @@ pub(crate) struct Player {
     rate: u32,
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn clock_ratio(queued: usize, target: usize) -> f64 {
     (1.0 + (queued as f64 - target as f64) * 0.001).clamp(0.995, 1.005)
 }
+#[cfg(any(windows, target_os = "macos", test))]
 impl Player {
     fn new(input: Arc<Mutex<Input>>, rate: u32) -> Result<Self, String> {
         Ok(Self {

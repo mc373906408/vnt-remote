@@ -1,4 +1,5 @@
 //! Low latency system audio. Native COM objects and codec states stay on their owner threads.
+#[cfg(any(windows, target_os = "macos", test))]
 mod format;
 pub mod jitter;
 pub mod opus;
