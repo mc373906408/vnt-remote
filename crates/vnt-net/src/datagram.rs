@@ -176,42 +176,6 @@ impl OverlayDatagrams {
     }
 }
 
-#[cfg(test)]
-mod overlay_keepalive_tests {
-    use super::*;
-
-    #[test]
-    fn overlay_keepalive_is_distinct_from_application_datagrams() {
-        for kind in [OVERLAY_KEEPALIVE_PING, OVERLAY_KEEPALIVE_PONG] {
-            let packet = overlay_keepalive(kind);
-            assert_eq!(overlay_keepalive_kind(&packet), Some(kind));
-        }
-
-        assert_eq!(overlay_keepalive_kind(&overlay_keepalive(3)), None);
-        assert_eq!(overlay_keepalive_kind(&[0; 17]), None);
-        let application_packet = [
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            1,
-            b'V',
-            b'N',
-            b'T',
-            b'K',
-            OVERLAY_KEEPALIVE_PING,
-        ];
-        assert_eq!(overlay_keepalive_kind(&application_packet), None);
-    }
-}
-
 impl Datagram {
     /// QUIC's path state is authoritative. Native UDP has no transport CC.
     pub async fn congestion_snapshot(&self, target: SocketAddr) -> Option<(Duration, u64)> {
@@ -388,5 +352,41 @@ impl Datagram {
                 Ok((packet.len(), peer))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_keepalive_is_distinct_from_application_datagrams() {
+        for kind in [OVERLAY_KEEPALIVE_PING, OVERLAY_KEEPALIVE_PONG] {
+            let packet = overlay_keepalive(kind);
+            assert_eq!(overlay_keepalive_kind(&packet), Some(kind));
+        }
+
+        assert_eq!(overlay_keepalive_kind(&overlay_keepalive(3)), None);
+        assert_eq!(overlay_keepalive_kind(&[0; 17]), None);
+        let application_packet = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            b'V',
+            b'N',
+            b'T',
+            b'K',
+            OVERLAY_KEEPALIVE_PING,
+        ];
+        assert_eq!(overlay_keepalive_kind(&application_packet), None);
     }
 }
