@@ -2094,7 +2094,9 @@ onUnmounted(() => {
                       <div class="sd">
                         安装后 Codex 可发现 VNT 设备、查看连接质量，并在明确授权后进行远程操作。
                         关闭时只移除该 Skill 管理的文件，不删除目录中的其他内容。
-                        <span v-if="agentSkillDirectory" class="num">{{ agentSkillDirectory }}</span>
+                        <span v-if="agentSkillDirectory" class="num">{{
+                          agentSkillDirectory
+                        }}</span>
                       </div>
                       <p v-if="agentSkillError" class="error-text" role="alert">
                         {{ agentSkillError }}

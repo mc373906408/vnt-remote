@@ -92,7 +92,10 @@ test('session.open stores a 60-second lease and session.input injects it private
       if (request.method === 'session.open') {
         return {
           ok: true,
-          data: { sessionId: 'remote-test', controlLease: { token: 'do-not-print', expiresInMs: 60000 } },
+          data: {
+            sessionId: 'remote-test',
+            controlLease: { token: 'do-not-print', expiresInMs: 60000 },
+          },
         };
       }
       assert.equal(request.method, 'session.input');
