@@ -371,8 +371,7 @@ async fn dispatch(request: Request, runtime: &Runtime) -> Response {
     } else {
         dispatch_method(&request.method, request.params, runtime).await
     };
-    let response = response(id, result);
-    response
+    response(id, result)
 }
 
 async fn dispatch_method(
@@ -1008,14 +1007,16 @@ fn validate_agent_events(events: &[crate::client::InputArg]) -> Result<(), Agent
             crate::client::InputArg::MouseButton { button, .. } if *button == 0 || *button > 5 => {
                 return Err(AgentError::new("INVALID_PARAMS", "unknown mouse button"));
             }
-            crate::client::InputArg::Wheel { dx, dy } => {
-                if !dx.is_finite() || !dy.is_finite() || dx.abs() > 10_000.0 || dy.abs() > 10_000.0
-                {
-                    return Err(AgentError::new(
-                        "INVALID_PARAMS",
-                        "wheel delta is too large",
-                    ));
-                }
+            crate::client::InputArg::Wheel { dx, dy }
+                if !dx.is_finite()
+                    || !dy.is_finite()
+                    || dx.abs() > 10_000.0
+                    || dy.abs() > 10_000.0 =>
+            {
+                return Err(AgentError::new(
+                    "INVALID_PARAMS",
+                    "wheel delta is too large",
+                ));
             }
             _ => {}
         }
@@ -1325,6 +1326,8 @@ fn new_token() -> anyhow::Result<String> {
 }
 
 fn set_private_directory(path: &Path) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1334,6 +1337,8 @@ fn set_private_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 fn set_private_file(path: &Path) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1596,7 +1601,7 @@ mod tests {
     fn frame_preview_png_round_trips_rgba_pixels() {
         let pixels = [255, 0, 127, 255, 0, 50, 255, 200];
         let encoded = encode_frame_png(2, 1, &pixels).unwrap();
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(encoded));
+        let decoder = png::Decoder::new(std::io::Cursor::new(encoded));
         let mut reader = decoder.read_info().unwrap();
         let mut output = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut output).unwrap();
