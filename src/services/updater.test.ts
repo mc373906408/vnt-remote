@@ -5,7 +5,17 @@ const check = vi.hoisted(() => vi.fn());
 const desktopUpdateHandoff = vi.hoisted(() => vi.fn<(preparing: boolean) => Promise<void>>());
 vi.mock('@tauri-apps/plugin-updater', () => ({ check }));
 vi.mock('./api', () => ({
-  api: { appEdition: vi.fn(async () => 'installed'), desktopUpdateHandoff },
+  api: {
+    appEdition: vi.fn(async () => 'installed'),
+    platformInfo: vi.fn(async () => ({
+      platform: 'windows',
+      fileClipboard: false,
+      physicalResolution: false,
+      screenRecording: false,
+      accessibility: false,
+    })),
+    desktopUpdateHandoff,
+  },
 }));
 
 function candidate() {
@@ -34,6 +44,28 @@ describe('application updater', () => {
     await updater.installUpdate();
     expect(check).not.toHaveBeenCalled();
     expect(updater.state.phase).toBe('idle');
+  });
+
+  it('checks and installs updates for the macOS app bundle', async () => {
+    const { api } = await import('./api');
+    vi.mocked(api.appEdition).mockResolvedValueOnce('portable');
+    const macOS = {
+      platform: 'macos' as const,
+      fileClipboard: false,
+      physicalResolution: false,
+      screenRecording: false,
+      accessibility: false,
+    };
+    vi.mocked(api.platformInfo).mockResolvedValueOnce(macOS).mockResolvedValueOnce(macOS);
+    const update = candidate();
+    check.mockResolvedValue(update);
+    const { updater } = await import('./updater');
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    await updater.installUpdate();
+    expect(check).toHaveBeenCalledOnce();
+    expect(update.install).toHaveBeenCalledOnce();
+    expect(desktopUpdateHandoff).not.toHaveBeenCalled();
   });
 
   it('keeps in-flight progress across consumers and prevents duplicate operations', async () => {

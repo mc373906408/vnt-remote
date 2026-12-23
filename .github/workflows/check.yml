@@ -46,8 +46,6 @@ jobs:
           Push-Location src-tauri/installer
           & $iscc "/DAppVersion=$version" 'vnt-remote.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $iscc "/DAppVersion=$version" '/DUpdateInstaller=1' 'vnt-remote.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
       - run: npm run lint
       - run: npm run format:check
@@ -92,10 +90,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude vnt-remote --locked
       - run: cargo test -p vnt-remote --lib --locked
-      - run: npm run build:portable
+      - run: npm run build:macos-dmg
       - uses: actions/upload-artifact@v6
         with:
-          name: macos-arm64-portable
-          path: |
-            target/release/bundle/portable/*-macos-arm64.dmg
-            target/release/bundle/portable/*-macos-arm64-portable.app.zip
+          name: macos-arm64-dmg
+          path: target/release/bundle/dmg/*-macos-arm64.dmg

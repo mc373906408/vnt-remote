@@ -9,7 +9,6 @@
     "targets": ["app"],
     "icon": ["icons/icon.icns", "icons/64x64.png"],
     "externalBin": [],
-    "createUpdaterArtifacts": false,
     "macOS": {
       "minimumSystemVersion": "14.0",
       "signingIdentity": "-",

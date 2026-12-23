@@ -166,22 +166,42 @@ struct VideoPaint {
     error: Option<String>,
 }
 
-fn viewport(layout: Layout, source: (u32, u32), output: (u32, u32)) -> Viewport {
+fn viewport(layout: Layout, source: (u32, u32), output: (u32, u32), no_upscale: bool) -> Viewport {
     let bounds = layout.bounds;
-    let scale = (f32::from(bounds.size.width) / source.0 as f32)
-        .min(f32::from(bounds.size.height) / source.1 as f32)
-        * layout.scale;
+    // A held frame with old dimensions is only a continuity placeholder.
+    // Do not enlarge it to fill the newly sized remote desktop.
+    fitted_viewport(
+        (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+        (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+        layout.scale,
+        source,
+        output,
+        no_upscale,
+    )
+}
+
+fn fitted_viewport(
+    origin: (f32, f32),
+    bounds: (f32, f32),
+    scale_factor: f32,
+    source: (u32, u32),
+    output: (u32, u32),
+    no_upscale: bool,
+) -> Viewport {
+    if source.0 == 0 || source.1 == 0 || output.0 == 0 || output.1 == 0 {
+        return Viewport::default();
+    }
+    let available_width = bounds.0 * scale_factor;
+    let available_height = bounds.1 * scale_factor;
+    let fit = (available_width / source.0 as f32).min(available_height / source.1 as f32);
+    let scale = if no_upscale { fit.min(1.0) } else { fit };
     let width = (source.0 as f32 * scale).round();
     let height = (source.1 as f32 * scale).round();
-    let x = (f32::from(bounds.origin.x) * layout.scale
-        + (f32::from(bounds.size.width) * layout.scale - width) / 2.)
-        .round();
-    let y = (f32::from(bounds.origin.y) * layout.scale
-        + (f32::from(bounds.size.height) * layout.scale - height) / 2.)
-        .round();
+    let x = (origin.0 * scale_factor + (available_width - width) / 2.).round();
+    let y = (origin.1 * scale_factor + (available_height - height) / 2.).round();
     Viewport {
-        x: x as u32,
-        y: y as u32,
+        x: x.max(0.) as u32,
+        y: y.max(0.) as u32,
         width: width as u32,
         height: height as u32,
         window_width: output.0,
@@ -233,7 +253,12 @@ impl VideoPaint {
             self.viewport = Viewport::default();
             return false;
         };
-        let viewport = viewport(layout, frame.size(), (target.width, target.height));
+        let viewport = viewport(
+            layout,
+            frame.size(),
+            (target.width, target.height),
+            frame.is_resolution_transition(),
+        );
         if !viewport.visible {
             self.viewport = Viewport::default();
             return false;
@@ -1285,14 +1310,26 @@ impl Render for Viewer {
             );
         }
 
+        let resolution_transition = {
+            let render = self.render.borrow();
+            render
+                .video
+                .as_ref()
+                .and_then(|video| video.renderer.window_frame(render.stream))
+                .is_some_and(|frame| frame.is_resolution_transition())
+        };
         let status = self.error.clone().or_else(|| {
-            (!has_frame).then(|| {
-                if self.connecting {
+            if resolution_transition {
+                Some("正在切换分辨率…".to_owned())
+            } else if !has_frame {
+                Some(if self.connecting {
                     "正在连接…".to_owned()
                 } else {
                     "正在等待远程桌面…".to_owned()
-                }
-            })
+                })
+            } else {
+                None
+            }
         });
         let mut stage = div()
             .id("remote-video")
@@ -1441,5 +1478,60 @@ impl Render for Viewer {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::fitted_viewport;
+    use vnt_render::Viewport;
+
+    #[test]
+    fn held_lower_resolution_frame_is_centered_at_native_pixel_scale() {
+        let viewport =
+            fitted_viewport((0., 0.), (1280., 720.), 2., (1280, 720), (2560, 1440), true);
+
+        assert_eq!(
+            viewport,
+            Viewport {
+                x: 640,
+                y: 360,
+                width: 1280,
+                height: 720,
+                window_width: 2560,
+                window_height: 1440,
+                visible: true,
+            }
+        );
+    }
+
+    #[test]
+    fn held_higher_resolution_frame_is_reduced_only_to_fit() {
+        let viewport = fitted_viewport(
+            (0., 0.),
+            (1280., 720.),
+            2.,
+            (3840, 2160),
+            (2560, 1440),
+            true,
+        );
+
+        assert_eq!((viewport.width, viewport.height), (2560, 1440));
+        assert_eq!((viewport.x, viewport.y), (0, 0));
+    }
+
+    #[test]
+    fn active_frame_can_continue_to_fill_the_viewport() {
+        let viewport = fitted_viewport(
+            (0., 0.),
+            (1280., 720.),
+            2.,
+            (1280, 720),
+            (2560, 1440),
+            false,
+        );
+
+        assert_eq!((viewport.width, viewport.height), (2560, 1440));
+        assert!(viewport.visible);
     }
 }

@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { updater } from '../services/updater';
 import { edition, loadEdition } from '../services/edition';
 import { api } from '../services/api';
 
 onMounted(() => {
   void loadEdition().catch(() => undefined);
+  void api
+    .platformInfo()
+    .then((info) => {
+      platform.value = info.platform;
+    })
+    .catch(() => undefined);
 });
 
 defineProps<{ compact?: boolean }>();
+const platform = ref<'windows' | 'macos'>();
 const { state, percent, busy, checkForUpdates, downloadUpdate, installUpdate } = updater;
 const status = computed(() => {
   switch (state.phase) {
@@ -35,13 +42,11 @@ function bytes(value: number) {
 </script>
 
 <template>
-  <div v-if="edition === 'portable' && !compact" class="app-updater">
-    <div class="st">免安装版更新</div>
-    <p class="sd">下载新版免安装 EXE，退出程序后替换。设备列表和界面偏好会保留。</p>
-    <button @click="api.openReleasePage()">前往发布页下载</button>
-  </div>
   <div
-    v-else-if="edition === 'installed' && (!compact || visible)"
+    v-if="
+      ((edition === 'installed' && platform === 'windows') || platform === 'macos') &&
+      (!compact || visible)
+    "
     class="app-updater"
     aria-live="polite"
   >
@@ -56,8 +61,18 @@ function bytes(value: number) {
     </template>
     <template v-if="!compact">
       <p v-if="state.notes" class="release-notes sd">{{ state.notes }}</p>
-      <p class="sd">安装时将关闭应用和远程控制窗口，并升级本机被控服务；可能需要管理员授权。</p>
+      <p v-if="platform === 'windows'" class="sd">
+        安装时将关闭应用和远程控制窗口，并升级本机被控服务；可能需要管理员授权。
+      </p>
+      <p v-else class="sd">安装时会退出应用并替换当前应用程序。</p>
       <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
+      <button
+        v-if="platform === 'macos' && state.error"
+        type="button"
+        @click="api.openReleasePage()"
+      >
+        打开发布页下载 DMG
+      </button>
       <div class="update-actions">
         <button :disabled="busy || state.phase === 'ready'" @click="checkForUpdates">
           检查更新

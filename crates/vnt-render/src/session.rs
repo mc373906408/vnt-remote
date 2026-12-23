@@ -303,6 +303,9 @@ impl WindowFrame {
     pub fn is_held(&self) -> bool {
         self.stamp[3] == 0
     }
+    pub fn is_resolution_transition(&self) -> bool {
+        self.is_held() && !self.input_geometry_matches
+    }
     /// # Safety
     /// The target is borrowed from GPUI and belongs to the painter's device.
     pub unsafe fn paint(
@@ -520,6 +523,8 @@ impl Session {
                     return;
                 }
                 if previous.is_none_or(|stream| stream.config != config) {
+                    let request_keyframe = previous.is_some();
+                    let generation = config.generation;
                     let held_picture = previous.and_then(|stream| {
                         let (frame, received, decoded, _, trace) =
                             stream.latest.lock().unwrap().as_ref()?.clone();
@@ -540,6 +545,12 @@ impl Session {
                     let old = streams.insert(id, stream);
                     drop(streams);
                     drop(old);
+                    if request_keyframe {
+                        // A resolution/format generation starts with an empty
+                        // reference chain. Ask immediately so a lost first IDR
+                        // cannot leave the viewer waiting for the next GOP.
+                        (self.request)(id, generation);
+                    }
                 }
             }
         } else if kind == "screensState" {
@@ -973,6 +984,11 @@ mod tests {
         }
         let before_resize = session.window_frame(1).unwrap();
         session.text(config(2, 256, 144));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (1, 2),
+            "a new stream generation must request an immediate keyframe"
+        );
         session.packet(1, 1, true, 20, data); // A late completion from the previous reference chain.
         let held = session.window_frame(1).expect("resize cleared the picture");
         assert!(Arc::ptr_eq(&held.frame, &before_resize.frame));
