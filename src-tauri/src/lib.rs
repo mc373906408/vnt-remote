@@ -155,7 +155,7 @@ pub fn run() {
         None
     };
     let builder = tauri::Builder::default();
-    let builder = if config::INSTALLED {
+    let builder = if config::INSTALLED || cfg!(target_os = "macos") {
         builder.plugin(tauri_plugin_updater::Builder::new().build())
     } else {
         builder

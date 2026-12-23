@@ -113,7 +113,7 @@ pub fn local_ip() -> Result<String, String> {
     Err("未能获取本机局域网地址".into())
 }
 
-/// 安装版由服务串行校验并保存；免安装版保留用户目录直接保存。
+/// 安装版由服务串行校验并保存；非安装模式保留用户目录直接保存。
 #[tauri::command]
 pub async fn set_config(
     app: tauri::AppHandle,
@@ -414,7 +414,7 @@ pub async fn server_set_auto_start(
     let _ = enabled;
     let _guard = state.config_update.lock().await;
     if !crate::config::INSTALLED {
-        return Err("免安装版不支持开机启动".into());
+        return Err("当前应用模式不支持 Windows 服务开机启动".into());
     }
     #[cfg(windows)]
     {

@@ -15,9 +15,7 @@ export function appendDownloadTable(
     `https://github.com/${assetRepository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
   const platforms = [
     ['Windows', 'x64', '安装版', /-windows-x64-setup\.exe$/i],
-    ['Windows', 'x64', '免安装版', /-windows-x64-portable\.zip$/i],
     ['macOS 14+', 'Apple Silicon (arm64)', 'DMG 安装版', /-macos-arm64\.dmg$/i, true],
-    ['macOS 14+', 'Apple Silicon (arm64)', '免安装版', /-macos-arm64-portable\.app\.zip$/i],
   ];
   const rows = [];
   for (const [system, arch, edition, pattern, optional] of platforms) {

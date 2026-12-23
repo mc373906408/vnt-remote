@@ -37,6 +37,13 @@ afterEach(() => {
 });
 
 describe('Inno Setup packaging', () => {
+  it('lets Inno Setup request elevation without relaunching the same installer', () => {
+    const script = readFileSync(resolve('src-tauri/installer/vnt-remote.iss'), 'utf8');
+
+    expect(script).toMatch(/^PrivilegesRequired=admin$/m);
+    expect(script).not.toContain("ExpandConstant('{srcexe}')");
+  });
+
   it('stages the app, service, runtime DLLs, and all license groups', () => {
     const root = makeRepositoryFixture();
     const result = stageInnoPayload({
@@ -67,7 +74,7 @@ describe('Inno Setup packaging', () => {
       'vnt license',
     );
     expect(result.installerPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-setup.exe');
-    expect(result.updaterPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-update.exe');
+    expect(result).not.toHaveProperty('updaterPath');
   });
 
   it('requires exactly one generic Tauri bundle marker', () => {
