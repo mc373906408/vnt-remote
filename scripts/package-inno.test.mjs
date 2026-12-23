@@ -67,7 +67,7 @@ describe('Inno Setup packaging', () => {
       'vnt license',
     );
     expect(result.installerPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-setup.exe');
-    expect(result.updaterPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-update.exe');
+    expect(result).not.toHaveProperty('updaterPath');
   });
 
   it('requires exactly one generic Tauri bundle marker', () => {

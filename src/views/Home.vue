@@ -1093,9 +1093,7 @@ onUnmounted(() => {
         </button>
         <div class="side-foot">
           <AppUpdater compact />
-          <div class="ver">
-            VNT Remote v{{ appVersion }} · {{ edition === 'portable' ? '免安装版' : '安装版' }}
-          </div>
+          <div class="ver">VNT Remote v{{ appVersion }}</div>
         </div>
       </aside>
 
@@ -1585,7 +1583,7 @@ onUnmounted(() => {
                 </div>
 
                 <div v-if="platform?.platform === 'macos'" class="mac-permissions">
-                  <p>macOS 免安装版 · 支持文本、图片和文件剪贴板。</p>
+                  <p>macOS · 支持文本、图片和文件剪贴板。</p>
                   <div v-if="!platform.screenRecording">
                     屏幕录制权限未开启
                     <button
@@ -2025,7 +2023,7 @@ onUnmounted(() => {
                   <div class="srow">
                     <div class="grow">
                       <div class="st">
-                        {{ edition === 'portable' ? '免安装版被控' : 'Windows 被控服务' }} ·
+                        {{ edition === 'portable' ? '本机被控' : 'Windows 被控服务' }} ·
                         {{ serviceLabel }}
                       </div>
                       <div class="sd">

@@ -10,7 +10,7 @@ Status: implemented
 
 在设置页增加「AI Agent / 安装 VNT Remote Agent Skill」开关。Tauri 命令读取 `CODEX_HOME`，未设置时回退到当前用户 Codex 目录，并将 Skill 安装到 `skills/vnt-remote-control`。Skill 文档、OpenAI 元数据和 Node 客户端以编译期嵌入的仓库内容为唯一来源；开关打开时安装或更新这三份文件，关闭时只移除内容仍与内置版本一致的托管文件，用户编辑过的 Skill 文件和目录中其他内容都会保留。目标目录或其 Skill 子目录为符号链接时拒绝写入/卸载，避免意外沿链接操作其他位置。
 
-## Alternatives Considered
+## Alternatives considered
 
 - 让用户手工复制仓库目录：离开源码仓库安装后不易发现更新，也没有设置页状态。
 - 运行 shell 安装器：会引入外部进程、参数转义与终端环境差异，直接通过本地 Tauri 文件操作更简单。

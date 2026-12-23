@@ -18,7 +18,7 @@ if (
 }
 const repository = process.env.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote';
 if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Invalid RELEASE_REPOSITORY');
-if (process.argv.includes('--portable')) process.exit(0);
+if (process.argv.includes('--version-only')) process.exit(0);
 if (!process.env.TAURI_SIGNING_PRIVATE_KEY || !process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
   throw new Error(
     'Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD secrets',

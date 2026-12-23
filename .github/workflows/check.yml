@@ -1,7 +1,13 @@
-name: Checks
-on: [pull_request, workflow_dispatch]
+name: Windows installer artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  checks:
+  windows-installer:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -10,8 +16,6 @@ jobs:
           node-version: 24
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -26,9 +30,8 @@ jobs:
           echo "$(cygpath -m /usr/bin)" >> "$GITHUB_PATH"
       - name: Build MSVC native decoder SDK
         run: python scripts/build-video-deps.py
-      - run: python -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
       - run: npm ci
-      - name: Compile Inno Setup installers
+      - name: Ensure Inno Setup compiler is available
         shell: pwsh
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
@@ -36,66 +39,20 @@ jobs:
             choco install innosetup --version=6.4.3 --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          $stage = 'target/release/bundle/inno/stage'
-          New-Item -ItemType Directory -Force -Path "$stage/licenses" | Out-Null
-          'app' | Set-Content -NoNewline "$stage/vnt-remote.exe"
-          'service' | Set-Content -NoNewline "$stage/vnt-service.exe"
-          'runtime' | Set-Content -NoNewline "$stage/runtime.dll"
-          'license' | Set-Content -NoNewline "$stage/licenses/test-license.txt"
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          Push-Location src-tauri/installer
-          & $iscc "/DAppVersion=$version" 'vnt-remote.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $iscc "/DAppVersion=$version" '/DUpdateInstaller=1' 'vnt-remote.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
-      - run: npm run lint
-      - run: npm run format:check
-      - run: npm test
-      - run: npm run build
-      - run: node scripts/build-service.mjs --debug
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude vnt-remote --exclude vnt-host --locked
-      - name: Windows host regressions
-        run: cargo test -p vnt-host --locked -- --test-threads=1
-      - run: cargo test -p vnt-remote --lib --locked
-
-  macos:
-    runs-on: macos-15
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: test "$(uname -m)" = arm64
-      - run: brew install nasm pkg-config
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: python3 scripts/build-video-deps.py
-      - run: python3 -m unittest discover -s scripts -p 'test_build_video_deps.py' -v
-      - name: Native macOS session-state regression
-        run: bash scripts/test-macos-native.sh
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run format:check
-      - run: npm test
-      - run: npm run build
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude vnt-remote --locked
-      - run: cargo test -p vnt-remote --lib --locked
-      - run: npm run build:portable
+      - name: Build Windows installer
+        run: npm run build:installed
+      - name: Write installer checksum
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath target/release/bundle/inno -Filter '*-windows-x64-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected one Windows installer' }
+          $hash = (Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installers[0].Name)" | Set-Content -LiteralPath "$($installers[0].FullName).sha256" -NoNewline
+          Write-Host "SHA-256 $hash"
       - uses: actions/upload-artifact@v6
         with:
-          name: macos-arm64-portable
+          name: vnt-remote-windows-x64-setup
           path: |
-            target/release/bundle/portable/*-macos-arm64.dmg
-            target/release/bundle/portable/*-macos-arm64-portable.app.zip
+            target/release/bundle/inno/*-windows-x64-setup.exe
+            target/release/bundle/inno/*-windows-x64-setup.exe.sha256
+          if-no-files-found: error

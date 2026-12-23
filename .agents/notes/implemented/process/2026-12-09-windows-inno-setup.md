@@ -20,6 +20,8 @@ Windows 安装构建使用 `tauri build --no-bundle` 编译应用，再由 `scri
 - [Windows SDK 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)：部分重叠。该笔记持有 MSVC 与 MSYS2 工具搜索顺序；本篇只增加安装器编译和打包流程。
 - [Windows 媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)：部分重叠。该笔记持有运行库与许可证必须进入安装包的要求；本篇沿用这一文件集合并更换打包器。
 - [Windows 原生包历史验证](../../proposed/architecture/2026-12-05-native-metal-cleanup.md)和 `docs/low-latency.md`：保留历史 NSIS 包的哈希及解包记录，不将旧测试结果改写成 Inno 验收。
+- [Release 仅发布安装包和 DMG](2026-12-22-release-installers-only.md)：部分取代本篇双 Inno 包、签名清单和应用内更新决定；交互式安装、服务生命周期和旧 NSIS 迁移事实仍适用。
+- [Windows 与 macOS 应用内签名更新](2026-12-22-signed-in-app-updates.md)：部分取代双安装器决定，单个 setup.exe 同时支持交互安装与 updater 静默安装。
 - 其余活跃笔记没有 Windows 安装器或更新包格式决策；本篇不取代其他运行时行为记录。
 
 ## Alternatives considered
