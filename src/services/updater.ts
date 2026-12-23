@@ -25,8 +25,15 @@ const percent = computed(() =>
 );
 
 async function checkForUpdates() {
-  await loadEdition();
-  if (edition.value !== 'installed') return;
+  try {
+    await loadEdition();
+    const platform = await api.platformInfo();
+    if (edition.value !== 'installed' && platform.platform !== 'macos') return;
+  } catch (error) {
+    state.phase = 'idle';
+    state.error = `检查更新失败：${String(error)}`;
+    return;
+  }
   if (busy.value || state.phase === 'ready') return;
   state.phase = 'checking';
   state.error = '';
@@ -73,12 +80,15 @@ async function installUpdate() {
   if (!update || state.phase !== 'ready') return;
   state.phase = 'installing';
   state.error = '';
+  let desktopHandoffPrepared = false;
   try {
-    // Windows updater starts the signed installer and exits the app, including remote windows.
-    await api.desktopUpdateHandoff(true);
+    if ((await api.platformInfo()).platform === 'windows') {
+      desktopHandoffPrepared = true;
+      await api.desktopUpdateHandoff(true);
+    }
     await update.install();
   } catch (error) {
-    await api.desktopUpdateHandoff(false).catch(() => {});
+    if (desktopHandoffPrepared) await api.desktopUpdateHandoff(false).catch(() => {});
     state.phase = 'ready';
     state.error = `安装更新失败，可重试：${String(error)}`;
   }

@@ -12,14 +12,7 @@ AppPublisher=vnt-dev
 DefaultDirName={code:GetDefaultInstallDir}
 DefaultGroupName=VNT Remote
 DisableProgramGroupPage=yes
-#if Defined(UpdateInstaller)
-  PrivilegesRequired=lowest
-  PrivilegesRequiredOverridesAllowed=commandline
-  UsePreviousPrivileges=no
-  DisableStartupPrompt=yes
-#else
 PrivilegesRequired=admin
-#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
@@ -27,11 +20,7 @@ RestartApplications=no
 SetupIconFile=..\icons\icon.ico
 UninstallDisplayIcon={app}\vnt-remote.exe
 OutputDir=..\..\target\release\bundle\inno
-#if Defined(UpdateInstaller)
-  OutputBaseFilename=vnt-remote-{#AppVersion}-windows-x64-update
-#else
-  OutputBaseFilename=vnt-remote-{#AppVersion}-windows-x64-setup
-#endif
+OutputBaseFilename=vnt-remote-{#AppVersion}-windows-x64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -54,11 +43,8 @@ Root: HKLM64; Subkey: "Software\VNT Remote"; ValueName: "InstallDir"; ValueType:
 Root: HKLM64; Subkey: "Software\VNT Remote"; Flags: uninsdeletekey
 
 [Run]
-#if Defined(UpdateInstaller)
-Filename: "{app}\vnt-remote.exe"; Flags: nowait runasoriginaluser; Check: ShouldRestartAfterUpdate
-#else
 Filename: "{app}\vnt-remote.exe"; Description: "启动 VNT Remote"; Flags: nowait postinstall skipifsilent runasoriginaluser
-#endif
+Filename: "{app}\vnt-remote.exe"; Flags: nowait runasoriginaluser; Check: ShouldRestartAfterUpdate
 
 [Code]
 const
@@ -121,30 +107,6 @@ begin
     end;
   end;
 end;
-
-#if Defined(UpdateInstaller)
-function InitializeSetup: Boolean;
-var
-  Parameters: String;
-  ResultCode: Integer;
-begin
-  Result := IsAdminInstallMode and WizardSilent;
-  if Result then
-    Exit;
-
-  { Existing Tauri clients send NSIS switches. Start Inno's silent install
-    from this unelevated process so the install elevates only once. }
-  Parameters := '/ALLUSERS /VERYSILENT /SUPPRESSMSGBOXES /NORESTART';
-  if HasCommandLineParam('/UPDATE') then
-    Parameters := Parameters + ' /UPDATE';
-  if HasCommandLineParam('/R') then
-    Parameters := Parameters + ' /R';
-  if not Exec(ExpandConstant('{srcexe}'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    MsgBox('无法启动 VNT Remote 更新：' + SysErrorMessage(ResultCode), mbError, MB_OK)
-  else if ResultCode <> 0 then
-    MsgBox('VNT Remote 更新未完成。退出码：' + IntToStr(ResultCode), mbError, MB_OK);
-end;
-#endif
 
 function ShouldRestartAfterUpdate: Boolean;
 begin

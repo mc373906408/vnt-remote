@@ -44,9 +44,7 @@ export function stageInnoPayload({ root, target, version }) {
   if (runtimeLibraries.length === 0) {
     throw new Error(`No native runtime DLLs found in ${runtimeDirectory}`);
   }
-
-  const binary = readFileSync(mainBinary);
-  assertGenericUpdaterBinary(binary);
+  assertGenericUpdaterBinary(readFileSync(mainBinary));
 
   rmSync(stageDirectory, { recursive: true, force: true });
   mkdirSync(join(stageDirectory, 'licenses'), { recursive: true });
@@ -81,7 +79,6 @@ export function stageInnoPayload({ root, target, version }) {
     bundleDirectory,
     stageDirectory,
     installerPath: join(bundleDirectory, `vnt-remote-${versionLabel}-windows-x64-setup.exe`),
-    updaterPath: join(bundleDirectory, `vnt-remote-${versionLabel}-windows-x64-update.exe`),
   };
 }
 
@@ -98,10 +95,6 @@ export function compileInnoInstallers({ root, version, compiler = findInnoCompil
   const installerScript = resolve(root, 'src-tauri/installer/vnt-remote.iss');
   const installerDirectory = dirname(installerScript);
   execFileSync(compiler, [`/DAppVersion=${version}`, installerScript], {
-    cwd: installerDirectory,
-    stdio: 'inherit',
-  });
-  execFileSync(compiler, [`/DAppVersion=${version}`, '/DUpdateInstaller=1', installerScript], {
     cwd: installerDirectory,
     stdio: 'inherit',
   });
@@ -123,11 +116,9 @@ function main() {
 
   const outputs = stageInnoPayload({ root, target, version });
   compileInnoInstallers({ root, version });
-  for (const output of [outputs.installerPath, outputs.updaterPath]) {
-    if (!existsSync(output)) throw new Error(`Inno Setup did not create ${output}`);
-  }
+  if (!existsSync(outputs.installerPath))
+    throw new Error(`Inno Setup did not create ${outputs.installerPath}`);
   console.log(`Inno Setup installer: ${outputs.installerPath}`);
-  console.log(`Inno Setup updater: ${outputs.updaterPath}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve('scripts/package-inno.mjs')) main();

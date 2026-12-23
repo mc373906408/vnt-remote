@@ -2931,6 +2931,7 @@ fn pipeline_loop(
         let (base_width, base_height) = scale_target
             .map(|t| crate::resolution::dimensions(base_width, base_height, t))
             .unwrap_or((base_width, base_height));
+        congestion.set_source_dimensions(base_width, base_height);
         let scale = congestion.scale_permille();
         scaler.target = Some((
             ((base_width * scale / 1000) & !1).max(2),
@@ -3073,10 +3074,14 @@ fn pipeline_loop(
         let mut held_quality_refresh = false;
         #[cfg(windows)]
         let mut held_budget_probe = false;
+        let mut restore_quality = false;
+        let mut static_quality_refresh = false;
         #[cfg(windows)]
-        let restore_quality = encoder.runtime_capabilities().quality_tiers
-            && congestion.quality() == vnt_codec::QualityTier::Balanced
-            && cur_quality != Some(vnt_codec::QualityTier::Balanced);
+        {
+            restore_quality = encoder.runtime_capabilities().quality_tiers
+                && congestion.quality() == vnt_codec::QualityTier::Balanced
+                && cur_quality != Some(vnt_codec::QualityTier::Balanced);
+        }
         #[cfg(windows)]
         {
             let native = source_frame
@@ -3093,10 +3098,17 @@ fn pipeline_loop(
                             && !keyframe_gate.due(now) =>
                     {
                         // Give the encoder time to refine the new static image.
-                        if now.duration_since(*since) >= Duration::from_millis(750) {
+                        if now.duration_since(*since) >= Duration::from_millis(200) {
                             congestion.on_unchanged_frame(now);
+                            static_quality_refresh = encoder.runtime_capabilities().quality_tiers
+                                && cur_quality == Some(vnt_codec::QualityTier::Speed)
+                                && congestion.static_quality_refresh_due(now);
+                            if static_quality_refresh {
+                                congestion.mark_static_quality_refresh(now);
+                            }
                             held_quality_refresh = congestion.held_quality_refresh_due(now)
-                                || (restore_quality && congestion.retry_ready(now));
+                                || (restore_quality && congestion.retry_ready(now))
+                                || static_quality_refresh;
                             held_budget_probe =
                                 congestion.held_budget_probe_due(now, transport_budget_age);
                             if held_budget_probe {
@@ -3227,8 +3239,13 @@ fn pipeline_loop(
 
         // Commit only after configuration succeeds; failures leave the applied
         // stream and subscription unchanged and are retried at most once/sec.
-        let quality_changed = encoder.runtime_capabilities().quality_tiers
-            && cur_quality != Some(congestion.quality());
+        let requested_quality = if restore_quality || static_quality_refresh {
+            vnt_codec::QualityTier::Balanced
+        } else {
+            congestion.quality()
+        };
+        let quality_changed =
+            encoder.runtime_capabilities().quality_tiers && cur_quality != Some(requested_quality);
         if congestion.reconfigure_due(now) || (quality_changed && congestion.retry_ready(now)) {
             let target = congestion.target();
             let applied = congestion.applied();
@@ -3245,7 +3262,7 @@ fn pipeline_loop(
                 params.full_chroma = full_chroma;
                 params.hdr = hdr;
                 params.peak_bitrate_kbps = target.peak_kbps;
-                encoder.reconfigure(&params, congestion.quality())
+                encoder.reconfigure(&params, requested_quality)
             } else {
                 // A pacing-only change keeps the encoder's timebase and references.
                 Ok(vnt_codec::ReconfigureResult::Unchanged)
@@ -3253,6 +3270,11 @@ fn pipeline_loop(
             match result {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
+                    let quality_only_rebuild =
+                        matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. })
+                            && quality_changed
+                            && target == applied
+                            && (restore_quality || static_quality_refresh);
                     if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
                         tracing::warn!(
                             reset_reason = "adaptive_encoder_rebuilt",
@@ -3263,19 +3285,25 @@ fn pipeline_loop(
                             ?result,
                             "Adaptive encoder rebuild resets the stream"
                         );
-                        announce_config!(
-                            frame.width,
-                            frame.height,
-                            target.fps,
-                            "adaptive_encoder_rebuilt"
-                        );
+                        if !quality_only_rebuild {
+                            announce_config!(
+                                frame.width,
+                                frame.height,
+                                target.fps,
+                                "adaptive_encoder_rebuilt"
+                            );
+                        } else {
+                            tracing::info!("质量档位重建保持现有解码器配置，直接等待新关键帧");
+                        }
                         encoder.take_stream_restart();
                         output_permits.clear();
                         frame_timings.clear();
                         keyframe_gate.request_urgent();
                     }
                     #[cfg(windows)]
-                    if held_quality_refresh && (target != applied || restore_quality) {
+                    if held_quality_refresh
+                        && (target != applied || restore_quality || static_quality_refresh)
+                    {
                         keyframe_gate.request_urgent();
                     }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
@@ -3285,7 +3313,7 @@ fn pipeline_loop(
                                 quality_applied: false
                             }
                         ))
-                    .then_some(congestion.quality());
+                    .then_some(requested_quality);
                     // Encoder timebase/GOP stay fixed. Dropping raw submissions
                     // does not reset the reference chain or recreate the codec.
                     tracing::info!(
