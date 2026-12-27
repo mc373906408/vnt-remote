@@ -1,8 +1,12 @@
 //! Bounded decoder input. Dropping any reference frame starts a fresh keyframe chain.
 use bytes::Bytes;
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 pub const MAX_FRAMES: usize = 3;
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
 pub struct Frame {
     pub keyframe: bool,
     pub pts_ms: u32,
@@ -32,22 +36,37 @@ impl VideoQueue {
         self.waiting = true;
         self.resets += 1;
     }
-    /// Returns true when the caller must request a new independently decodable frame.
-    pub fn push(&mut self, frame: Frame) -> bool {
-        let overflow = self.frames.len() >= MAX_FRAMES || self.bytes + frame.data.len() > MAX_BYTES;
-        if overflow {
+    pub fn waiting_for_keyframe(&self) -> bool {
+        self.waiting
+    }
+    pub fn push(&mut self, frame: Frame) {
+        if self.frames.len() >= MAX_FRAMES || self.bytes + frame.data.len() > MAX_BYTES {
             self.reset();
         }
-        if frame.data.len() > MAX_BYTES {
-            return true;
-        }
-        if self.waiting && !frame.keyframe {
-            return overflow;
+        if frame.data.len() > MAX_BYTES || (self.waiting && !frame.keyframe) {
+            return;
         }
         self.waiting = false;
         self.bytes += frame.data.len();
         self.frames.push_back(frame);
-        overflow
+    }
+    /// A delayed worker can resume at a fresh keyframe already in the queue.
+    pub fn discard_expired(&mut self, now: Instant) {
+        if self
+            .frames
+            .front()
+            .is_none_or(|f| now.duration_since(f.received) <= MAX_QUEUE_AGE)
+        {
+            return;
+        }
+        self.resets += 1;
+        while let Some(frame) = self.frames.front() {
+            if frame.keyframe && now.duration_since(frame.received) <= MAX_QUEUE_AGE {
+                break;
+            }
+            self.pop();
+        }
+        self.waiting = self.frames.is_empty();
     }
     pub fn pop(&mut self) -> Option<Frame> {
         let f = self.frames.pop_front()?;
@@ -64,6 +83,9 @@ pub struct PtsClock {
     extended: u64,
 }
 impl PtsClock {
+    pub fn started(&self) -> bool {
+        self.last.is_some()
+    }
     pub fn micros(&mut self, pts: u32) -> i64 {
         if let Some(last) = self.last {
             self.extended += pts.wrapping_sub(last) as u64;
@@ -91,7 +113,9 @@ mod tests {
         q.push(f(true, 1));
         q.push(f(false, 1));
         q.push(f(false, 1));
-        assert!(q.push(f(false, 1)));
+        q.push(f(false, 1));
+        assert!(q.waiting_for_keyframe());
+        assert_eq!(q.resets, 1);
         assert_eq!(q.len(), 0);
         q.push(f(false, 1));
         assert_eq!(q.len(), 0);
@@ -102,10 +126,51 @@ mod tests {
     fn bytes_are_bounded_even_for_large_keyframes() {
         let mut q = VideoQueue::default();
         q.push(f(true, MAX_BYTES));
-        assert!(q.push(f(false, 1)));
+        q.push(f(false, 1));
+        assert!(q.waiting_for_keyframe());
         assert_eq!(q.len(), 0);
-        assert!(q.push(f(true, MAX_BYTES + 1)));
+        q.push(f(true, MAX_BYTES + 1));
+        assert!(q.waiting_for_keyframe());
         assert_eq!(q.len(), 0);
+    }
+    #[test]
+    fn delayed_worker_keeps_fresh_keyframe_and_its_dependents() {
+        let mut q = VideoQueue::default();
+        let old = f(true, 1);
+        let now = old.received + MAX_QUEUE_AGE + Duration::from_millis(1);
+        q.push(old);
+        q.push(Frame {
+            received: now,
+            ..f(true, 2)
+        });
+        q.push(Frame {
+            received: now,
+            ..f(false, 3)
+        });
+        q.discard_expired(now);
+        assert_eq!(q.resets, 1);
+        assert_eq!(q.bytes, 5);
+        assert!(!q.waiting_for_keyframe());
+        assert!(q.pop().unwrap().keyframe);
+        assert!(!q.pop().unwrap().keyframe);
+    }
+    #[test]
+    fn expired_reference_discards_fresh_deltas_until_an_independent_frame() {
+        let mut q = VideoQueue::default();
+        let old = f(true, 1);
+        let now = old.received + MAX_QUEUE_AGE + Duration::from_millis(1);
+        q.push(old);
+        q.push(Frame {
+            received: now,
+            ..f(false, 1)
+        });
+        q.discard_expired(now);
+        q.push(f(false, 1));
+        assert!(q.waiting_for_keyframe());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.bytes, 0);
+        q.push(f(true, 1));
+        assert!(!q.waiting_for_keyframe());
     }
     #[test]
     fn pts_unwraps_u32_and_uses_relative_monotonic_time() {

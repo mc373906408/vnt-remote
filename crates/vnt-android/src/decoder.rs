@@ -8,6 +8,8 @@ mod native {
     pub struct Decoder {
         codec: *mut AMediaCodec,
         _window: Window,
+        startup_csd: Vec<u8>,
+        resend_csd: bool,
     }
     fn check(status: media_status_t) -> Result<(), String> {
         if status == media_status_t::AMEDIA_OK {
@@ -39,6 +41,8 @@ mod native {
                 let d = Self {
                     codec,
                     _window: window,
+                    startup_csd: c.csd.clone(),
+                    resend_csd: false,
                 };
                 let format = AMediaFormat_new();
                 if format.is_null() {
@@ -76,7 +80,23 @@ mod native {
                 Ok(d)
             }
         }
+        pub fn flush(&mut self) -> Result<(), String> {
+            // Synchronous MediaCodec resumes on the next input. An early flush can
+            // discard csd-0 before the first output buffer or format announcement.
+            unsafe { check(AMediaCodec_flush(self.codec))? };
+            self.resend_csd = !self.startup_csd.is_empty();
+            Ok(())
+        }
         pub fn input(&mut self, data: &[u8], keyframe: bool, pts: i64) -> Result<bool, String> {
+            if self.resend_csd {
+                if !self.queue_buffer(&self.startup_csd, 0, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG)? {
+                    return Ok(false);
+                }
+                self.resend_csd = false;
+            }
+            self.queue_buffer(data, pts, u32::from(keyframe))
+        }
+        fn queue_buffer(&self, data: &[u8], pts: i64, flags: u32) -> Result<bool, String> {
             unsafe {
                 let index = AMediaCodec_dequeueInputBuffer(self.codec, 0);
                 if index == -1 {
@@ -97,7 +117,7 @@ mod native {
                     0,
                     data.len(),
                     pts as u64,
-                    if keyframe { 1 } else { 0 },
+                    flags,
                 ))?;
                 Ok(true)
             }
@@ -108,6 +128,9 @@ mod native {
                 for _ in 0..8 {
                     let mut info: AMediaCodecBufferInfo = std::mem::zeroed();
                     let index = AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, 0);
+                    if index >= 0 || index == -2 {
+                        self.startup_csd.clear();
+                    }
                     if index >= 0 {
                         let render = info.flags & 2 == 0;
                         check(AMediaCodec_releaseOutputBuffer(
@@ -149,6 +172,9 @@ pub struct Decoder;
 #[cfg(not(target_os = "android"))]
 impl Decoder {
     pub fn new(_: &Config, _: Window, _: u32) -> Result<Self, String> {
+        Err("MediaCodec requires Android".into())
+    }
+    pub fn flush(&mut self) -> Result<(), String> {
         Err("MediaCodec requires Android".into())
     }
     pub fn input(&mut self, _: &[u8], _: bool, _: i64) -> Result<bool, String> {

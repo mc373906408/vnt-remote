@@ -1,12 +1,9 @@
 //! Encoded frames remain in native memory. Only decoded GPU surfaces cross into Android UI.
-use crate::queue::{Frame, PtsClock, VideoQueue};
+use crate::queue::{Frame, PtsClock, VideoQueue, MAX_QUEUE_AGE};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -76,7 +73,6 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
-    keyframe: AtomicBool,
     sdk: u32,
 }
 pub struct Renderer {
@@ -108,7 +104,6 @@ impl Renderer {
                 failed: false,
             }),
             wake: Condvar::new(),
-            keyframe: AtomicBool::new(false),
             sdk,
         });
         let owned = shared.clone();
@@ -149,26 +144,33 @@ impl Renderer {
         s.queue.reset();
         s.failed = false;
         s.revision += 1;
-        self.shared.keyframe.store(true, Ordering::Release);
         self.shared.wake.notify_all();
     }
     pub fn foreground(&self, visible: bool) {
         let mut s = self.shared.state.lock().unwrap();
+        if s.visible == visible {
+            return;
+        }
         s.visible = visible;
         s.queue.reset();
         s.revision += 1;
-        self.shared.keyframe.store(visible, Ordering::Release);
         self.shared.wake.notify_all();
     }
     pub fn reset(&self) {
         let mut s = self.shared.state.lock().unwrap();
         s.queue.reset();
         s.revision += 1;
-        self.shared.keyframe.store(true, Ordering::Release);
         self.shared.wake.notify_all();
     }
     pub fn keyframe_needed(&self) -> bool {
-        self.shared.keyframe.swap(false, Ordering::AcqRel)
+        // The actor rate-limits requests. Retry a lost request until a usable
+        // keyframe actually arrives, including after a local queue discontinuity.
+        let s = self.shared.state.lock().unwrap();
+        s.visible
+            && !s.failed
+            && s.window.is_some()
+            && s.configs.contains_key(&s.active)
+            && s.queue.waiting_for_keyframe()
     }
     pub fn stats(&self) -> serde_json::Value {
         let mut s = self.shared.state.lock().unwrap();
@@ -225,15 +227,12 @@ impl MediaSink for Sink {
                 {
                     return;
                 }
-                if s.queue.push(Frame {
+                s.queue.push(Frame {
                     keyframe,
                     pts_ms,
                     data,
                     received: Instant::now(),
-                }) {
-                    s.revision += 1;
-                    self.renderer.shared.keyframe.store(true, Ordering::Release);
-                }
+                });
             }
             BridgeMsg::Text(text) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -245,7 +244,6 @@ impl MediaSink for Sink {
                                 s.queue.reset();
                                 s.failed = false;
                                 s.revision += 1;
-                                self.renderer.shared.keyframe.store(true, Ordering::Release);
                             }
                             if let Some(screens) = v["screens"].as_array() {
                                 for screen in screens {
@@ -260,13 +258,11 @@ impl MediaSink for Sink {
                             if v["kind"] == 2 || v["kind"] == 0 {
                                 s.queue.reset();
                                 s.revision += 1;
-                                self.renderer.shared.keyframe.store(true, Ordering::Release);
                             }
                         }
                         "desktopState" => {
                             s.queue.reset();
                             s.revision += 1;
-                            self.renderer.shared.keyframe.store(true, Ordering::Release);
                         }
                         _ => {}
                     }
@@ -336,8 +332,10 @@ fn update_config(s: &mut State, v: &serde_json::Value) {
 fn run(shared: Arc<Shared>) {
     let mut decoder: Option<crate::decoder::Decoder> = None;
     let mut revision = u64::MAX;
+    let mut queue_resets = 0;
     let mut clock = PtsClock::default();
     let mut pending: Option<Frame> = None;
+    let mut input_blocked_since = None;
     let mut submitted = HashMap::<i64, (Instant, Instant)>::new();
     let mut stalls = 0u32;
     loop {
@@ -347,7 +345,9 @@ fn run(shared: Arc<Shared>) {
         }
         if s.revision != revision {
             revision = s.revision;
+            queue_resets = s.queue.resets;
             pending = None;
+            input_blocked_since = None;
             submitted.clear();
             clock = PtsClock::default();
             let config = s.configs.get(&s.active).cloned();
@@ -382,36 +382,54 @@ fn run(shared: Arc<Shared>) {
             }
             continue;
         }
-        if decoder.is_none() {
+        let Some(d) = decoder.as_mut() else {
             drop(shared.wake.wait(s).unwrap());
+            continue;
+        };
+        // Queue latency is not a decoder failure. Keep the configured codec and
+        // Surface, but never submit an old pending delta into the new chain.
+        s.queue.discard_expired(Instant::now());
+        if queue_resets != s.queue.resets {
+            queue_resets = s.queue.resets;
+            pending = None;
+            input_blocked_since = None;
+            submitted.clear();
+            drop(s);
+            if clock.started() {
+                clock = PtsClock::default();
+                if let Err(reason) = d.flush() {
+                    recover(&shared, revision, &mut stalls, false, reason);
+                }
+            }
             continue;
         }
         if pending.is_none() {
             pending = s.queue.pop();
         }
         drop(s);
-        let d = decoder.as_mut().unwrap();
         let mut failure = None;
         let mut fatal = false;
         if let Some(frame) = pending.as_ref() {
-            if frame.received.elapsed() > Duration::from_millis(100) {
-                failure = Some("解码输入积压".to_string());
-            } else {
-                match d.input(
-                    &frame.data,
-                    frame.keyframe,
-                    clock_value(&clock, frame.pts_ms),
-                ) {
-                    Ok(true) => {
-                        let frame = pending.take().unwrap();
-                        let pts = clock.micros(frame.pts_ms);
-                        submitted.insert(pts, (frame.received, Instant::now()));
+            match d.input(
+                &frame.data,
+                frame.keyframe,
+                clock_value(&clock, frame.pts_ms),
+            ) {
+                Ok(true) => {
+                    input_blocked_since = None;
+                    let frame = pending.take().unwrap();
+                    let pts = clock.micros(frame.pts_ms);
+                    submitted.insert(pts, (frame.received, Instant::now()));
+                }
+                Ok(false) => {
+                    let blocked = input_blocked_since.get_or_insert_with(Instant::now);
+                    if blocked.elapsed() > MAX_QUEUE_AGE {
+                        failure = Some("解码输入缓冲停滞".to_string());
                     }
-                    Ok(false) => {}
-                    Err(e) => {
-                        failure = Some(e);
-                        fatal = true;
-                    }
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    fatal = true;
                 }
             }
         }
@@ -445,7 +463,7 @@ fn run(shared: Arc<Shared>) {
             recover(&shared, revision, &mut stalls, fatal, reason);
         }
         let s = shared.state.lock().unwrap();
-        if s.queue.len() == 0 && pending.is_none() {
+        if s.queue.len() == 0 || pending.is_some() {
             let _ = shared
                 .wake
                 .wait_timeout(s, Duration::from_millis(2))
@@ -469,8 +487,6 @@ fn recover(shared: &Shared, revision: u64, stalls: &mut u32, mut fatal: bool, re
     let config = s.configs.get(&s.active).cloned();
     if fatal {
         s.failed = true;
-    } else {
-        shared.keyframe.store(true, Ordering::Release);
     }
     drop(s);
     log::warn!("Native decoder recovery: {reason}; replace={fatal}");
@@ -556,6 +572,51 @@ mod surface_tests {
         );
         assert_eq!(stalls, 3);
         assert!(renderer.shared.state.lock().unwrap().failed);
+    }
+
+    #[test]
+    fn input_overflow_requests_a_keyframe_without_replacing_the_codec() {
+        let renderer = Renderer::new(30);
+        // Hold the consumer off so the real sink fills its bounded queue.
+        renderer.shared.state.lock().unwrap().stop = true;
+        renderer.begin(1, Vec::new(), Arc::new(Events::default()));
+        renderer.surface(Some(Window(1)));
+        let sink = Sink {
+            renderer: renderer.clone(),
+            epoch: 1,
+        };
+        sink.send(BridgeMsg::Text(
+            serde_json::json!({
+                "type":"screensState", "activeStreamId":1,
+                "screens":[{"streamId":1,"generation":2,"width":1280,"height":720}]
+            })
+            .to_string(),
+        ));
+        let revision = renderer.shared.state.lock().unwrap().revision;
+        let video = |keyframe, generation| {
+            sink.send(BridgeMsg::Video {
+                stream_id: 1,
+                generation,
+                keyframe,
+                pts_ms: 0,
+                trace: Default::default(),
+                data: bytes::Bytes::from_static(&[1]),
+            })
+        };
+        video(true, 2);
+        assert!(!renderer.keyframe_needed());
+        for _ in 0..crate::queue::MAX_FRAMES {
+            video(false, 2);
+        }
+        assert!(renderer.keyframe_needed());
+        video(true, 1);
+        video(false, 2);
+        assert!(renderer.keyframe_needed());
+        video(true, 2);
+        assert!(!renderer.keyframe_needed());
+        let state = renderer.shared.state.lock().unwrap();
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.revision, revision);
     }
 
     #[test]
