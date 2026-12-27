@@ -1,7 +1,16 @@
 name: Checks
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Select a platform for validation
+        type: choice
+        default: all
+        options: [all, windows, macos, linux]
 jobs:
   checks:
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -47,6 +56,15 @@ jobs:
           & $iscc "/DAppVersion=$version" 'vnt-remote.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+      - name: Build the installed desktop and SDK for upgrade testing
+        if: github.event_name == 'workflow_dispatch'
+        run: npm run build:installed
+      - name: Verify service migration from 0.2.0
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          VNT_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-windows-upgrade.ps1
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
@@ -60,6 +78,7 @@ jobs:
       - run: cargo test -p vnt-remote --lib --locked
 
   linux:
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'linux'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -88,6 +107,7 @@ jobs:
             target/release/bundle/sdk/*.tar.gz
 
   macos:
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
