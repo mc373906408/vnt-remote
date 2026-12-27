@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-Checks 同时监听 `pull_request` 和 `workflow_dispatch`。手动入口复用同一份工作流的 Windows 与 macOS 任务，在自有仓库的默认分支提供 Run workflow，也可指定分支运行：
+Checks 同时监听 `pull_request` 和 `workflow_dispatch`。PR 覆盖 Windows、macOS 与 Linux。手动入口可指定分支，按 `platform` 选择单个平台或全部。Apple Silicon 默认用 `macos-15`，手动运行也可指定 `macos_runner=macos-26`。两个镜像都检查 arm64，按 macOS 14 部署目标构建，并验证解包后的 SDK、签名和 C++ 示例版本。
 
 ```sh
 gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
@@ -25,12 +25,14 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 
 ## Alternatives considered
 
+- 固定同一系统镜像便于复现工具链。托管 ARM64 容量不足时，任务可能在取得机器前终止。手动切换到另一版 Apple Silicon 镜像可以继续核对目标架构、系统部署版本和打包流程。两种镜像的测试记录需注明实际运行环境。
+
 - 在自有仓库另开 PR：无需修改触发器，但为了验证当前默认分支需要额外维护分支和 PR，日后每次重复验证也增加操作。
 - 每次 push 自动检查：省去手动启动，但完整原生依赖编译和双平台构建会在每次推送时运行；当前按需验证使用手动入口，已有 PR 自动检查继续有效。
 
 ## Testing
 
-工作流仅增加 `workflow_dispatch` 事件，不修改任务和命令。Prettier 与笔记结构、状态、链接、归档门禁检查配置；真正可运行性通过推送后向自有仓库发起 dispatch 并核对 `event`、`headSha` 和双平台任务验证。构建是否通过以该次 Actions 结果为准。
+手动执行后核对 `event`、`headSha`、运行器标签和所选平台的实际步骤。Windows 的[原位升级](2026-12-22-signed-in-app-updates.md)只在手动任务的干净托管环境执行。Linux 用打包后的 SDK 运行 X11 集成用例。macOS 的 [Checks 52162208555](https://github.com/mc373906408/vnt-remote/actions/runs/52162208555) 在 15 分钟内未获分配，运行器注释记录了 ARM64 容量不足。
 
 首次手动运行 [Checks 47828314754](https://github.com/mc373906408/vnt-remote/actions/runs/47828314754) 对应提交 `8972d115552dd1c5363bd479ae0b5cdfe35d0023`，事件为 `workflow_dispatch`。Windows 执行到工作区测试，暴露的 [DLL 加载问题](../bug-fix/2026-12-07-windows-cargo-runtime.md)独立修复；macOS 未分配到 runner，15 分钟后取消，注释明确报告 arm64 容量不足。这些结果证明手动触发有效，不代表双平台已通过。
 

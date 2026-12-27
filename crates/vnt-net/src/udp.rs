@@ -16,6 +16,9 @@ use vnt_proto::udp::{
     frame_fragments, ReassembledFrame, Reassembler, ReassemblyStats, DEFAULT_MTU, FRAG_HEADER_LEN,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// 单次 recv 缓冲：协议内数据报不会超过 `FRAG_HEADER_LEN + DEFAULT_MTU`
 /// （发送侧按 DEFAULT_MTU 分片，音频/绑定帧更小）。不按 64KB 巨帧预留：
 /// 超限的杂包被截断后解析失败即忽略，不影响协议路径。
@@ -491,6 +494,8 @@ pub struct UdpVideoReceiver {
     recovery_tx: Option<tokio::sync::mpsc::Sender<vnt_proto::control::ControlMessage>>,
     fec: Option<crate::fec::Decoder>,
     fec_ready: std::collections::VecDeque<TimedPacket>,
+    #[cfg(target_os = "linux")]
+    buffered: Option<linux::BufferedUdp>,
     socket: Arc<UdpSocket>,
     traffic: TrafficCounters,
     reassembler: Reassembler,
@@ -585,6 +590,7 @@ impl UdpVideoReceiver {
     }
     pub fn from_socket(socket: UdpSocket, server_addr: SocketAddr) -> io::Result<Self> {
         socket.configure_recv_buffer(VIDEO_SOCKET_BUFFER)?;
+        let socket = Arc::new(socket);
         Ok(Self {
             arrivals: Default::default(),
             _timer: crate::timing::TimerResolution::acquire(),
@@ -592,7 +598,9 @@ impl UdpVideoReceiver {
             recovery_tx: None,
             fec: None,
             fec_ready: Default::default(),
-            socket: Arc::new(socket),
+            #[cfg(target_os = "linux")]
+            buffered: linux::BufferedUdp::if_capped(&socket, server_addr)?,
+            socket,
             traffic: TrafficCounters::default(),
             reassembler: Reassembler::new(0),
             screens: Default::default(),
@@ -710,6 +718,17 @@ impl UdpVideoReceiver {
     pub async fn recv_frame(&mut self) -> io::Result<Option<ReassembledFrame>> {
         Ok(self.recv_screen_frame().await?.map(|(_, _, frame)| frame))
     }
+
+    async fn recv_packet(&mut self) -> io::Result<(usize, SocketAddr, u64)> {
+        #[cfg(target_os = "linux")]
+        if let Some(buffered) = &mut self.buffered {
+            let (len, received_us) = buffered.recv(&mut self.buf).await?;
+            return Ok((len, self.server_addr, received_us));
+        }
+        let (len, from) = self.socket.recv_from(&mut self.buf).await?;
+        Ok((len, from, vnt_proto::transport::now_us()))
+    }
+
     pub async fn recv_screen_frame(&mut self) -> io::Result<Option<(u32, u32, ReassembledFrame)>> {
         loop {
             self.recovery_tick();
@@ -733,9 +752,8 @@ impl UdpVideoReceiver {
                 self.buf[..packet.len()].copy_from_slice(&packet);
                 (packet.len(), timing)
             } else {
-                let recv =
-                    tokio::time::timeout(RECV_POLL, self.socket.recv_from(&mut self.buf)).await;
-                let (len, from) = match recv {
+                let recv = tokio::time::timeout(RECV_POLL, self.recv_packet()).await;
+                let (len, from, received_us) = match recv {
                     Ok(r) => r?,
                     Err(_) => continue,
                 };
@@ -747,10 +765,10 @@ impl UdpVideoReceiver {
                 else {
                     continue;
                 };
-                if !self.arrivals.observe(header) {
+                if !self.arrivals.observe_at(header, received_us) {
                     continue;
                 }
-                let packet_timing = Some((header.sent_us, vnt_proto::transport::now_us()));
+                let packet_timing = Some((header.sent_us, received_us));
                 self.buf.copy_within(vnt_proto::transport::HEADER..len, 0);
                 let len = len - vnt_proto::transport::HEADER;
                 if len > 10 && self.buf[10] & crate::fec::FLAG != 0 {

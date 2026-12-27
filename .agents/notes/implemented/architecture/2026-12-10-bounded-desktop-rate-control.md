@@ -91,7 +91,7 @@ MF 8 Mbps 组的 444 KiB 关键帧相当于约 455 ms 的 8 Mbps 线速字节量
 
 2026-12-11 检查 Windows 10 虚拟机的 beta.4 反馈。标题栏显示 HEVC 软件编码、SDR 4:2:0、16 fps、下行 130 KiB/s（约 1.06 Mbps）及 RTT 438 ms。下行是连接接收流量，实际编码器名称、目标与已应用码率、视频载荷、串流尺寸和传输方式需从「详情」读取。[Issue #13 截图](https://github.com/vnt-dev/vnt-remote/issues/13#issuecomment-7606770651)
 
-上游 `v0.1.0` (`e36b6a5`) 与 `v0.2.0-beta.4` (`6d1857f`) 的 Kvazaar 源码、BGRA 至 I420 转换和 `ultrafast`/lambda 码控配置相同。新连接默认目标由 16 Mbps 降至 8 Mbps。旧版在拥塞时降码率和帧率，按像素数保留目标码率下限。beta.4 允许目标降至 100 kbps，持续拥塞时依次将视频宽高降到 83.3%、66.7%、50%，之后再降帧率。即使界面选「不处理分辨率」，发送端也会应用这组比例。[默认设置](../../../../src/views/Home.vue) · [拥塞策略](../../../../crates/vnt-host/src/server/congestion/adaptive.rs) · [发送端缩放](../../../../crates/vnt-host/src/server/mod.rs)
+上游 `v0.1.0` (`e36b6a5`) 与 `v0.2.0-beta.4` (`6d1857f`) 的 Kvazaar 源码、BGRA 至 I420 转换和 `ultrafast`/lambda 码控配置相同。新连接默认目标由 16 Mbps 降至 8 Mbps。旧版在拥塞时降码率和帧率，按像素数保留目标码率下限。beta.4 允许目标降至 100 kbps，持续拥塞时依次将视频宽高降到 83.3%、66.7%、50%，之后再降帧率。即使界面选「不处理分辨率」，发送端也会应用这组比例。[beta.4 默认设置](https://github.com/vnt-dev/vnt-remote/blob/6d1857fe33b207097ef71c800c5fb571b7d0d626/src/views/Home.vue) · [拥塞策略](../../../../crates/vnt-host/src/server/congestion/adaptive.rs) · [发送端缩放](../../../../crates/vnt-host/src/server/mod.rs)
 
 将两个版本的 `SendCongestion` 置于同样的 8 Mbps、30 fps 上限和 1024×768 源尺寸，逐秒输入零丢帧、无发送背压、无额外连接预算的合成反馈。RTT 在第 3 秒从 2 ms 升至 438 ms，随后保持该值。至第 13 秒，旧版目标为 1000 kbps / 15 fps，保留原尺寸，beta.4 为 225 kbps / 30 fps，缩为 512×384。RTT 从连接开始一直为 438 ms 时，两版均保持初始目标。这组回放验证了 RTT 相对基线触发后的行为，反馈截图只有一个 RTT 读数。
 

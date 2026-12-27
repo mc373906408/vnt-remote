@@ -8,7 +8,7 @@ Windows 应用内更新和 macOS 应用更新都需要客户端可验证的签�
 
 ## Decision
 
-Windows 发布只构建一个 `*-windows-x64-setup.exe`。[桌面更新模块](../../../desktop/src/updates.rs) 校验版本、平台和签名，传入 `/UPDATE /R /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
+Windows 发布只构建一个 `*-windows-x64-setup.exe`。[桌面更新模块](../../../../desktop/src/updates.rs) 校验版本、平台和签名，传入 `/UPDATE /R /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
 
 Windows 安装版按用户偏好 `vnt.automaticUpdates` 决定是否在空闲时更新，默认关闭。主窗口初始化或用户打开开关时启动一次，随后每六小时检查稳定版。主控端正在连接、已有主控窗口、被控会话活跃或服务状态异常时，等待一分钟再检查。检查或下载失败后等三十分钟。验签成功后再检查一次，交给 Windows 服务准备升级后复核会话和开关。此时发现会话或用户关闭开关，就撤销交接并保留本次已验签的下载。启动安装失败可手动重试，避免每分钟弹出管理员确认。
 

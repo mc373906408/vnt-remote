@@ -8,6 +8,11 @@ on:
         type: choice
         default: all
         options: [all, windows, macos, linux]
+      macos_runner:
+        description: Apple Silicon runner image
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
 jobs:
   checks:
     if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'windows'
@@ -108,7 +113,7 @@ jobs:
 
   macos:
     if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:

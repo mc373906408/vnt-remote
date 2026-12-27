@@ -633,6 +633,9 @@ impl Arrivals {
         };
     }
     pub fn observe(&mut self, header: Header) -> bool {
+        self.observe_at(header, transport::now_us())
+    }
+    pub(crate) fn observe_at(&mut self, header: Header, received_us: u64) -> bool {
         if header.session != self.session || header.epoch < self.epoch {
             return false;
         }
@@ -645,7 +648,7 @@ impl Arrivals {
         if self.samples.len() < transport::MAX_ARRIVALS {
             self.samples.push(pb::PacketArrival {
                 packet_id: header.id,
-                received_us: transport::now_us(),
+                received_us,
             });
         } else {
             self.truncated = true;
