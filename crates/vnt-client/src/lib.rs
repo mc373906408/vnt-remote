@@ -546,11 +546,12 @@ pub async fn connect_with(
     if params.hdr && (params.hevc_hdr || params.hevc_hdr444) {
         video_capabilities |= vnt_proto::VIDEO_CAP_HDR;
     }
+    let system = vnt_proto::system::local() as i32;
     channel
         .send(&ControlMessage::Hello(pb::Hello {
             encoder_mode: params.encoder_mode as i32,
             mouse_mode: i32::from(params.mouse_mode == "relative"),
-            system: vnt_proto::system::local() as i32,
+            system,
             color_depth: params.color_depth,
             desktop_effects: Some(pb::DesktopEffects {
                 show_wallpaper: params.show_wallpaper,
@@ -567,7 +568,7 @@ pub async fn connect_with(
             target_height: params.target_height,
             audio_enabled: params.audio_enabled,
             transport: transport.to_proto() as i32,
-            video_capabilities,
+            video_capabilities: vnt_proto::system::video_capabilities(system, video_capabilities),
             proto_ver: vnt_proto::PROTO_VER,
             fps: params.fps,
             bitrate_kbps: params.bitrate_kbps,

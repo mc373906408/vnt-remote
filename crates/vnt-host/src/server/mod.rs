@@ -686,7 +686,7 @@ async fn handle_channel<
     let hello = tokio::time::timeout(Duration::from_secs(10), channel.recv())
         .await
         .map_err(|_| "握手超时".to_string())?;
-    let hello = match hello {
+    let mut hello = match hello {
         Ok(Some(ControlMessage::Hello(h))) => h,
         Ok(_) => return Ok(()),
         Err(_) => return Ok(()),
@@ -699,14 +699,8 @@ async fn handle_channel<
             .await;
         return Ok(());
     }
-    if hello.system == pb::OperatingSystem::Android as i32 {
-        let _ = channel
-            .send(&ControlMessage::Denied(pb::Denied {
-                reason: "安卓端暂不支持区域视频与 QUIC 桌面会话，请使用同步升级的桌面端".into(),
-            }))
-            .await;
-        return Ok(());
-    }
+    hello.video_capabilities =
+        vnt_proto::system::video_capabilities(hello.system, hello.video_capabilities);
     if hello.proto_ver != vnt_proto::PROTO_VER || hello.desktop_effects.is_none() {
         let _ = channel
             .send(&ControlMessage::Denied(pb::Denied {

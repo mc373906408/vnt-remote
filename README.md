@@ -4,7 +4,7 @@
 
 两台电脑都需要运行 VNT Remote：被操作的电脑称为「被控端」，用来操作它的电脑称为「控制端」。同一台电脑也可以同时承担这两种角色。
 
-[下载与更新](https://github.com/vnt-dev/vnt-remote/releases)
+[桌面端下载与更新](https://github.com/vnt-dev/vnt-remote/releases) · [Android 主控端下载](https://github.com/vnt-dev/vnt-remote-app/releases)
 
 <img src="docs/GUI.jpg" alt="VNT Remote 界面" width="600">
 
@@ -16,6 +16,8 @@
 | macOS 14 或以上，Apple 芯片（M 系列） | 文件名以 `-macos-arm64.dmg` 结尾的安装包                   | 打开 DMG 后将应用拖入「应用程序」                                        |
 
 Windows 需要系统已安装 WebView2 Runtime。当前不支持 Intel Mac 和 Linux。两端请使用相同版本的应用。
+
+Android 7.0 及以上的 64 位手机和平板可以控制电脑。大多数手机请选择 `arm64-v8a` APK，x86_64 设备和模拟器请选择 `x86_64` APK。安卓端接收 SDR 4:2:0 画面，每次显示一块屏幕。
 
 Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码时，被控端自动从 MSYS2 下载并校验固定版本的 x264 运行库，后续使用本地缓存。独立的 `vnt-x264-worker.exe` 通过管道交付编码帧，安装包随附该工具的源码和 GPL 许可。[x264 编码进程](tools/x264-worker/README.md)
 
@@ -34,7 +36,7 @@ Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码
 
 ## 第一次连接
 
-两端请同时更新到当前版本。当前协议为版本 3，不兼容旧客户端或旧被控端。
+请将控制端和被控端一同升级到 0.2.0。当前协议为版本 5，0.1.0 和安卓 Beta 6 无法连接新版电脑。
 
 先让两台电脑连接同一个局域网，例如同一个路由器下的 Wi-Fi 或有线网络。
 

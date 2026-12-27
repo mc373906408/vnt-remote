@@ -19,6 +19,16 @@ pub fn from_wire(value: i32) -> Result<OperatingSystem, &'static str> {
     }
 }
 
+/// Android renders whole SDR 4:2:0 frames directly to a MediaCodec Surface.
+/// It cannot compose desktop atlases or present extended color formats.
+pub fn video_capabilities(system: i32, advertised: u32) -> u32 {
+    if system == OperatingSystem::Android as i32 {
+        0
+    } else {
+        advertised
+    }
+}
+
 pub fn name(system: OperatingSystem) -> &'static str {
     match system {
         OperatingSystem::Windows => "windows",
@@ -35,6 +45,19 @@ pub fn name(system: OperatingSystem) -> &'static str {
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn android_negotiates_full_frames_even_with_desktop_capabilities() {
+        let desktop = crate::VIDEO_CAP_ALL_SDR | crate::VIDEO_CAP_HDR;
+        assert_eq!(
+            video_capabilities(OperatingSystem::Android as i32, desktop),
+            0
+        );
+        for system in [OperatingSystem::Windows, OperatingSystem::Macos] {
+            assert_eq!(video_capabilities(system as i32, desktop), desktop);
+        }
+    }
+
     #[test]
     fn both_handshake_directions_preserve_every_system() {
         for system in 1..=6 {
