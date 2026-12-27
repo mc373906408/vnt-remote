@@ -1223,6 +1223,11 @@ fn health_summary(
     } else {
         loss.map_or(Value::Null, |value| Value::Bool(value <= 50))
     };
+    let video_fresh = match submitted_age {
+        Some(age) => Value::Bool(age <= 2_000_000),
+        None if decoded_without_presentation => Value::Bool(false),
+        None => Value::Null,
+    };
     let status = if closed {
         "failed"
     } else if !connected {
@@ -1242,7 +1247,7 @@ fn health_summary(
             "media": if has_diagnostics { Value::Bool(true) } else { Value::Null },
             "windowVisible": window_visible.map_or(Value::Null, Value::Bool),
             "presentation": if has_presentation { Value::Bool(true) } else if decoded_without_presentation { Value::Bool(false) } else { Value::Null },
-            "videoFresh": submitted_age.map_or_else(|| if decoded_without_presentation { Value::Bool(false) } else { Value::Null }, |age| Value::Bool(age <= 2_000_000)),
+            "videoFresh": video_fresh,
             "lastSubmittedAgeUs": submitted_age,
             "decoder": if renderer["decoderName"].as_str().is_some() { Value::Bool(decoder_reason.is_none()) } else { Value::Null },
             "bitrate": Value::Null,

@@ -1010,17 +1010,10 @@ async fn session(
     let monitor = metadata
         .monitors
         .iter()
-        .find(|m| {
-            region.as_ref().map_or_else(
-                || {
-                    if internal {
-                        m.index == cfg.monitor_index
-                    } else {
-                        m.primary
-                    }
-                },
-                |r| r.matches(m),
-            )
+        .find(|m| match &region {
+            Some(region) => region.matches(m),
+            None if internal => m.index == cfg.monitor_index,
+            None => m.primary,
         })
         .or_else(|| metadata.monitors.iter().find(|m| m.primary))
         .or(metadata.monitors.first())
