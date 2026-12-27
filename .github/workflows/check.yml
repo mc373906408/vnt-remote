@@ -70,6 +70,25 @@ jobs:
         env:
           VNT_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/test-windows-upgrade.ps1
+      - name: Package the Windows SDK and load it from the extracted archive
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          python scripts/package-sdk.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "vnt-remote-$version-windows-x64-sdk"
+          Expand-Archive -LiteralPath "target/release/bundle/sdk/$name.zip" -DestinationPath target/unpacked-sdk
+          $loaded = & "target/unpacked-sdk/$name/lib/vnt_example.exe" --version
+          if ($LASTEXITCODE -or $loaded -ne $version) { throw 'Windows SDK version mismatch.' }
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: windows-x64
+          path: |
+            target/release/bundle/inno/*-windows-x64-setup.exe
+            target/release/bundle/sdk/*-windows-x64-sdk.zip
+          if-no-files-found: error
       - run: npm run lint
       - run: npm run format:check
       - run: npm test

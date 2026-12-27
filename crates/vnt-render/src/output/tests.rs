@@ -1,5 +1,56 @@
 use super::*;
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+#[ignore = "requires a native GPU and HEVC software decoder"]
+fn sdk_yuv_matrix_and_range_match_requested_bgra() {
+    let gpu = Gpu::new().unwrap();
+    let mut decoder =
+        crate::decoder::Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, false, &gpu).unwrap();
+    let mut decoded = decoder
+        .decode(include_bytes!("../../fixtures/hevc444.bin"), 7)
+        .unwrap();
+    decoded.extend(decoder.flush().unwrap());
+    let mut frame = Arc::new(decoded.remove(0));
+    for (matrix, kr, kb) in [(0, 0.2126, 0.0722), (1, 0.299, 0.114), (2, 0.2627, 0.0593)] {
+        for full in [false, true] {
+            let info = &mut Arc::get_mut(&mut frame).unwrap().info;
+            info.matrix = matrix;
+            info.full_range = full.into();
+            let yuv = frame.output_pixels(&gpu, false, Vec::new()).unwrap();
+            assert_eq!(yuv.format, Format::I444);
+            assert_eq!(
+                (yuv.matrix, yuv.full_range, yuv.pts_us),
+                (matrix, full.into(), 7000)
+            );
+            let bgra = frame.output_pixels(&gpu, true, Vec::new()).unwrap();
+            assert_eq!((bgra.format, bgra.full_range), (Format::Bgra, 1));
+            let mut bytes = vec![0; yuv.byte_len()];
+            yuv.copy_to(&mut bytes).unwrap();
+            let area = (yuv.width * yuv.height) as usize;
+            let (black, white, chroma) = if full {
+                (0.0, 255.0, 255.0)
+            } else {
+                (16.0, 235.0, 224.0)
+            };
+            for i in (0..area).step_by(127) {
+                let y = (f64::from(bytes[i]) - black) / (white - black);
+                let cb = (f64::from(bytes[i + area]) - 128.0) / chroma;
+                let cr = (f64::from(bytes[i + 2 * area]) - 128.0) / chroma;
+                let r = y + 2.0 * (1.0 - kr) * cr;
+                let b = y + 2.0 * (1.0 - kb) * cb;
+                let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
+                let expected = [b, g, r, 1.0].map(|v| (255.0 * v).round() as u8);
+                let actual = &bgra.storage[i * 4..i * 4 + 4];
+                assert!(
+                    actual.iter().zip(expected).all(|(v, e)| v.abs_diff(e) <= 2),
+                    "matrix={matrix} full={full} pixel={i}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+}
+
 fn packed(format: Format, width: u32, height: u32) -> Pixels {
     let mut picture = Pixels {
         _source: None,

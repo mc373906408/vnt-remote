@@ -554,6 +554,20 @@ mod tests {
             assert!(result[..3].iter().all(|c| *c >= 250));
             assert_eq!(&result[48 * 4..48 * 4 + 4], &original[16 * 4..16 * 4 + 4]);
             assert_eq!(gpu.validation_pixels(&base, viewport).unwrap(), original);
+            // The SDK must read the composited canvas, including moved and unmodified pixels.
+            let picture = frame.output_pixels(&gpu, false, Vec::new()).unwrap();
+            let before = base.output_pixels(&gpu, false, Vec::new()).unwrap();
+            assert_eq!(
+                (picture.width, picture.height, picture.pts_us),
+                (192, 128, 2000)
+            );
+            let mut pixels = vec![0; picture.byte_len()];
+            let mut previous = vec![0; before.byte_len()];
+            picture.copy_to(&mut pixels).unwrap();
+            before.copy_to(&mut previous).unwrap();
+            assert_eq!(pixels[0], 235);
+            assert_eq!(pixels[48], previous[16]);
+            assert_eq!(pixels[96 * 192..128 * 192], previous[96 * 192..128 * 192]);
             assert!(canvas
                 .apply(&cfg, &gpu, &mut decoder, &trace, &wire, 3)
                 .is_err());

@@ -128,13 +128,14 @@ pub(super) fn load() -> Result<Preferences> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn utf16(bytes: &[u8]) -> Result<String> {
-    ensure!(bytes.len() % 2 == 0, "旧版 UTF-16 数据截断");
-    Ok(String::from_utf16(
-        &bytes
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
-            .collect::<Vec<_>>(),
-    )?)
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    ensure!(tail.is_empty(), "旧版 UTF-16 数据截断");
+    let units = pairs
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect::<Vec<_>>();
+    Ok(String::from_utf16(&units)?)
 }
 
 fn parse(values: BTreeMap<String, String>) -> Result<Preferences> {

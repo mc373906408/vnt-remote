@@ -28,6 +28,10 @@ VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和�
 
 ## Testing
 
+Windows UHD 630（驱动 31.0.101.2140）的探针通过 HEVC Main10，强制 4:4:4 硬解未通过。用解压后的 0.3.0 SDK 请求 HEVC、HDR 与 4:4:4，允许硬解时协商到 HDR 4:2:0，D3D11VA 回读 1920×1080 P010，每帧 6220800 字节。关闭硬解时协商到 SDR 4:2:0，FFmpeg 输出 I420，每帧 3110400 字节。两轮结束均无未释放帧，见本地 `target/verify030-resume/windows-format-fallback.json`。
+
+用 `Frame::output_pixels` 检查 SDK 与合成窗口消费的同一张图。矩阵测试将 4:4:4 梯度帧分别按 BT.601、BT.709、BT.2020 的有限和全范围采样，比较逐平面换算与 BGRA 读回。HDR 测试检查 PQ、原色、矩阵、位对齐和亮度带顺序。区域测试比较补丁内、移动后和原样保留的像素，防止窗口能显示但 SDK 只收到补丁或前一帧。
+
 Windows x64 解压后的 SDK 与 Ubuntu x64 SDK 通过 QUIC 双向传图，Windows D3D11VA 输出 NV12，Linux 软解输出 I420，两个方向都验证了按需 BGRA。Windows 在三张租约占满时验证取帧和断开返回忙、跨会话释放被拒绝，随后释放、两次重建原生窗口并重新连接。原始记录见本地 target/verify030-resume/dual-final.json 与 windows-lifetime.json。
 
 Linux NVENC 到 Windows D3D11VA 的 1080p60 原生窗口探针使用 QUIC。每轮稳态 60 秒，按非零采集时间去重，用各帧时钟偏移校正提交时间。H.264 交付 3583 张，59.717 fps，最高 RTT 2 ms，采集至提交 P95/P99 为 11.827/19.389 ms。HEVC 交付 3591 张，59.850 fps，RTT 以整数毫秒记录为 0，P95/P99 为 11.119/17.397 ms。两轮均有 59 个 RTT 样本，逐帧记录无丢弃。H.264 会话累计记录一次停顿。数据取自本地 lin-win-h264-60-29852 和 lin-win-hevc-60-29900 对应的 JSON 与 trace，覆盖 GPU 提交，屏幕实际出光需另外测量。

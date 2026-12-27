@@ -111,7 +111,18 @@ impl WindowFrame {
         self.pixels_in(gpu, bgra, Vec::new())
     }
     pub fn pixels_in(&self, gpu: &Gpu, bgra: bool, storage: Vec<u8>) -> Result<Pixels> {
-        let f = self.frame.info;
+        self.frame.output_pixels(gpu, bgra, storage)
+    }
+}
+
+impl Frame {
+    pub(crate) fn output_pixels(
+        self: &Arc<Self>,
+        gpu: &Gpu,
+        bgra: bool,
+        storage: Vec<u8>,
+    ) -> Result<Pixels> {
+        let f = self.info;
         let format = if bgra {
             Format::Bgra
         } else {
@@ -147,8 +158,7 @@ impl WindowFrame {
                 visible: true,
                 ..Default::default()
             };
-            out.storage =
-                gpu.readback_rgba8(&self.frame, viewport, &Default::default(), out.storage)?;
+            out.storage = gpu.readback_rgba8(self, viewport, &Default::default(), out.storage)?;
             for pixel in out.storage.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
@@ -163,9 +173,9 @@ impl WindowFrame {
             "invalid crop"
         );
         #[cfg(target_os = "linux")]
-        let source = self.frame.cpu_frame()?;
+        let source = self.cpu_frame()?;
         #[cfg(not(target_os = "linux"))]
-        let source = &self.frame;
+        let source = self;
         let mut src = source.info;
         let direct = matches!(f.format, 0..=2 | 5 | 8);
         // Packed GPU data must remain live until unpack has filled all output planes.

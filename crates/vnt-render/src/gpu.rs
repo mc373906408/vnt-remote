@@ -887,6 +887,32 @@ mod tests {
                 (frame.info.transfer, frame.info.primaries, frame.info.matrix),
                 (16, 9, 2)
             );
+            let frame = Arc::new(frame);
+            let picture = frame.output_pixels(&gpu, false, Vec::new()).unwrap();
+            use crate::output::Format;
+            assert_eq!(
+                picture.format,
+                if full { Format::I44410 } else { Format::P010 }
+            );
+            assert_eq!(
+                (
+                    picture.transfer,
+                    picture.primaries,
+                    picture.matrix,
+                    picture.full_range
+                ),
+                (16, 9, 2, 0)
+            );
+            let mut bytes = vec![0; picture.byte_len()];
+            picture.copy_to(&mut bytes).unwrap();
+            let mut previous_y = None;
+            for band in 0..6 {
+                let offset = (64 * 192 + band * 32 + 16) * 2;
+                let word = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                assert!(if full { word < 1024 } else { word & 63 == 0 });
+                assert!(previous_y.is_none_or(|y| word > y));
+                previous_y = Some(word);
+            }
             let pixels = gpu
                 .validation_pixels(
                     &frame,
