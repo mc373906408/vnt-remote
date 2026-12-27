@@ -2953,25 +2953,21 @@ fn pipeline_loop(
                         congestion.on_unchanged_frame(now);
                         held_quality_refresh = congestion.held_quality_refresh_due(now);
                     }
-                    if held_quality_refresh {
-                        *held = video::StillSource::new(content, embedded, now);
-                    } else if held.idle(now)
+                    if !held_quality_refresh
+                        && held.idle(now)
                         && congestion.held_budget_probe_due(now, transport_budget_age)
                     {
                         // A normal predicted frame is sufficient to obtain a new
                         // transport ACK. Forcing an IDR here blurs a settled screen.
                         congestion.attempted_held_budget_probe(now);
-                    } else if region_encoder.is_some()
-                        || !congestion.can_refine_still(now)
-                        || !held.take_refinement(now)
+                    } else if !held_quality_refresh
+                        && (region_encoder.is_some()
+                            || !congestion.can_refine_still(now)
+                            || !held.take_refinement(now))
                     {
                         continue;
                     }
-                } else {
-                    still_source = Some(video::StillSource::new(content, embedded, now));
                 }
-            } else {
-                still_source = None;
             }
         }
         if dims_changed {
@@ -3378,6 +3374,34 @@ fn pipeline_loop(
         encode_failures = 0;
         #[cfg(windows)]
         {
+            // Advance the baseline only after submission. A paced-out or failed
+            // capture still needs its first transmission on the next tick.
+            if let Some(native) = source_frame.native.as_ref().filter(|_| cursor_composition) {
+                let content = native.content_id();
+                let embedded = source_frame.cursor_embedded;
+                let packet = packets.iter().find(|p| p.pts_ms == pts_ms);
+                if dims_changed || held_quality_refresh || packet.is_some_and(|p| p.keyframe) {
+                    still_source = Some(video::StillSource::new(content, embedded, now));
+                } else if fresh_capture || embedded != region_cursor {
+                    let bounds = native
+                        .damage
+                        .filter(|d| Some(d.previous_id) == last_submitted_texture)
+                        .map(|d| d.bounds);
+                    let minor = packet.is_some_and(|p| {
+                        video::minor_change(bounds, frame.crop, p.data.len(), cur_bitrate, fps)
+                    });
+                    if let Some(held) = still_source
+                        .as_mut()
+                        .filter(|_| minor && embedded == region_cursor)
+                    {
+                        held.minor_update(content, now);
+                    } else {
+                        still_source = Some(video::StillSource::new(content, embedded, now));
+                    }
+                }
+            } else {
+                still_source = None;
+            }
             last_submitted_texture = texture;
         }
         if fresh_capture {

@@ -10,16 +10,20 @@ pub(super) struct StillSource {
     content: u64,
     embedded: bool,
     since: Instant,
+    detail_until: Instant,
     refinements: u8,
 }
 
 #[cfg(any(windows, test))]
 impl StillSource {
+    const WINDOW: Duration = Duration::from_millis(450);
+
     pub fn new(content: u64, embedded: bool, since: Instant) -> Self {
         Self {
             content,
             embedded,
             since,
+            detail_until: since + Self::WINDOW,
             refinements: 0,
         }
     }
@@ -32,18 +36,50 @@ impl StillSource {
         now.duration_since(self.since) >= Duration::from_millis(200)
     }
 
-    // A static DXGI source can deliver one tick per two 60 Hz periods. Allow
-    // the twelve updates at that cadence, then stop even on slower sources.
+    // Keep paying down an existing keyframe or page change, but never let a
+    // blinking caret renew its entire refinement window.
+    pub fn minor_update(&mut self, content: u64, now: Instant) {
+        self.content = content;
+        self.since = now;
+        if now >= self.detail_until {
+            self.refinements = 0;
+        }
+    }
+
     pub fn take_refinement(&mut self, now: Instant) -> bool {
-        let age = now.duration_since(self.since);
-        if !(Duration::from_millis(32)..Duration::from_millis(450)).contains(&age)
-            || self.refinements >= 12
-        {
+        let due = if self.since < self.detail_until {
+            now < self.detail_until
+                && now.duration_since(self.since) >= Duration::from_millis(32)
+                && self.refinements < 12
+        } else {
+            self.idle(now) && now.duration_since(self.since) < Self::WINDOW && self.refinements == 0
+        };
+        if !due {
             return false;
         }
         self.refinements += 1;
         true
     }
+}
+
+// Only use DXGI bounds relative to the last submitted texture. Coalesced
+// updates and WGC can still be cheap after the encoder removes CBR padding.
+#[cfg(any(windows, test))]
+pub(super) fn minor_change(
+    bounds: Option<[u32; 4]>,
+    crop: [u32; 4],
+    bytes: usize,
+    kbps: u32,
+    fps: u32,
+) -> bool {
+    let small_area = bounds.is_some_and(|[left, top, right, bottom]| {
+        let [x, y, width, height] = crop;
+        let w = right.min(x + width).saturating_sub(left.max(x));
+        let h = bottom.min(y + height).saturating_sub(top.max(y));
+        u64::from(w) * u64::from(h) * 16 <= u64::from(width) * u64::from(height)
+    });
+    // Less than half a nominal frame's payload at the encoder timebase.
+    small_area || bytes as u64 * 8 * u64::from(fps) * 2 < u64::from(kbps) * 1000
 }
 
 /// Every creation path (including desktop recovery and format fallback) must
@@ -103,6 +139,44 @@ mod tests {
         let mut slow = StillSource::new(7, false, at(200));
         assert!(slow.take_refinement(at(649)));
         assert!(!slow.take_refinement(at(650)));
+    }
+
+    #[test]
+    fn frequent_small_changes_do_not_restart_the_keyframe_burst() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut held = StillSource::new(1, false, start);
+        assert!(held.take_refinement(at(32)));
+        held.minor_update(2, at(400));
+        assert!(held.matches(2, false));
+        assert!(held.take_refinement(at(433)));
+        assert!(!held.take_refinement(at(466)));
+
+        // A desktop updating at 6 Hz shouldn't turn into a 30 fps stream.
+        for tick in 0..60 {
+            let now = 500 + tick * 166;
+            held.minor_update(3 + tick, at(now));
+            for offset in [33, 66, 99, 132, 165] {
+                assert!(!held.take_refinement(at(now + offset)));
+            }
+        }
+        let last = 500 + 59 * 166;
+        assert!(held.take_refinement(at(last + 200)));
+        assert!(!held.take_refinement(at(last + 233)));
+        held.minor_update(63, at(last + 500));
+        assert!(!held.take_refinement(at(last + 950)));
+    }
+
+    #[test]
+    fn small_damage_or_low_payload_limits_repeated_encodes() {
+        let crop = [100, 200, 800, 400];
+        let minor = |bounds, bytes| minor_change(bounds, crop, bytes, 12_000, 60);
+        assert!(minor(Some([120, 220, 136, 236]), 25_000));
+        assert!(minor(Some([0, 0, 120, 220]), 25_000));
+        assert!(minor(None, 12_499));
+        assert!(!minor(None, 12_500));
+        assert!(!minor(Some([100, 200, 900, 600]), 25_000));
+        assert!(minor_change(None, crop, 20_000, 12_000, 30));
     }
 
     #[cfg(target_os = "macos")]
