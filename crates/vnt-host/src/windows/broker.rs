@@ -846,7 +846,7 @@ async fn session(
     snapshot: Option<crate::config::AppConfig>,
 ) -> anyhow::Result<()> {
     let internal = snapshot.is_some();
-    let Some(ControlMessage::Hello(hello)) =
+    let Some(ControlMessage::Hello(mut hello)) =
         tokio::time::timeout(Duration::from_secs(10), remote.recv()).await??
     else {
         return Ok(());
@@ -861,16 +861,8 @@ async fn session(
         .await?;
         return Ok(());
     }
-    if hello.system == pb::OperatingSystem::Android as i32 {
-        send(
-            &mut remote,
-            &ControlMessage::Denied(pb::Denied {
-                reason: "安卓端暂不支持区域视频与 QUIC 桌面会话，请使用同步升级的桌面端".into(),
-            }),
-        )
-        .await?;
-        return Ok(());
-    }
+    hello.video_capabilities =
+        vnt_proto::system::video_capabilities(hello.system, hello.video_capabilities);
     if hello.proto_ver != vnt_proto::PROTO_VER || hello.desktop_effects.is_none() {
         send(
             &mut remote,
@@ -1020,7 +1012,6 @@ async fn session(
         .ok_or_else(|| anyhow::anyhow!("没有可用显示器"))?;
     let monitor = monitor.clone();
     cfg.monitor_index = monitor.index;
-    let mut hello = hello;
     let mut resolution_reason = String::new();
     let wants_change = hello.resolution_mode == 2 && cfg.allow_control && region.is_none();
     let mut lease = match display::Lease::acquire(
