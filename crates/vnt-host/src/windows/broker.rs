@@ -1012,7 +1012,6 @@ async fn session(
         .ok_or_else(|| anyhow::anyhow!("没有可用显示器"))?;
     let monitor = monitor.clone();
     cfg.monitor_index = monitor.index;
-    let mut hello = hello;
     let mut resolution_reason = String::new();
     let wants_change = hello.resolution_mode == 2 && cfg.allow_control && region.is_none();
     let mut lease = match display::Lease::acquire(
