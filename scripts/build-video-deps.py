@@ -203,7 +203,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    if not WINDOWS and (sys.platform != "darwin" or platform.machine() != "arm64"):
+    cross = sys.platform == "darwin" and platform.machine() == "x86_64" and os.getenv("CARGO_BUILD_TARGET") == "aarch64-apple-darwin"
+    if not WINDOWS and not cross and (sys.platform != "darwin" or platform.machine() != "arm64"):
         raise RuntimeError("Supported SDK targets: Windows x64, macOS arm64")
     CACHE.mkdir(parents=True, exist_ok=True)
     stamp = PREFIX / "manifest.json"
@@ -239,7 +240,23 @@ def main():
     dav1d = source("dav1d-1.5.5")
     davbuild = CACHE / (PLATFORM + "-dav1d-build")
     if not (davbuild / "build.ninja").exists():
-        run(meson + ["setup", davbuild, dav1d, "--prefix", PREFIX, "--libdir", "lib",
+        machine = []
+        if cross:
+            cross_file = CACHE / "macos-arm64.ini"
+            cross_file.write_text("""[binaries]
+c = ['clang', '-arch', 'arm64']
+ar = 'ar'
+strip = 'strip'
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+""")
+            machine = ["--cross-file", cross_file]
+        run(meson + ["setup", davbuild, dav1d, *machine, "--prefix", PREFIX, "--libdir", "lib",
                      "--buildtype", "release", "--default-library", "static", "-Denable_tools=false", "-Denable_tests=false"])
     run(meson + ["compile", "-C", davbuild])
     run(meson + ["install", "-C", davbuild])
@@ -294,6 +311,9 @@ def main():
         configure += ["--arch=arm64", "--enable-videotoolbox",
                       "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox",
                       "--install-name-dir=@rpath"]
+        if cross:
+            configure += ["--enable-cross-compile", "--target-os=darwin", "--pkg-config=pkg-config",
+                          "--cc=clang -arch arm64", "--as=clang -arch arm64", "--host-cc=clang"]
     if not (build / "config.h").exists() or args.force or not stamp.exists() or json.loads(stamp.read_text()) != json.loads(json.dumps(manifest)):
         # FFmpeg's MSVC dependency files do not reliably invalidate every object
         # when the hardware backend changes. Never link objects from an old recipe.

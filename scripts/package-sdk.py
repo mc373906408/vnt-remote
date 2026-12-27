@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage and test the release SDK against its public CMake project."""
 import json
+import os
 import platform
 from pathlib import Path
 import shutil
@@ -24,9 +25,12 @@ def run(*args, **kwargs):
 
 
 def package():
-    target, library = SYSTEM[sys.platform, platform.machine().lower()]
     windows = sys.platform == 'win32'
     mac = sys.platform == 'darwin'
+    apple_target = mac and os.getenv('CARGO_BUILD_TARGET') == 'aarch64-apple-darwin'
+    machine = platform.machine().lower()
+    target, library = SYSTEM[sys.platform, 'arm64' if apple_target else machine]
+    binaries = ROOT / 'target/aarch64-apple-darwin/release' if apple_target else RELEASE
     name = f'vnt-remote-{VERSION}-{target}-sdk'
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
@@ -36,7 +40,7 @@ def package():
         shutil.copytree(ROOT / 'sdk', sdk, ignore=shutil.ignore_patterns('lib', 'build', 'bin'))
         lib = sdk / 'lib'
         lib.mkdir()
-        shutil.copy2(RELEASE / library, lib)
+        shutil.copy2(binaries / library, lib)
         if windows or mac:
             run('node', 'scripts/stage-video-runtime.mjs', lib)
         if windows:
@@ -57,7 +61,8 @@ def package():
             ('desktop/licenses/openh264-LICENSE.txt', 'openh264.txt'),
         ]:
             shutil.copy2(ROOT / source, licenses / dest)
-        run('cmake', '-S', sdk, '-B', build, '-DCMAKE_BUILD_TYPE=Release')
+        cmake_target = ['-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0'] if mac else []
+        run('cmake', '-S', sdk, '-B', build, '-DCMAKE_BUILD_TYPE=Release', *cmake_target)
         run('cmake', '--build', build, '--config', 'Release')
         run('cmake', '--install', build, '--config', 'Release', '--prefix', sdk)
         exe = sdk / 'bin' / ('vnt_example.exe' if windows else 'vnt_example')
@@ -67,9 +72,16 @@ def package():
             (sdk / 'bin').rmdir()
         elif mac:
             run('codesign', '-f', '-s', '-', exe)
-        version = subprocess.check_output([exe, '--version'], text=True, cwd=base).strip()
-        if version != VERSION:
-            raise RuntimeError(f'Expected SDK {VERSION}, loaded {version}')
+            for binary in [exe, *lib.glob('*.dylib')]:
+                if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != 'arm64':
+                    raise RuntimeError(f'Expected Apple Silicon binary: {binary}')
+                run('codesign', '--verify', '--strict', binary)
+        if apple_target and machine == 'x86_64':
+            print('Cross-compiled arm64 SDK. Runtime version check requires Apple Silicon.')
+        else:
+            version = subprocess.check_output([exe, '--version'], text=True, cwd=base).strip()
+            if version != VERSION:
+                raise RuntimeError(f'Expected SDK {VERSION}, loaded {version}')
         archive = shutil.make_archive(str(base / name), 'zip' if windows else 'gztar', base, name)
         path = OUTPUT / Path(archive).name
         Path(archive).replace(path)

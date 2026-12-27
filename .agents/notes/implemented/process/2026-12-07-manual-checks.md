@@ -10,6 +10,8 @@ Status: implemented
 
 Checks 同时监听 `pull_request` 和 `workflow_dispatch`。PR 覆盖 Windows、macOS 与 Linux。手动入口可指定分支，按 `platform` 选择单个平台或全部。Apple Silicon 默认用 `macos-15`，手动运行也可指定 `macos_runner=macos-26`。两个镜像都检查 arm64，按 macOS 14 部署目标构建，并验证解包后的 SDK、签名和 C++ 示例版本。
 
+手动指定 `macos_runner=macos-15-intel` 时，在 Intel Mac 上运行原生会话测试，交叉编译 Apple Silicon 应用、依赖和 SDK。每个库和示例均须通过架构与代码签名检查，示例还须链接包内的动态库。Intel 机器无法运行这些 ARM64 目标文件，Rust 测试和示例加载版本的验收留给 ARM64 运行器。[macOS 打包](2026-12-09-macos-dmg.md)
+
 ```sh
 gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 ```

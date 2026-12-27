@@ -50,8 +50,11 @@ export function packageMacosDmg(app, output) {
 }
 
 export function buildMacosApp(debug = false) {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-    throw new Error('macOS bundles require Apple Silicon');
+  const target = 'aarch64-apple-darwin';
+  const explicitTarget = process.env.CARGO_BUILD_TARGET === target;
+  const cross = !debug && process.arch === 'x64' && explicitTarget;
+  if (process.platform !== 'darwin' || (process.arch !== 'arm64' && !cross)) {
+    throw new Error('macOS bundles require an Apple Silicon target');
   }
   const { version } = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
   const profile = debug ? 'debug' : 'release';
@@ -67,7 +70,8 @@ export function buildMacosApp(debug = false) {
   rmSync(app, { force: true, recursive: true });
   mkdirSync(join(app, 'Contents/MacOS'), { recursive: true });
   mkdirSync(join(app, 'Contents/Resources'), { recursive: true });
-  copyFileSync(resolve('target', profile, 'vnt-remote'), join(app, 'Contents/MacOS/vnt-remote'));
+  const binary = resolve('target', explicitTarget ? target : '', profile, 'vnt-remote');
+  copyFileSync(binary, join(app, 'Contents/MacOS/vnt-remote'));
   copyFileSync('desktop/icons/icon.icns', join(app, 'Contents/Resources/icon.icns'));
   writeFileSync(join(app, 'Contents/Info.plist'), info);
   execFileSync('/usr/bin/plutil', ['-lint', join(app, 'Contents/Info.plist')], {
