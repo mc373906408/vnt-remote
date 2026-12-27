@@ -411,6 +411,53 @@ pub async fn start_with_capacity(
     })
 }
 
+/// Called synchronously by the receiver; implementations must enqueue without blocking.
+pub trait MediaSink: Send + Sync + 'static {
+    fn send(&self, message: BridgeMsg);
+}
+#[derive(Clone)]
+pub struct MediaSender {
+    broadcast: broadcast::Sender<BridgeMsg>,
+    native: Option<Arc<dyn MediaSink>>,
+}
+impl MediaSender {
+    pub fn send(
+        &self,
+        message: BridgeMsg,
+    ) -> Result<usize, Box<broadcast::error::SendError<BridgeMsg>>> {
+        if let Some(native) = &self.native {
+            native.send(message);
+            Ok(1)
+        } else {
+            self.broadcast.send(message).map_err(Box::new)
+        }
+    }
+}
+impl std::ops::Deref for MediaSender {
+    type Target = broadcast::Sender<BridgeMsg>;
+    fn deref(&self) -> &Self::Target {
+        &self.broadcast
+    }
+}
+pub fn native(stream_info: StreamInfoCache, sink: Arc<dyn MediaSink>) -> BridgeHandle {
+    let (tx, _) = broadcast::channel(2);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    if let Some(info) = stream_info.lock().unwrap().clone() {
+        sink.send(BridgeMsg::Text(info));
+    }
+    BridgeHandle {
+        port: 0,
+        token: String::new(),
+        sender: MediaSender {
+            broadcast: tx,
+            native: Some(sink),
+        },
+        views: Default::default(),
+        stream_info,
+        shutdown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,52 +945,5 @@ mod tests {
         .await
         .unwrap_or(false);
         assert!(closed, "shutdown 后已连接的 WS 应收到关闭");
-    }
-}
-
-/// Called synchronously by the receiver; implementations must enqueue without blocking.
-pub trait MediaSink: Send + Sync + 'static {
-    fn send(&self, message: BridgeMsg);
-}
-#[derive(Clone)]
-pub struct MediaSender {
-    broadcast: broadcast::Sender<BridgeMsg>,
-    native: Option<Arc<dyn MediaSink>>,
-}
-impl MediaSender {
-    pub fn send(
-        &self,
-        message: BridgeMsg,
-    ) -> Result<usize, Box<broadcast::error::SendError<BridgeMsg>>> {
-        if let Some(native) = &self.native {
-            native.send(message);
-            Ok(1)
-        } else {
-            self.broadcast.send(message).map_err(Box::new)
-        }
-    }
-}
-impl std::ops::Deref for MediaSender {
-    type Target = broadcast::Sender<BridgeMsg>;
-    fn deref(&self) -> &Self::Target {
-        &self.broadcast
-    }
-}
-pub fn native(stream_info: StreamInfoCache, sink: Arc<dyn MediaSink>) -> BridgeHandle {
-    let (tx, _) = broadcast::channel(2);
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    if let Some(info) = stream_info.lock().unwrap().clone() {
-        sink.send(BridgeMsg::Text(info));
-    }
-    BridgeHandle {
-        port: 0,
-        token: String::new(),
-        sender: MediaSender {
-            broadcast: tx,
-            native: Some(sink),
-        },
-        views: Default::default(),
-        stream_info,
-        shutdown,
     }
 }

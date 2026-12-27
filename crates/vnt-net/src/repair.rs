@@ -30,146 +30,6 @@ struct Cached {
     completed: Option<(recovery::FrameEnd, Instant)>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn fixture() -> VideoRepair {
-        let (requests, _rx) = mpsc::channel(32);
-        VideoRepair {
-            state: Default::default(),
-            requests,
-        }
-    }
-    fn cache(r: &VideoRepair, id: u64, idx: u16) {
-        let h = FragHeader {
-            session_id: 7,
-            frame_seq: id as u16,
-            frag_idx: idx,
-            frag_count: 3,
-            flags: recovery::FLAG_DEPENDENCIES,
-            pts_ms: 0,
-        };
-        let d = pb::VideoDependencies {
-            region: false,
-            base_frame_id: 0,
-            cursor_embedded: false,
-            timing: None,
-            epoch: 2,
-            frame_id: id,
-            references: vec![],
-            independent: false,
-            unknown: true,
-        };
-        let mut packet = vec![0; 1415];
-        h.encode_to(&mut packet);
-        r.cache(
-            Route::default(),
-            &d,
-            h,
-            &packet,
-            "127.0.0.1:1234".parse().unwrap(),
-            1000,
-        );
-    }
-    fn nack() -> pb::VideoNack {
-        pb::VideoNack {
-            remaining_ms: 30,
-            stream_id: 0,
-            generation: 0,
-            epoch: 2,
-            frame_id: 1,
-            ranges: vec![pb::VideoFragmentRange { first: 1, last: 1 }],
-        }
-    }
-    #[test]
-    fn cache_is_scoped_bounded_expires_and_limits_duplicate_requests() {
-        let r = fixture();
-        let peer = "127.0.0.1:1234".parse().unwrap();
-        for idx in 0..3 {
-            cache(&r, 1, idx);
-        }
-        let n = nack();
-        let packets = r.take(&n, peer, Instant::now());
-        assert_eq!(packets.len(), 1);
-        assert_ne!(packets[0].0[10] & recovery::FLAG_REPAIR, 0);
-        assert_eq!(FragHeader::decode(&packets[0].0).unwrap().0.frag_idx, 1);
-        // A denied budget does not consume either of the two wire attempts.
-        assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
-        r.sent(&n, peer, 1);
-        assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
-        r.sent(&n, peer, 1);
-        assert!(r.take(&n, peer, Instant::now()).is_empty());
-        let mut n = nack();
-        n.epoch = 3;
-        assert!(r.take(&n, peer, Instant::now()).is_empty());
-        n.epoch = 2;
-        n.ranges.clear();
-        assert!(r
-            .take(&n, "127.0.0.1:5678".parse().unwrap(), Instant::now())
-            .is_empty());
-        assert_eq!(r.take(&n, peer, Instant::now()).len(), 2);
-        assert!(r.take(&n, peer, Instant::now() + TTL).is_empty());
-        assert_eq!(r.state.lock().unwrap().bytes, 0);
-        for id in 1..=24000 {
-            cache(&r, id, 0);
-        }
-        let mut state = r.state.lock().unwrap();
-        assert!(state.bytes <= MAX_BYTES);
-        state.expire(Instant::now() + TTL);
-        assert!(state.frames.is_empty());
-    }
-    #[test]
-    fn only_completed_latest_frame_repeats_until_cache_expiry() {
-        let r = fixture();
-        let target = "127.0.0.1:1234".parse().unwrap();
-        let marker = recovery::FrameEnd {
-            session: 7,
-            route: Route::default(),
-            epoch: 2,
-            frame_id: 1,
-            fragments: 3,
-        };
-        cache(&r, 1, 0);
-        r.complete(marker, target);
-        assert!(r.completions(target, Instant::now()).is_empty());
-        for index in 1..3 {
-            cache(&r, 1, index);
-        }
-        r.complete(marker, target);
-        let now = Instant::now();
-        assert!(r.completions(target, now).is_empty());
-        assert_eq!(
-            r.completions(target, now + Duration::from_millis(10))[0].0,
-            marker
-        );
-        assert!(r
-            .completions(target, now + Duration::from_millis(11))
-            .is_empty());
-        cache(&r, 2, 0);
-        assert_eq!(
-            r.completions(target, now + Duration::from_millis(20))[0].0,
-            marker
-        );
-        for index in 1..3 {
-            cache(&r, 2, index);
-        }
-        let next = recovery::FrameEnd {
-            frame_id: 2,
-            ..marker
-        };
-        r.complete(next, target);
-        let items = r.completions(target, now + Duration::from_millis(30));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].0, next);
-        assert!(r
-            .completions(
-                "127.0.0.1:2345".parse().unwrap(),
-                now + Duration::from_millis(40)
-            )
-            .is_empty());
-        assert!(r.completions(target, Instant::now() + TTL).is_empty());
-    }
-}
 #[derive(Default)]
 struct State {
     frames: VecDeque<Cached>,
@@ -440,5 +300,146 @@ impl VideoRepair {
         {
             *attempts = attempts.saturating_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> VideoRepair {
+        let (requests, _rx) = mpsc::channel(32);
+        VideoRepair {
+            state: Default::default(),
+            requests,
+        }
+    }
+    fn cache(r: &VideoRepair, id: u64, idx: u16) {
+        let h = FragHeader {
+            session_id: 7,
+            frame_seq: id as u16,
+            frag_idx: idx,
+            frag_count: 3,
+            flags: recovery::FLAG_DEPENDENCIES,
+            pts_ms: 0,
+        };
+        let d = pb::VideoDependencies {
+            region: false,
+            base_frame_id: 0,
+            cursor_embedded: false,
+            timing: None,
+            epoch: 2,
+            frame_id: id,
+            references: vec![],
+            independent: false,
+            unknown: true,
+        };
+        let mut packet = vec![0; 1415];
+        h.encode_to(&mut packet);
+        r.cache(
+            Route::default(),
+            &d,
+            h,
+            &packet,
+            "127.0.0.1:1234".parse().unwrap(),
+            1000,
+        );
+    }
+    fn nack() -> pb::VideoNack {
+        pb::VideoNack {
+            remaining_ms: 30,
+            stream_id: 0,
+            generation: 0,
+            epoch: 2,
+            frame_id: 1,
+            ranges: vec![pb::VideoFragmentRange { first: 1, last: 1 }],
+        }
+    }
+    #[test]
+    fn cache_is_scoped_bounded_expires_and_limits_duplicate_requests() {
+        let r = fixture();
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        for idx in 0..3 {
+            cache(&r, 1, idx);
+        }
+        let n = nack();
+        let packets = r.take(&n, peer, Instant::now());
+        assert_eq!(packets.len(), 1);
+        assert_ne!(packets[0].0[10] & recovery::FLAG_REPAIR, 0);
+        assert_eq!(FragHeader::decode(&packets[0].0).unwrap().0.frag_idx, 1);
+        // A denied budget does not consume either of the two wire attempts.
+        assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
+        r.sent(&n, peer, 1);
+        assert_eq!(r.take(&n, peer, Instant::now()).len(), 1);
+        r.sent(&n, peer, 1);
+        assert!(r.take(&n, peer, Instant::now()).is_empty());
+        let mut n = nack();
+        n.epoch = 3;
+        assert!(r.take(&n, peer, Instant::now()).is_empty());
+        n.epoch = 2;
+        n.ranges.clear();
+        assert!(r
+            .take(&n, "127.0.0.1:5678".parse().unwrap(), Instant::now())
+            .is_empty());
+        assert_eq!(r.take(&n, peer, Instant::now()).len(), 2);
+        assert!(r.take(&n, peer, Instant::now() + TTL).is_empty());
+        assert_eq!(r.state.lock().unwrap().bytes, 0);
+        for id in 1..=24000 {
+            cache(&r, id, 0);
+        }
+        let mut state = r.state.lock().unwrap();
+        assert!(state.bytes <= MAX_BYTES);
+        state.expire(Instant::now() + TTL);
+        assert!(state.frames.is_empty());
+    }
+    #[test]
+    fn only_completed_latest_frame_repeats_until_cache_expiry() {
+        let r = fixture();
+        let target = "127.0.0.1:1234".parse().unwrap();
+        let marker = recovery::FrameEnd {
+            session: 7,
+            route: Route::default(),
+            epoch: 2,
+            frame_id: 1,
+            fragments: 3,
+        };
+        cache(&r, 1, 0);
+        r.complete(marker, target);
+        assert!(r.completions(target, Instant::now()).is_empty());
+        for index in 1..3 {
+            cache(&r, 1, index);
+        }
+        r.complete(marker, target);
+        let now = Instant::now();
+        assert!(r.completions(target, now).is_empty());
+        assert_eq!(
+            r.completions(target, now + Duration::from_millis(10))[0].0,
+            marker
+        );
+        assert!(r
+            .completions(target, now + Duration::from_millis(11))
+            .is_empty());
+        cache(&r, 2, 0);
+        assert_eq!(
+            r.completions(target, now + Duration::from_millis(20))[0].0,
+            marker
+        );
+        for index in 1..3 {
+            cache(&r, 2, index);
+        }
+        let next = recovery::FrameEnd {
+            frame_id: 2,
+            ..marker
+        };
+        r.complete(next, target);
+        let items = r.completions(target, now + Duration::from_millis(30));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, next);
+        assert!(r
+            .completions(
+                "127.0.0.1:2345".parse().unwrap(),
+                now + Duration::from_millis(40)
+            )
+            .is_empty());
+        assert!(r.completions(target, Instant::now() + TTL).is_empty());
     }
 }
