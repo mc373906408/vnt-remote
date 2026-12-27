@@ -485,6 +485,14 @@ async fn tcp_session_uses_three_sockets_and_routes_files_media_and_control() {
 async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
     let mut h = harness().await;
     let (mut client, mut server) = pair(&mut h, false).await;
+    let text = Msg::ClipboardText(pb::ClipboardText {
+        text: "current text".into(),
+    });
+    server.send(&text).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text
+    );
     let record = h
         .listener
         .records
@@ -517,12 +525,29 @@ async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
             }))
             .await
             .unwrap();
-        next(&mut client, |m| matches!(m, Msg::ClipboardReply(_))).await;
-        next(
+        let mut reply = false;
+        let mut recovered = false;
+        let mut text_replays = 0;
+        next_inner(
             &mut client,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==0 && s.available),
+            |m| {
+                match m {
+                    Msg::ClipboardReply(_) => reply = true,
+                    Msg::ClipboardText(_) => {
+                        assert_eq!(m, &text);
+                        text_replays += 1;
+                    }
+                    Msg::TransportState(s) if s.kind == CONTROL as i32 && s.available => {
+                        recovered = true
+                    }
+                    _ => {}
+                }
+                reply && recovered
+            },
+            true,
         )
         .await;
+        assert_eq!(text_replays, 1);
         next_server(
             &mut server,
             |m| matches!(m,Msg::TransportState(s) if s.kind==0 && s.available),
@@ -543,6 +568,12 @@ async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
 async fn file_failure_reconnects_only_file_channel() {
     let mut h = harness().await;
     let (mut client, mut server) = pair(&mut h, false).await;
+    let text = |value: &str| Msg::ClipboardText(pb::ClipboardText { text: value.into() });
+    server.send(&text("before")).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text("before")
+    );
     let record = h
         .listener
         .records
@@ -564,11 +595,25 @@ async fn file_failure_reconnects_only_file_channel() {
         |m| matches!(m,Msg::TransportState(s) if s.kind==1 && !s.available),
     )
     .await;
-    next(
-        &mut client,
+    next_server(
+        &mut server,
         |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available && s.generation==2),
     )
     .await;
+    next(&mut client, |m| {
+        assert!(
+            !matches!(m, Msg::ClipboardText(_)),
+            "unexpected replay: {m:?}"
+        );
+        matches!(m,Msg::TransportState(s) if s.kind==1 && s.available && s.generation==2)
+    })
+    .await;
+    // A later control message bounds the observation without a timing window.
+    server.send(&text("after")).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text("after")
+    );
     assert_eq!(h.accepts.load(Ordering::Relaxed), 3);
 }
 #[tokio::test]

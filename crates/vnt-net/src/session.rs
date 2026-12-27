@@ -793,12 +793,16 @@ impl Supervisor {
         }
     }
     fn replay(&mut self, kind: usize) -> io::Result<()> {
-        let keys: &[u8] = if kind == CONTROL {
-            &[1, 4, 5]
-        } else if kind == MEDIA {
-            &[2, 3]
-        } else {
-            &[4]
+        let keys: &[u8] = match kind {
+            CONTROL => &[1, 4, 5],
+            MEDIA => &[2, 3],
+            // Only offers and image headers depend on the file stream. Text
+            // already delivered on the control stream must not be written again.
+            FILES => match self.snapshots.get(&4) {
+                Some(Msg::ClipboardOffer(_) | Msg::ClipboardImage(_)) => &[4],
+                _ => return Ok(()),
+            },
+            _ => return Err(error("invalid replay channel")),
         };
         for key in keys {
             if let Some(msg) = self.snapshots.get(key).cloned() {
