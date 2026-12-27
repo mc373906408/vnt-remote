@@ -10,6 +10,10 @@ Status: implemented
 
 ## Decision
 
+每屏的 `LinkFeedback.received_frames` 和 `received_bytes` 统计完整到达的压缩画面及其载荷。丢失参考帧后，已收齐的后继帧仍占用网络容量。若只统计交给解码器的帧，样本数会在丢包最重时缩到 10 以下，中断连续拥塞判定。
+
+恢复器把这类完整画面记入 `skipped_frames` 和 `skipped_bytes`，保留参考链失效标记。接收窗口以首次观察值为基线，每次报告前只加两次观察间的增量。换代时重建基线并延续反馈序号，同代跨窗口则保留上次观察值。只有实际交给后续解码流程的帧才能推进 `frame_gap_ms` 的计时起点。独立提交数仍由窗口按采集时间戳去重。[连接预算和恢复时序](../architecture/2026-12-05-uu-network-control.md)
+
 仅当最近反馈窗口至少包含 10 个接收或丢失的完整帧时，帧丢失比例才可独立触发拥塞降级；小样本比例不再立即降低码率并切换速度档。非静止状态下持续至少 1 秒没有帧的 `frame_gap_ms` 仍可独立触发快速降级，已有本地发送压力和 RTT 反馈判断也继续生效。这样不会把长期断流误当成健康，也不以固定码率下限覆盖传输预算。
 
 主机统计现在可选携带最近一条接收反馈的收到帧数、丢失帧数、窗口时长和样本年龄。Agent 可据此识别小分母、过期样本及完整帧丢失，而不把 `lossPermille` 当成原始 UDP 包丢失或 Mac 绘制丢帧。Agent 的健康摘要只在至少有 10 帧的样本上将高比例记为 `LOSS_HIGH`，更小样本的 `checks.loss` 返回 `null`；旧 host 不带样本计数时保留原行为。详情面板同步显示窗口计数。
@@ -20,12 +24,15 @@ Status: implemented
 
 ## Alternatives considered
 
+- 延长断网回归的 12 秒等待可以容纳更多反馈窗口，但真实会话仍会丢失降档依据。将跳过帧当作正常可解码帧可以复用旧计数入口，却会掩盖长时间缺少参考帧的情况。
 - 对每个非零丢失比例立即降码率，会让 2/3 这类低样本比率触发剧烈画质回退；这次采样没有分母，无法证明该比率来自稳定的大样本。
 - 忽略所有短时丢帧会在真实持续拥塞时留在过高发送档；样本数门槛和长帧间隔降级共同保留快速响应证据。
 - 设置固定最低码率会越过用户码率上限或实时传输预算，可能放大排队和丢帧；本改动没有设置码率保底。
 - 用控制 RTT 单独确认 UDP 媒体路径拥塞会混淆两条路径；日志和 Agent 字段保留 RTT 但不将其标称为媒体 RTT。
 
 ## Testing
+
+单测 `missing_references_do_not_shrink_the_link_sample_or_hide_a_display_gap` 用一张可解码画面、七张完整但被跳过的画面、两张丢失画面构成 10 帧样本。重复采样仍得到 8 张、800 字节，间隔为 1,000 ms。换代后首份报告的帧数和字节数均归零。断网与恢复用例在同一连接上先检验降码率，再检验降帧和恢复。
 
 增加低样本高丢失比例不降档、充足样本持续高丢失仍降档、无接收帧且间隔达到 1 秒仍降档，以及反馈样本字段/年龄和过期行为的单测。`cargo test --locked -p vnt-host -p vnt-proto -p vnt-client --lib -- --test-threads=1` 通过（209 passed、5 ignored）；Agent API 回归通过（11 passed）；`cargo check --locked -p vnt-remote`、`cargo build --locked -p vnt-remote`、`cargo fmt --all -- --check`、`git diff --check` 通过。Windows MSVC target 检查已尝试，但跨编译 `ring` 的 C 文件时因 Mac 没有 Windows C SDK 头文件（`assert.h`）而停止；未生成 Windows 二进制或安装包。
 

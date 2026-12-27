@@ -13,12 +13,13 @@ python scripts/build-video-deps.py
 npm ci
 npm run build
 cargo check -p vnt-remote
-npm run build:portable
 ```
+
+Windows x64 安装包使用 `npm run build:installed` 构建。macOS arm64 DMG 使用 `npm run build:macos-dmg` 构建。
 
 源归档版本与 SHA-256 固定在 `scripts/build-video-deps.py`，源码、工具和 SDK 位于 `.cache/native-video`。`VNT_VIDEO_SDK` 可覆盖 SDK 路径，`--force` 重新配置 FFmpeg。复现时使用独立缓存和相同 MSVC/SDK 或 Xcode 版本；固定源码不保证不同系统工具链输出逐字节一致。
 
-Windows ZIP 和安装包携带 avcodec/avutil、VPL Dispatcher DLL、app-local CRT 和许可证。macOS dylib 位于 `Contents/Frameworks`，使用 `@rpath`，先签 dylib 再签 app；开发产物保留本地 SDK rpath。
+Windows 安装包携带 avcodec/avutil、VPL Dispatcher DLL、app-local CRT 和许可证。macOS DMG 内的 dylib 位于 `Contents/Frameworks`，使用 `@rpath`，先签 dylib 再签 app；开发产物保留本地 SDK rpath。
 
 ## 自动验证
 

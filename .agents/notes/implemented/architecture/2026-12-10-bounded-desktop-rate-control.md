@@ -17,6 +17,7 @@ Status: implemented
 内部 `TransportEstimate` 同时传递平均目标和峰值。Windows 服务在代理切换后恢复最近一对预算。多屏在连接级共享线速及冗余额度，并按活动屏幕数分摊平均载荷预算。UDP 调度器继续按真实字节限速。Windows 的 SDR 4:2:0 HEVC 软件编码接受峰值预算，硬件路径在最多 30 fps 时将它纳入重配目标。
 
 Windows Intel QSV HEVC 在 SDR 4:2:0、不超过 1920×1080 像素和 30 fps、峰值高于平均目标时请求 VBR。平均和峰值独立配置，使用约四帧的 VBV、异步深度 1、参考帧间距 1、零前瞻，并请求 `MBBRC`。编码器核对驱动回读的码控及码率。驱动拒绝 VBR 初始化时使用 QSV CBR。VBR 运行出错或单帧超过有效峰值 100 ms 所对应的载荷时，当前编码会话恢复原生 CBR 并请求关键帧。运行时回退可继续使用 MF 或同格式的软件编码。接收端沿用 D3D11VA 硬解链路。
+Windows QSV HEVC CBR 的 60 fps 桌面路径在 1080p SDR 4:2:0 条件下使用四至六帧 VBV，首关键帧细节和突发边界见[首关键帧 VBV](2026-12-24-qsv-initial-idr-vbv.md)。
 
 ## UU 静态证据
 

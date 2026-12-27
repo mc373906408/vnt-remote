@@ -113,7 +113,7 @@ pub fn local_ip() -> Result<String, String> {
     Err("未能获取本机局域网地址".into())
 }
 
-/// 安装版由服务串行校验并保存；免安装版保留用户目录直接保存。
+/// 安装版由服务串行校验并保存；非安装模式保留用户目录直接保存。
 #[tauri::command]
 pub async fn set_config(
     app: tauri::AppHandle,
@@ -414,7 +414,7 @@ pub async fn server_set_auto_start(
     let _ = enabled;
     let _guard = state.config_update.lock().await;
     if !crate::config::INSTALLED {
-        return Err("免安装版不支持开机启动".into());
+        return Err("当前应用模式不支持 Windows 服务开机启动".into());
     }
     #[cfg(windows)]
     {
@@ -436,6 +436,23 @@ pub async fn server_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<crate::ServerStatus, String> {
     host_status(&app, &state).await
+}
+
+#[tauri::command]
+pub async fn desktop_update_idle(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if !cfg!(windows) || !crate::config::INSTALLED {
+        return Ok(false);
+    }
+    // Include connecting windows opened by the agent as well as the UI.
+    let status = host_status(&app, &state).await?;
+    Ok(status.installed
+        && status.error.is_none()
+        && matches!(status.state.as_str(), "running" | "stopped")
+        && status.sessions.is_empty()
+        && state.client.lock().unwrap().is_empty())
 }
 
 #[tauri::command]
@@ -567,7 +584,7 @@ pub(crate) async fn connect_control(
         biased;
         _ = cancel.cancelled() => Err("连接已取消".to_string()),
         result = async {
-            let prepared = if params.transport == vnt_proto::Transport::Vnt {
+            let prepared = if params.server_node_id.is_some() {
                 let node = params.server_node_id.clone().ok_or("请选择服务端在线设备")?;
                 let config_id = params.server_config_id.clone().ok_or("请选择设备所属的服务端配置")?;
                 let target = vnt_host::link::LinkTarget { config_id, network_code: params.server_network_code.clone(), node };
@@ -585,7 +602,9 @@ pub(crate) async fn connect_control(
                 };
                 params.host = prepared.peer.ip().to_string(); params.port = prepared.peer.port();
                 Some(prepared)
-            } else { None };
+            } else {
+                None
+            };
             crate::client::connect_with_media(sink, params, clipboard, prepared, Some(media)).await
         } => result,
     };

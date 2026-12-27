@@ -1,7 +1,7 @@
-//! Exercise real capture/encoding/UDP reassembly and the client's automatic
-//! feedback through a controllable TCP/UDP network relay.
+//! Verify adaptation and recovery on a live QUIC connection under packet loss.
+#[path = "support/lossy_link.rs"]
+mod lossy_link;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,7 +45,7 @@ async fn wait_stats(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
+async fn quic_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
         .with_ansi(false)
@@ -70,72 +70,11 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
     .await
     .unwrap();
     let backend: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
-    // Windows may exclude whole UDP ranges which still allow ephemeral TCP.
-    // Do not repeatedly ask TCP port 0 for that same unavailable range.
-    let mut relay = None;
-    for _ in 0..128 {
-        let mut random = [0u8; 2];
-        getrandom::fill(&mut random).unwrap();
-        let port = 20000 + u16::from_be_bytes(random) % 30000;
-        let Ok(tcp) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else {
-            continue;
-        };
-        let address = tcp.local_addr().unwrap();
-        if let Ok(udp) = tokio::net::UdpSocket::bind(address).await {
-            relay = Some((tcp, udp, address));
-            break;
-        }
-    }
-    let (tcp, udp, address) = relay.expect("relay needs a port supporting TCP and UDP");
-    socket2::SockRef::from(&udp)
-        .set_recv_buffer_size(16 * 1024 * 1024)
-        .unwrap();
-    let lossy = Arc::new(AtomicBool::new(false));
-    let mode = lossy.clone();
-    let udp_proxy = tokio::spawn(async move {
-        let mut client = None;
-        let mut bytes = vec![0; 65536];
-        loop {
-            let (len, from) = udp.recv_from(&mut bytes).await.unwrap();
-            if from == backend {
-                let Some(client) = client else { continue };
-                if mode.load(Ordering::Relaxed) {
-                    let (_, media) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
-                    if let Some((header, _)) = vnt_proto::udp::FragHeader::decode(media) {
-                        // Lose every fourth whole frame, including all its fragments.
-                        if header.frame_seq % 4 == 2 {
-                            continue;
-                        }
-                        if header.frag_idx == 0 {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }
-                }
-                udp.send_to(&bytes[..len], client).await.unwrap();
-            } else {
-                client = Some(from);
-                udp.send_to(&bytes[..len], backend).await.unwrap();
-            }
-        }
-    });
-    let tcp_proxy = tokio::spawn(async move {
-        // Managed sessions also bind auxiliary file/media TCP sockets. Forward
-        // every connection, otherwise the unaccepted file bind expires at 30s
-        // and turns a congestion recovery assertion into a session timeout.
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = tcp.accept() => {
-                    let (mut upstream, _) = accepted.unwrap();
-                    connections.spawn(async move {
-                        let mut downstream = tokio::net::TcpStream::connect(backend).await.unwrap();
-                        let _ = tokio::io::copy_bidirectional(&mut upstream, &mut downstream).await;
-                    });
-                }
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    });
+    // Interrupt the whole downlink beyond the repair deadline. Isolated
+    // erasures can be fully repaired once the adaptive FEC ratio rises.
+    let link =
+        lossy_link::LossyLink::start(backend, |_, _, elapsed| elapsed.as_millis() % 400 < 140)
+            .await;
     let stats = Arc::new(Stats::default());
     let (client, info) = client::connect_split(
         stats.clone(),
@@ -155,15 +94,13 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
             color_depth: 24,
             show_wallpaper: true,
             drag_full_windows: false,
-            fec_enabled: false,
             resolution_mode: "none".into(),
             target_width: 0,
             target_height: 0,
             audio_device_id: None,
             audio_enabled: false,
-            transport: vnt_proto::Transport::Hybrid,
             host: "127.0.0.1".into(),
-            port: address.port(),
+            port: link.address.port(),
             password: "adaptive-test".into(),
             codecs: vec!["h264".into()],
             fps: 30,
@@ -181,7 +118,7 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
     )
     .await;
 
-    lossy.store(true, Ordering::Relaxed);
+    link.set_loss(true);
     let reduced = wait_stats(
         &stats,
         |s| s["appliedFps"].as_u64().is_some_and(|fps| fps < 30),
@@ -195,9 +132,10 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
             .is_some_and(|kbps| kbps < 4000)));
     let during_loss = reduced["appliedBitrateKbps"].as_u64().unwrap();
 
-    lossy.store(false, Ordering::Relaxed);
-    // Clear mode restores payload bitrate under the shared wire budget before
-    // recovering frame rate, in steps after each five-second healthy interval.
+    assert!(link.dropped() > 0);
+    link.set_loss(false);
+    // The controller restores frame rate first, then payload bitrate under
+    // the connection budget after a sustained period of healthy feedback.
     let recovered = wait_stats(
         &stats,
         |s| {
@@ -223,6 +161,4 @@ async fn clear_mode_udp_loss_reduces_bitrate_and_fps_and_recovers_without_reconn
     assert_eq!(server.active_sessions().len(), 1);
     client.disconnect();
     server.stop().await;
-    udp_proxy.abort();
-    tcp_proxy.abort();
 }

@@ -4,7 +4,7 @@ members = ["crates/*", "src-tauri", "vendor/vnt-core"]
 exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
 
 [workspace.package]
-version = "0.2.0-beta.7"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -68,6 +68,9 @@ strip = true
 # Keep the real-time pixel conversion and native H264 codec optimized in dev
 # and the inheriting test profile; unoptimized moving 720p frames miss even 10 FPS.
 # Application crates retain debug checks and symbols for normal debugging.
+[profile.dev.package.vnt-regions]
+opt-level = 3
+
 [profile.dev.package.yuv]
 opt-level = 3
 

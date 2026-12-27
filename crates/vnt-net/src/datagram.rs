@@ -1,4 +1,4 @@
-//! Media packets use either native UDP or the VNT application's QUIC datagrams.
+//! QUIC media datagrams, local service forwarding and test sockets.
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -16,7 +16,6 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 pub enum Datagram {
     Udp(tokio::net::UdpSocket),
-    Shared(crate::quic::SharedUdp),
     Quic(Arc<crate::quic::Media>),
     Overlay(Arc<OverlayDatagrams>),
     Peer {
@@ -32,6 +31,7 @@ pub enum Datagram {
     },
 }
 pub struct OverlayDatagrams {
+    routes: Option<vnt_core::api::VntApi>,
     pub(crate) connections: RwLock<HashMap<IpAddr, quinn::Connection>>,
     pub(crate) outbound: RwLock<HashMap<IpAddr, quinn::Connection>>,
     tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
@@ -61,7 +61,7 @@ fn overlay_keepalive_kind(packet: &[u8]) -> Option<u8> {
         && packet[8..10] == 0u16.to_be_bytes()
         && packet[10..12] == 1u16.to_be_bytes()
         && packet[12..16] == OVERLAY_KEEPALIVE_MAGIC)
-        .then_some(packet[16])
+        .then(|| packet[16])
         .filter(|kind| matches!(*kind, OVERLAY_KEEPALIVE_PING | OVERLAY_KEEPALIVE_PONG))
 }
 
@@ -69,6 +69,7 @@ impl Default for OverlayDatagrams {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(1024);
         Self {
+            routes: None,
             subscribers: Default::default(),
             connections: RwLock::new(HashMap::new()),
             outbound: RwLock::new(HashMap::new()),
@@ -80,6 +81,27 @@ impl Default for OverlayDatagrams {
     }
 }
 impl OverlayDatagrams {
+    pub fn with_routes(api: vnt_core::api::VntApi) -> Self {
+        Self {
+            routes: Some(api),
+            ..Self::default()
+        }
+    }
+
+    fn direct_address(&self, peer: IpAddr) -> Option<IpAddr> {
+        let IpAddr::V4(id) = peer.to_canonical() else {
+            return None;
+        };
+        let api = self.routes.as_ref()?;
+        let route = api.find_route(&id)?;
+        if !route.is_direct()
+            || !vnt_core::context::config::allow_punch(&api.get_config()?.turn, &id)
+        {
+            return None;
+        }
+        Some(route.route_key().peer_addr().ip())
+    }
+
     pub fn subscribe(&self, peer: IpAddr) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
         self.subscribers
             .lock()
@@ -90,6 +112,12 @@ impl OverlayDatagrams {
     }
     pub fn set_local(&self, local: SocketAddr) {
         *self.local.write().unwrap() = local;
+    }
+    fn deliver(&self, ip: IpAddr, data: Vec<u8>) {
+        if let Some(subscriber) = self.subscribers.lock().unwrap().get(&ip) {
+            let _ = subscriber.send(data.clone());
+        }
+        let _ = self.tx.try_send((data, SocketAddr::new(ip, 29875)));
     }
     pub async fn register(
         self: &Arc<Self>,
@@ -135,6 +163,14 @@ impl OverlayDatagrams {
                 if count == 0 || count > 64 || part >= count {
                     continue;
                 }
+                // Ordinary video packets already fit the negotiated MTU. Avoid
+                // allocating a fragment table and concatenating each packet.
+                if count == 1 && packets.is_empty() {
+                    if data.len() - 12 <= 65536 {
+                        this.deliver(ip, data[12..].to_vec());
+                    }
+                    continue;
+                }
                 packets.retain(|_, value| value.at.elapsed() < Duration::from_millis(150));
                 if packets.len() >= 128 && !packets.contains_key(&id) {
                     continue;
@@ -159,10 +195,7 @@ impl OverlayDatagrams {
                     for part in packet.parts {
                         data.extend(part.unwrap());
                     }
-                    if let Some(subscriber) = this.subscribers.lock().unwrap().get(&ip) {
-                        let _ = subscriber.send(data.clone());
-                    }
-                    let _ = this.tx.try_send((data, SocketAddr::new(ip, 29875)));
+                    this.deliver(ip, data);
                 }
             }
             let mut connections = this.connections.write().await;
@@ -177,6 +210,17 @@ impl OverlayDatagrams {
 }
 
 impl Datagram {
+    /// Sample the physical path at handshake. An overlay address is an encoded
+    /// connection ID, even when it happens to look like a private IPv4 address.
+    pub fn is_lan(&self, peer: SocketAddr) -> bool {
+        let address = match self {
+            Self::Quic(_) | Self::Udp(_) => Some(peer.ip()),
+            Self::Overlay(hub) | Self::Peer { hub, .. } => hub.direct_address(peer.ip()),
+            Self::Proxy { .. } => None,
+        };
+        address.is_some_and(is_lan_address)
+    }
+
     /// QUIC's path state is authoritative. Native UDP has no transport CC.
     pub async fn congestion_snapshot(&self, target: SocketAddr) -> Option<(Duration, u64)> {
         match self {
@@ -195,7 +239,7 @@ impl Datagram {
         if let Self::Quic(media) = self {
             return media.packet_limit();
         }
-        if matches!(self, Self::Udp(_) | Self::Shared(_)) {
+        if matches!(self, Self::Udp(_)) {
             1423
         } else {
             1100
@@ -229,7 +273,6 @@ impl Datagram {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Udp(socket) => socket.local_addr(),
-            Self::Shared(socket) => socket.local_addr(),
             Self::Quic(media) => Ok(media.local_addr()),
             Self::Overlay(hub) | Self::Peer { hub, .. } => Ok(*hub.local.read().unwrap()),
             Self::Proxy { local, .. } => Ok(*local),
@@ -250,7 +293,6 @@ impl Datagram {
     pub async fn send_to(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
         match self {
             Self::Udp(socket) => socket.send_to(packet, target).await,
-            Self::Shared(socket) => socket.send(packet, target).await,
             Self::Quic(media) => media.send(packet, target).await,
             Self::Proxy { writer, peer, .. } => {
                 if target.ip() != peer.ip() {
@@ -307,7 +349,6 @@ impl Datagram {
     pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Udp(socket) => socket.recv_from(buffer).await,
-            Self::Shared(socket) => socket.recv(buffer).await,
             Self::Quic(media) => media.recv(buffer).await,
             Self::Peer { packets, peer, .. } => {
                 let mut packets = packets.lock().await;
@@ -355,12 +396,41 @@ impl Datagram {
     }
 }
 
+fn is_lan_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
+    }
+}
+
 #[cfg(test)]
 mod overlay_keepalive_tests {
     use super::*;
 
     #[test]
+    fn codec_preference_uses_physical_addresses_only() {
+        for address in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.4.8",
+            "192.168.1.2",
+            "::ffff:10.1.2.3",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert!(is_lan_address(address.parse().unwrap()), "{address}");
+        }
+        for address in ["203.0.113.2", "::ffff:203.0.113.2", "2001:db8::10"] {
+            assert!(!is_lan_address(address.parse().unwrap()), "{address}");
+        }
+        let unresolved = Datagram::Overlay(Arc::new(OverlayDatagrams::default()));
+        assert!(!unresolved.is_lan("10.1.2.3:29875".parse().unwrap()));
+    }
+
+    #[test]
     fn overlay_keepalive_is_distinct_from_application_datagrams() {
+        assert_eq!(overlay_keepalive_kind(&[0; 12]), None);
         for kind in [OVERLAY_KEEPALIVE_PING, OVERLAY_KEEPALIVE_PONG] {
             let packet = overlay_keepalive(kind);
             assert_eq!(overlay_keepalive_kind(&packet), Some(kind));

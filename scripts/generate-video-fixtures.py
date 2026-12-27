@@ -15,11 +15,14 @@ profiles = [
 ]
 # Exact BT.709 red, green, blue YUV values. Varying colors exercise crop and UV
 # coordinates; a uniform image would allow incorrect crop math to pass.
-for width, height, suffix in [(192,128,''),(256,144,'-resize')]:
-    colors=[(63,102,240),(173,42,26),(32,240,118)]
-    pixels=b''.join(bytes(colors[min(2,x*3//w)][plane] for x in range(w))*h
-                    for plane,w,h in [(0,width,height),(1,width//2,height//2),(2,width//2,height//2)])
-    for codec, encoder, extra, mux in profiles:
+for codec, encoder, extra, mux in profiles:
+    # NVDEC requires at least 144 pixels in each dimension for HEVC.
+    probe_height = 160 if codec == 'hevc' else 128
+    for width, height, suffix in [(192, probe_height, ''), (256, 144, '-resize')]:
+        colors = [(63, 102, 240), (173, 42, 26), (32, 240, 118)]
+        planes = [(0, width, height), (1, width // 2, height // 2), (2, width // 2, height // 2)]
+        pixels = b''.join(bytes(colors[min(2, x * 3 // w)][plane] for x in range(w)) * h
+                          for plane, w, h in planes)
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pixel_format','yuv420p',
                     '-video_size',f'{width}x{height}', '-color_range','tv','-colorspace','bt709',
                     '-color_primaries','bt709','-color_trc','bt709', '-i','pipe:0', '-frames:v', '1', '-pix_fmt', 'yuv420p',

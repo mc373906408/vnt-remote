@@ -21,12 +21,19 @@ pub(crate) fn resolve_interface(name: Option<&str>) -> anyhow::Result<Option<Res
         return Ok(None);
     };
 
-    let (canonical_name, index) = match getifaddrs::if_nametoindex(name) {
-        Ok(index) => (
+    let named = getifaddrs::if_nametoindex(name).ok().map(|index| {
+        (
             getifaddrs::if_indextoname(index).unwrap_or_else(|_| name.to_owned()),
             index,
-        ),
-        Err(_) => {
+        )
+    });
+    // Windows can parse a friendly name like et_9_83ar as ethernet_9.
+    // Only accept a round trip, otherwise match the full adapter alias below.
+    #[cfg(windows)]
+    let named = named.filter(|(canonical, _)| canonical.eq_ignore_ascii_case(name));
+    let (canonical_name, index) = match named {
+        Some(interface) => interface,
+        None => {
             let interface = getifaddrs::getifaddrs()
                 .context("读取本机网卡列表失败")?
                 .find(|interface| {
@@ -337,6 +344,17 @@ mod tests {
 
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         assert_eq!(resolved.socket_interface.index, interface.index.unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_windows_interface_name_is_rejected() {
+        let interface = getifaddrs::getifaddrs()
+            .unwrap()
+            .find(|interface| interface.index.is_some())
+            .expect("at least one indexed interface");
+        let partial = format!("{}_vnt_nonexistent", interface.name);
+        assert!(resolve_interface(Some(&partial)).is_err());
     }
 
     #[cfg(windows)]

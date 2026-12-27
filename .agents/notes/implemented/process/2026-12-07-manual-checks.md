@@ -14,13 +14,13 @@ Checks 同时监听 `pull_request` 和 `workflow_dispatch`。手动入口复用�
 gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 ```
 
-每次运行以实际 `headSha` 标识待验证代码。手动运行检查、测试和 macOS 便携产物构建，不调用 Release 工作流。自有仓库的结果用于验证同一提交；上游 PR 的检查仍由上游自己的事件与权限控制。
+每次运行以实际 `headSha` 标识待验证代码。手动运行检查、测试和 macOS DMG 构建，不调用 Release 工作流。自有仓库的结果用于验证同一提交；上游 PR 的检查仍由上游自己的事件与权限控制。
 
 ## 关联笔记审计
 
 - [Windows SDK 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)、[SVT 原生构建历史快照](../../archived/bug-fix/2026-12-07-svt-release-build.md)：部分重叠，保留各自构建失败证据；SVT 的当前移除边界见[AV1 软件编码移除](../simplification/2026-12-12-remove-av1-software-encoder.md)。本篇只持有 Checks 的触发与结果归属。
 - [原生后端](../../proposed/architecture/2026-12-05-native-metal-cleanup.md)：部分重叠，继续持有硬件测试与普通 CI 的边界；增加触发方式不增加设备验收范围。
-- [macOS DMG 打包](2026-12-09-macos-dmg.md)记录 macOS 任务收集的 DMG 和 ZIP 附件。
+- [macOS DMG 打包](2026-12-09-macos-dmg.md)记录 macOS DMG 封装流程；当前 Release 附件集合见[Release 仅发布安装包和 DMG](2026-12-22-release-installers-only.md)。
 - 其余活跃笔记持有运行时行为，没有相同触发策略；没有相关 rejected 或 archived 记录。
 
 ## Alternatives considered

@@ -1,7 +1,7 @@
 //! One bounded wire budget for every media producer of a connection.
 use crate::datagram::Datagram;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::SocketAddr,
     sync::{
@@ -44,21 +44,62 @@ pub struct RedundancyBudget {
     rtx: u64,
 }
 impl RedundancyBudget {
+    fn counter(&mut self, class: Class) -> &mut u64 {
+        match class {
+            Class::Fec => &mut self.fec,
+            Class::Rtx => &mut self.rtx,
+            Class::Video | Class::Audio => &mut self.original,
+            Class::Signal => unreachable!("completion markers never fund redundancy"),
+        }
+    }
+
     pub fn admit(&mut self, class: Class, bytes: usize) -> bool {
         let b = bytes as u64;
-        if class.redundant()
-            && ((self.fec + self.rtx + b) * 10 > self.original * 3
-                || (class == Class::Rtx && (self.rtx + b) * 10 > self.original))
+        // FEC may use 50% of original bytes. A fragment NACK still has its
+        // own 10% reserve when the parity lane is at its negotiated ceiling.
+        if (class == Class::Fec && (self.fec + b) * 2 > self.original)
+            || (class == Class::Rtx && (self.rtx + b) * 10 > self.original)
         {
             return false;
         }
-        match class {
-            Class::Fec => self.fec += b,
-            Class::Rtx => self.rtx += b,
-            Class::Video | Class::Audio => self.original += b,
-            Class::Signal => {}
+        if class != Class::Signal {
+            *self.counter(class) += b;
         }
         true
+    }
+}
+
+// A frame may be announced just before a statistics tick and repaired just
+// after it. Age both original and redundant bytes together over the last second.
+#[derive(Default)]
+struct RepairWindow(VecDeque<(Instant, RedundancyBudget)>);
+
+impl RepairWindow {
+    fn expire(&mut self, now: Instant, total: &mut RedundancyBudget) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(1))
+        {
+            let (_, expired) = self.0.pop_front().unwrap();
+            total.original -= expired.original;
+            total.rtx -= expired.rtx;
+            total.fec -= expired.fec;
+        }
+    }
+
+    fn sent(&mut self, now: Instant, class: Class, bytes: usize) {
+        if class == Class::Signal {
+            return;
+        }
+        if self
+            .0
+            .back()
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(10))
+        {
+            self.0.push_back((now, RedundancyBudget::default()));
+        }
+        *self.0.back_mut().unwrap().1.counter(class) += bytes as u64;
     }
 }
 struct Sent {
@@ -107,6 +148,7 @@ struct State {
     rtt_us: u64,
     min_rtt_us: u64,
     redundancy: RedundancyBudget,
+    repair_window: RepairWindow,
     window: Instant,
     wire_bytes: u64,
     video_wire_cost: VideoWireCost,
@@ -127,7 +169,6 @@ struct RedundantSend<'a> {
     connection: &'a Connection,
     class: Class,
     bytes: usize,
-    window: Instant,
     committed: bool,
 }
 impl Drop for RedundantSend<'_> {
@@ -136,14 +177,9 @@ impl Drop for RedundantSend<'_> {
             return;
         }
         let mut s = self.connection.state.lock().unwrap();
-        if s.window == self.window {
-            let counter = if self.class == Class::Fec {
-                &mut s.redundancy.fec
-            } else {
-                &mut s.redundancy.rtx
-            };
-            *counter = counter.saturating_sub(self.bytes as u64);
-        }
+        // Only successful sends enter the expiry queue. A pending reservation
+        // still belongs to the total even when the statistics window rolled.
+        *s.redundancy.counter(self.class) -= self.bytes as u64;
     }
 }
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -262,6 +298,7 @@ impl Connection {
                 rtt_us: 10_000,
                 min_rtt_us: u64::MAX,
                 redundancy: Default::default(),
+                repair_window: Default::default(),
                 window: now,
                 wire_bytes: 0,
                 video_wire_cost: VideoWireCost::default(),
@@ -390,16 +427,21 @@ impl Connection {
         };
         let bytes = payload.len() + transport::HEADER + IP_OVERHEAD;
         let cc = socket.congestion_snapshot(target).await;
-        let window = loop {
-            let (wait, window) = {
+        loop {
+            let wait = {
                 let mut s = self.state.lock().unwrap();
                 let now = tokio::time::Instant::now().into_std();
+                let State {
+                    repair_window,
+                    redundancy,
+                    ..
+                } = &mut *s;
+                repair_window.expire(now, redundancy);
                 s.last_used = now;
                 s.external_cc = cc.is_some();
                 expire_feedback(&mut s, now);
                 if now.saturating_duration_since(s.window) >= Duration::from_secs(1) {
                     log::debug!("media wire: bytes={} FEC={} RTX={} dropped_fec={} dropped_rtx={} estimate_kbps={} rtt_us={} trend_us={:.0}",s.wire_bytes,s.redundancy.fec,s.redundancy.rtx,s.dropped_fec,s.dropped_rtx,s.estimate,s.rtt_us,s.trend_us);
-                    s.redundancy = Default::default();
                     s.window = now;
                     s.wire_bytes = 0;
                     s.video_wire_cost.finish_window();
@@ -445,26 +487,22 @@ impl Connection {
                         return Ok(0);
                     }
                     s.tokens -= bytes as f64;
-                    (None, s.window)
+                    None
                 } else {
-                    (
-                        Some(Duration::from_secs_f64(
-                            (required - s.tokens) / (rate as f64 * 125.0),
-                        )),
-                        s.window,
-                    )
+                    Some(Duration::from_secs_f64(
+                        (required - s.tokens) / (rate as f64 * 125.0),
+                    ))
                 }
             };
             match wait {
                 Some(wait) => tokio::time::sleep(wait.min(Duration::from_millis(20))).await,
-                None => break window,
+                None => break,
             }
-        };
+        }
         let mut reservation = RedundantSend {
             connection: self,
             class,
             bytes,
-            window,
             committed: false,
         };
         let header = {
@@ -495,6 +533,8 @@ impl Connection {
             if !class.redundant() {
                 s.redundancy.admit(class, bytes);
             }
+            s.repair_window
+                .sent(tokio::time::Instant::now().into_std(), class, bytes);
             s.sent.insert(
                 header.id,
                 Sent {
@@ -670,6 +710,27 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn repair_credit_crosses_the_reporting_tick_and_expires_with_the_originals() {
+        let mut window = RepairWindow::default();
+        let mut budget = RedundancyBudget::default();
+        let start = Instant::now();
+        let sent = start + Duration::from_millis(990);
+        assert!(budget.admit(Class::Video, 100_000));
+        window.sent(sent, Class::Video, 100_000);
+        let nack = start + Duration::from_millis(1010);
+        window.expire(nack, &mut budget);
+        assert!(budget.admit(Class::Rtx, 10_000));
+        window.sent(nack, Class::Rtx, 10_000);
+        assert!(!budget.admit(Class::Rtx, 1));
+        window.expire(sent + Duration::from_secs(1), &mut budget);
+        assert_eq!(budget.original, 0);
+        assert_eq!(budget.rtx, 10_000);
+        window.expire(nack + Duration::from_secs(1), &mut budget);
+        assert_eq!(budget.rtx, 0);
+        assert!(!budget.admit(Class::Rtx, 1));
+    }
+
+    #[test]
     fn completion_metadata_never_funds_redundancy() {
         let mut budget = RedundancyBudget::default();
         assert!(budget.admit(Class::Signal, 100_000));
@@ -681,11 +742,11 @@ mod tests {
         assert!(!budget.admit(Class::Rtx, 1));
     }
     #[test]
-    fn rtx_has_independent_ten_percent_gate_and_combined_thirty_percent_limit() {
+    fn rtx_retains_ten_percent_when_fec_uses_half_the_original_bytes() {
         let mut b = RedundancyBudget::default();
         assert!(!b.admit(Class::Rtx, 100));
         assert!(b.admit(Class::Video, 10_000));
-        assert!(b.admit(Class::Fec, 2000));
+        assert!(b.admit(Class::Fec, 5000));
         assert!(b.admit(Class::Rtx, 1000));
         assert!(!b.admit(Class::Rtx, 1));
         assert!(!b.admit(Class::Fec, 1));

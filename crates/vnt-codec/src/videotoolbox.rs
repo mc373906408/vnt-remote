@@ -176,7 +176,7 @@ impl VideoEncoder for VtEncoder {
         }
         // Construct first. Unsupported properties or creation failure leave the
         // current session usable and do not report requested parameters as applied.
-        let mut replacement = vnt_macos::Encoder::configured_format(
+        let mut replacement = vnt_macos::Encoder::configured_picture(
             self.codec == vnt_proto::Codec::Hevc,
             params.full_chroma,
             params.hdr,
@@ -186,6 +186,7 @@ impl VideoEncoder for VtEncoder {
             params.bitrate_kbps,
             params.gop,
             quality as u32,
+            params.atlas_qp,
         )
         .map_err(EncodeError::Reconfigure)?;
         let quality_applied = replacement.capabilities() & 4 != 0;
@@ -216,7 +217,9 @@ impl VideoEncoder for VtEncoder {
         pts_ms: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
-        if bgra.len() != self.params.width as usize * self.params.height as usize * 4 {
+        if self.params.atlas_qp == 0
+            && bgra.len() != self.params.width as usize * self.params.height as usize * 4
+        {
             return Err(EncodeError::Encode("BGRA 尺寸不匹配".into()));
         }
         self.frame(
@@ -226,6 +229,20 @@ impl VideoEncoder for VtEncoder {
             pts_ms,
             out,
         )
+    }
+    fn region_pixels(
+        &mut self,
+        frame: &NativeFrame,
+        crop: [u32; 4],
+        pixels: &mut Vec<u8>,
+    ) -> Result<bool, EncodeError> {
+        let p = &self.params;
+        let samples = p.width as usize * p.height as usize * 3 / if p.full_chroma { 1 } else { 2 };
+        pixels.resize(samples * if p.hdr { 2 } else { 1 }, 0);
+        if !self.encoder.region_pixels(frame, crop, pixels) {
+            return Err(EncodeError::Encode("VideoToolbox 区域平面准备失败".into()));
+        }
+        Ok(true)
     }
     fn encode_native_region(
         &mut self,

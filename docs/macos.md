@@ -5,11 +5,10 @@
 ## 下载与运行
 
 - **DMG 安装版**。打开 `vnt-remote-<version>-macos-arm64.dmg`，将 `vnt-remote.app` 拖入映像内的「应用程序（Applications）」快捷方式，再从应用程序目录打开。
-- **ZIP 免安装版**。解压 `vnt-remote-<version>-macos-arm64-portable.app.zip`，将 `vnt-remote.app` 放在固定目录后打开。
 
 当前使用 ad-hoc 本地签名，未经过 Apple Developer ID 签名或公证。Gatekeeper 可能阻止来自浏览器的下载；确认发布来源后，按系统提供的「仍要打开」流程操作。如果系统没有提供允许入口，不要关闭系统全局安全保护。正式分发可通过 Tauri 的 `APPLE_SIGNING_IDENTITY` 和公证环境变量配置正式证书；本地构建不需要这些凭据。
 
-关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。更新时先退出，再下载新版 DMG 或 ZIP 以替换 `.app`。
+关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。设置页可检查、下载并安装更新，Tauri updater 会验证签名后替换当前 `.app`。Release 同时提供用于自动更新的签名 `.app.tar.gz` 和用于手动安装的 DMG。
 
 ## 首次授权
 
@@ -61,7 +60,7 @@ macOS 被控由当前用户进程提供，不提供开机服务或登录界面�
 npm ci
 python3 scripts/build-video-deps.py
 npm run dev:macos
-npm run build:portable
+npm run build:macos-dmg
 ```
 
 `dev:macos` 构建并打开 `target/debug/bundle/macos/vnt-remote.app`，包含应用标识、权限说明和本地签名，用于测试系统权限；每次修改后重新运行即可。启动前退出旧实例。仅构建不启动可使用 `npm run dev:macos -- --build-only`。
@@ -70,7 +69,7 @@ npm run build:portable
 
 `npm run tauri dev` 仍可用于界面热更新，但它直接运行 `target/debug/vnt-remote`，没有完整的 `.app` 身份；系统可能无法将屏幕录制权限关联到 vnt-remote，权限测试请使用上述应用包。
 
-产物位于 `target/release/bundle/portable/`。构建脚本校验应用签名后，将同一个 `.app` 封装为可拖拽安装的 DMG 和免安装 ZIP。DMG 使用 `hdiutil`，ZIP 使用 `ditto --keepParent --sequesterRsrc` 保留应用结构和元数据。
+DMG 产物位于 `target/release/bundle/dmg/`。构建脚本暂存运行库和许可证，签名并校验 `.app`，再使用 `hdiutil` 生成带「应用程序（Applications）」快捷方式的 DMG。
 
 ## 验证
 

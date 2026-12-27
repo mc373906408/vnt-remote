@@ -1,10 +1,21 @@
 use super::*;
+use std::sync::Mutex;
 use vnt_proto::{control::ControlMessage as Msg, pb};
+
+#[cfg(windows)]
+#[test]
+fn client_socket_can_buffer_a_desktop_keyframe_before_quinn_runs() {
+    let socket = client_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let capacity = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+    assert!(
+        capacity >= vnt_proto::udp::MAX_FRAME_BYTES,
+        "{capacity} bytes"
+    );
+}
 
 struct Harness {
     address: SocketAddr,
     password: Arc<Mutex<String>>,
-    native: Datagram,
     accepted: mpsc::Receiver<Accepted>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -15,15 +26,18 @@ impl Drop for Harness {
 }
 async fn harness(password: &str) -> Harness {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    harness_on(password, socket).await
+}
+
+async fn harness_on(password: &str, socket: tokio::net::UdpSocket) -> Harness {
     let address = socket.local_addr().unwrap();
     let password = Arc::new(Mutex::new(password.to_string()));
     let value = password.clone();
     let initial = password.lock().unwrap().clone();
-    let (mut listener, native) = Listener::new(
+    let mut listener = Listener::new(
         socket,
         initial,
         Arc::new(move || Ok(value.lock().unwrap().clone())),
-        Arc::new(|id, token, peer| id == 7 && token == [1; 16] && peer.ip().is_loopback()),
     )
     .await
     .unwrap();
@@ -38,7 +52,6 @@ async fn harness(password: &str) -> Harness {
     Harness {
         address,
         password,
-        native,
         accepted,
         task,
     }
@@ -136,7 +149,7 @@ fn deterministic_password_keys_and_public_key_pinning() {
 }
 
 #[tokio::test]
-async fn pointer_datagrams_and_reliable_edges_preserve_order_over_quic_and_native_udp() {
+async fn pointer_datagrams_and_reliable_edges_preserve_order_over_quic() {
     let mut h = harness("input-order-test").await;
     let (mut client, media, mut server) = pair(&mut h, 7).await;
     let mut sender = vnt_proto::input::Sender::default();
@@ -192,50 +205,32 @@ async fn pointer_datagrams_and_reliable_edges_preserve_order_over_quic_and_nativ
         }))
     ));
     assert_eq!(ready[2].ev, Some(movement(0.9)));
-    // The shared UDP/QUIC listener must identify type 101 as authenticated
-    // native traffic instead of feeding it into the QUIC handshake parser.
-    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    udp.send_to(&data, h.address).await.unwrap();
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), h.native.recv_from(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&bytes[..n], data.as_slice());
-    let (_, _, p) = vnt_proto::input::decode_datagram(&bytes[..n]).unwrap();
-    assert!(receiver
-        .accept(vnt_proto::input::event(&Msg::ScreenPacket(p)).unwrap())
-        .is_empty());
+}
+
+// Windows may allocate sequential UDP ports inside a TCP exclusion range.
+// Sample independent candidates and keep both sockets bound during setup.
+async fn shared_port() -> (tokio::net::UdpSocket, tokio::net::TcpListener) {
+    for _ in 0..32 {
+        let mut random = [0; 2];
+        getrandom::fill(&mut random).unwrap();
+        let address = ("127.0.0.1", 20000 + u16::from_be_bytes(random) % 30000);
+        let Ok(tcp) = tokio::net::TcpListener::bind(address).await else {
+            continue;
+        };
+        if let Ok(udp) = tokio::net::UdpSocket::bind(address).await {
+            return (udp, tcp);
+        }
+    }
+    panic!("no loopback port available for both TCP and UDP");
 }
 
 #[tokio::test]
-async fn native_udp_quic_and_multiple_same_ip_sessions_share_the_port() {
-    let mut h = harness("test").await;
-    let tcp = tokio::net::TcpListener::bind(h.address).await.unwrap();
+async fn multiple_quic_sessions_on_one_ip_have_separate_media() {
+    let (udp, tcp) = shared_port().await;
+    let mut h = harness_on("test", udp).await;
     let (_client_a, media_a, server_a) = pair(&mut h, 1).await;
     let (_client_b, media_b, server_b) = pair(&mut h, 2).await;
-    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let invalid = vnt_proto::control::encode_udp_bind_frame(7, &[2; 16]);
-    udp.send_to(&invalid, h.address).await.unwrap();
-    udp.send_to(b"invalid QUIC packet", h.address)
-        .await
-        .unwrap();
-    let bind = vnt_proto::control::encode_udp_bind_frame(7, &[1; 16]);
-    udp.send_to(&bind, h.address).await.unwrap();
     let mut buffer = [0; 65536];
-    let (len, peer) = tokio::time::timeout(Duration::from_secs(2), h.native.recv_from(&mut buffer))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(peer, udp.local_addr().unwrap());
-    assert_eq!(&buffer[..len], bind);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), h.native.recv_from(&mut buffer))
-            .await
-            .is_err()
-    );
-    h.native.send_to(b"native response", peer).await.unwrap();
-    let (len, _) = udp.recv_from(&mut buffer).await.unwrap();
-    assert_eq!(&buffer[..len], b"native response");
     for (media, server, byte) in [(&media_a, &server_a, 11), (&media_b, &server_b, 22)] {
         // Oversized audio/FEC envelopes also survive without a reliable media stream.
         let packet = vec![byte; 2000];
@@ -254,6 +249,34 @@ async fn native_udp_quic_and_multiple_same_ip_sessions_share_the_port() {
             .is_err()
     );
     drop(tcp);
+}
+
+#[tokio::test]
+async fn reattaching_control_on_the_same_connection_keeps_media_live() {
+    let mut h = harness("test").await;
+    let (_client, receiver, server) = pair(&mut h, 7).await;
+    let Datagram::Quic(media) = server.media.as_ref() else {
+        panic!("expected QUIC media");
+    };
+    let changes = media.connection.subscribe();
+    // A blocked synchronous watch write cannot be interrupted by Tokio's timer.
+    let (done, completed) = std::sync::mpsc::channel();
+    let same = media.clone();
+    std::thread::spawn(move || {
+        same.replace(&same);
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(2))
+        .expect("control reattachment blocked media");
+    assert!(!changes.has_changed().unwrap());
+    server.media.send_to(b"live", server.peer).await.unwrap();
+    let mut buffer = [0; 16];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..len], b"live");
 }
 
 #[tokio::test]
@@ -521,6 +544,37 @@ async fn matching_public_key_with_forged_handshake_signature_is_rejected() {
         .is_err());
     endpoint.close(0u32.into(), b"test complete");
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn low_encoder_budget_does_not_multiply_quic_fragments() {
+    let mut h = harness("test").await;
+    let (_client, media, server) = pair(&mut h, 7).await;
+    let mut sender = crate::udp::UdpFrameSender::default();
+    let data = vec![42; 3000];
+    let fragments = sender
+        .send_frame(
+            &server.media,
+            server.peer,
+            7,
+            0,
+            true,
+            123,
+            &data,
+            1400,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fragments, 3);
+    let mut receiver = crate::udp::UdpVideoReceiver::from_socket(media, h.address).unwrap();
+    receiver.set_session(7);
+    let frame = tokio::time::timeout(Duration::from_secs(3), receiver.recv_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.data, data);
 }
 
 #[tokio::test]

@@ -16,9 +16,11 @@ Status: implemented
 
 每个屏幕的视频与文件转发使用 `PollSender` 预留有界队列容量，并由容量释放直接唤醒。许可保留在工作会话中，取消一次 `next_event` 不丢失等待；消费媒体前已取得发送额度。控制通道保持优先，一个屏幕阻塞时其他屏幕继续消费；不丢弃已编码的参考帧，不增加队列容量，也不修改 FEC/RTX 的联合预算。
 
-DXGI 使用零超时获取新帧，由既有采集时钟控制频率；没有变化时复用应用持有的不可变纹理，避免每次等待 250ms。`ACCESS_LOST` 只清除当前 duplication 与缓存，并在下一次采集重新创建接口；新接口产生新帧前返回 WouldBlock，不发布失效接口的旧像素。真实桌面变化仍由 Windows DesktopCapture 的前后检查、代次和输入隔离处理；设备移除、显示器不可用等其他错误继续上报，长时间无法恢复仍受既有 watchdog 约束。
+DXGI 按[桌面视频策略](../architecture/2026-12-23-uulan-region-video.md)等待桌面更新，单次等待上限为 16 ms。没有变化时复用应用持有的不可变纹理。`ACCESS_LOST` 只清除当前 duplication 与缓存，并在下一次采集重新创建接口。新接口产生新帧前返回 WouldBlock，不发布失效接口的旧像素。真实桌面变化仍由 Windows DesktopCapture 的前后检查、代次和输入隔离处理。设备移除、显示器不可用等其他错误继续上报，长时间无法恢复仍受既有 watchdog 约束。
 
-QSV 初始化关闭 NalHrdConformance 与 VuiNalHrdParameters；仅调码率时保留已分配缓冲区和 BRC 倍率，Reset 明确请求新序列并在码流内输出 IDR。该关键帧属于当前视频配置，保留编码器、设备和传输 epoch，控制端不因码率变化重建解码器。正数警告不能直接判定失败，必须回读并核对实际码率、输入格式与低延迟参数；本机恢复到 30Mbps 会返回警告 5，但实际码率准确。负数错误或有效参数回读不符时继续采用显式重建回退；尺寸、色度、HDR 等改变仍必须公告新配置。旧版 Intel HEVC 的 CBR 限制可对照 [Media SDK ResetCheck](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/_studio/mfx_lib/encode_hw/hevc/agnostic/base/hevcehw_base_legacy.cpp)；duplication 失效的重建边界见 [AcquireNextFrame](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)。
+QSV 初始化关闭 NalHrdConformance 与 VuiNalHrdParameters。仅调码率时保留已分配缓冲区和 BRC 倍率。H.264 CBR 降码率及 VBR 重配先请求保留参考图像。驱动返回参数不兼容、无效或不支持时，再请求新序列。HEVC CBR 和 H.264 CBR 升档直接请求新序列。码流内的 IDR 属于当前配置，保留编码器、设备和传输 epoch。Reset 返回正数警告时仍回读实际码率、输入格式与低延迟参数。负数错误或有效参数回读不符时先恢复原参数，再走显式重建。尺寸、色度、HDR 改变仍须公告新配置。[Media SDK ResetCheck](https://github.com/Intel-Media-SDK/MediaSDK/blob/master/_studio/mfx_lib/encode_hw/hevc/agnostic/base/hevcehw_base_legacy.cpp) · [AcquireNextFrame](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)
+
+H.264 CBR 降档前，`adjust_avc_cbr_target` 在参数及扩展缓冲区的副本上调用 `MFXVideoENCODE_Query`。仅当返回 `MFX_WRN_INCOMPATIBLE_VIDEO_PARAM`、编码格式、码控与倍率保持一致，且建议的目标和峰值相等、高于请求值并且不超过当前值时，采用驱动给出的下限。有效码率相同就复用当前序列，发生 Reset 后须同时核对修正的目标和峰值。该下限仅约束编码器，[连接预算](../architecture/2026-12-05-uu-network-control.md)仍按网络估计和实际字节计费。
 
 viewport 命令先校验窗口所有权与会话，再将过期 revision/generation 的布局更新视为无副作用的过时工作。前端忽略已经落后于最新目标的异步失败，当前目标的真实错误继续显示。输入命令保持严格代次与 revision 校验，Windows 安全桌面的清屏行为不变；Mac 启动权限策略不受本次改动影响。
 
@@ -34,10 +36,15 @@ viewport 命令先校验窗口所有权与会话，再将过期 revision/generat
 
 - 保持满队列轮询：实现简单且不新增等待状态，但新确定性测试证明，消费端恢复空间后不会唤醒转发；选择注册容量等待，保留原有队列上限。
 - QSV 只保留缓冲区并要求不插入 IDR：可以保持参考链，却在 Intel Iris Plus 655 的 HEVC CBR Reset 返回 -14/-15；选择驱动支持的码流内 IDR，避免整条解码显示链重建。
+- 按请求值精确回读能识别驱动忽略重配的情况。UHD 630 在多个低码率档位返回同一个下限，直接与请求值比较会反复重建。用重配前的独立查询约束允许的修正，避免写死某台设备的下限或接受任意偏差。
 - 每次 DXGI 失效都公告桌面切换：能够统一重建路径，但 DWM/全屏内容变化也会使 duplication 失效，实际桌面没有变化时会产生无谓的暂停；选择在采集层重新打开接口，真正桌面变化仍走隔离与清屏流程。
 - 仅忽略“画面代次已变化”：可以去掉提示，却不能修复采集错误、重配或队列停顿；过时 viewport 处理只负责异步布局竞争。
 
 ## Testing
+
+UHD 630、1080p60、速度档，H.264 从 4,000 降至 872 kbps 曾返回 `Rebuilt`。使用 4,000 kbps 初始化时，对 872、1,372、2,058 kbps 的查询和重配后回读均为 2,148 kbps。恢复至 2,929、4,000 kbps 时，回读与请求一致。以 2,148 kbps 初始化的另一组只分配了 9 KB 缓冲，升档回读仍停在原值，这种情况继续重建。实测数据位于 `target/tail-20261225/verify-01a2ad11/` 的 `floor-red.log` 和 `forecast-after.log`。
+
+运行 `cargo test --locked -p vnt-codec --lib qsv_rate_adaptation -- --ignored --nocapture --test-threads=1` 与 `cargo test --locked -p vnt-render --lib qsv_rate_changes -- --ignored --nocapture --test-threads=1`。两种编码各测试 30,000、8,000、14,000、21,000、30,000、4,000、872、1,372、2,058、2,929、4,000 kbps，每档 30 帧。每种编码保持同一个编码器，330 帧引用和时间戳检查通过。独立硬解测试的 330 帧均由同一个 D3D11VA 解码器完成解码和 GPU 导入。记录为 `floor-codec-final.log` 和 `floor-decode-final.log`。
 
 原始安装版诊断保存为 `target/windows-stream-recovery-20261208/before/service-stream-baseline.log`。其中统计从采集、编码到接收桥，不包括解码或屏幕实际显示，也没有人为注入丢包。
 

@@ -66,7 +66,7 @@ pub fn listen(
     accepted: tokio::sync::mpsc::Sender<(SessionChannel, SocketAddr)>,
 ) {
     tokio::spawn(async move {
-        let listener = SessionListener::scoped(cancel.clone());
+        let listener = SessionListener::application(cancel.clone());
         loop {
             let connection = tokio::select! { _ = cancel.cancelled() => break, result = endpoint.accept() => match result { Ok(Some(connection)) => connection, Ok(None) => break, Err(_) => continue } };
             datagrams.register(connection.clone(), cancel.clone()).await;
@@ -91,11 +91,8 @@ pub fn listen(
     });
 }
 
-pub struct Prepared {
-    pub channel: SessionChannel,
-    pub media: crate::datagram::Datagram,
-    pub peer: SocketAddr,
-}
+pub use crate::QuicMedia as Prepared;
+
 pub async fn prepare(peer: Peer) -> io::Result<Prepared> {
     let address = SocketAddr::from((peer.ip, 29875));
     let media = crate::datagram::Datagram::overlay_peer(peer.datagrams.clone(), address);

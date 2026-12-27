@@ -25,6 +25,7 @@ function makeRepositoryFixture() {
   write('src-tauri/native-runtime/licenses/x265-COPYING.txt', 'x265 license');
   write('src-tauri/licenses/openh264-LICENSE.txt', 'OpenH264 license');
   write('vendor/vnt-core/LICENSE', 'vnt license');
+  write('crates/vnt-regions/LICENSE', 'uulan license');
   write('vendor/opus/COPYING', 'opus license');
   write('vendor/gpui/LICENSE-APACHE', 'GPUI license');
   return root;
@@ -37,6 +38,26 @@ afterEach(() => {
 });
 
 describe('Inno Setup packaging', () => {
+  it('skips the Inno wizard and system reboot only for updater launches', () => {
+    const config = JSON.parse(readFileSync(resolve('src-tauri/tauri.conf.json'), 'utf8'));
+    const windows = config.plugins.updater.windows;
+    // Tauri's passive mode sends the NSIS /P flag. Inno needs /SILENT as well.
+    expect(windows.installMode).toBe('passive');
+    expect(windows.installerArgs).toEqual(
+      expect.arrayContaining(['/SP-', '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART']),
+    );
+    const script = readFileSync(resolve('src-tauri/installer/vnt-remote.iss'), 'utf8');
+    expect(script).toContain("HasCommandLineParam('/R')");
+    expect(script).toContain('Check: ShouldRestartAfterUpdate');
+  });
+
+  it('lets Inno Setup request elevation without relaunching the same installer', () => {
+    const script = readFileSync(resolve('src-tauri/installer/vnt-remote.iss'), 'utf8');
+
+    expect(script).toMatch(/^PrivilegesRequired=admin$/m);
+    expect(script).not.toContain("ExpandConstant('{srcexe}')");
+  });
+
   it('stages the app, service, runtime DLLs, and all license groups', () => {
     const root = makeRepositoryFixture();
     const result = stageInnoPayload({
@@ -66,8 +87,11 @@ describe('Inno Setup packaging', () => {
     expect(readFileSync(join(result.stageDirectory, 'licenses/vnt-core-LICENSE.txt'), 'utf8')).toBe(
       'vnt license',
     );
+    expect(readFileSync(join(result.stageDirectory, 'licenses/uulan-LICENSE.txt'), 'utf8')).toBe(
+      'uulan license',
+    );
     expect(result.installerPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-setup.exe');
-    expect(result.updaterPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-update.exe');
+    expect(result).not.toHaveProperty('updaterPath');
   });
 
   it('requires exactly one generic Tauri bundle marker', () => {

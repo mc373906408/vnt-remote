@@ -6,7 +6,7 @@ int main(int argc,char **argv) {
     if(argc<2 || argc>3)return 2;
     bool full=argc==3 && !std::strcmp(argv[2],"444");
     @autoreleasepool {
-        constexpr unsigned w=192,h=128;
+        constexpr unsigned w=192,h=160;
         CVPixelBufferRef pixel=nullptr;
         NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES,(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
         if(CVPixelBufferCreate(nullptr,w,h,kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,(__bridge CFDictionaryRef)attrs,&pixel))return 3;
@@ -20,7 +20,7 @@ int main(int argc,char **argv) {
                 double levels[]={0,20,100,203,400,1000};
                 luma[x]=uint16_t(lround(pq(levels[x/32])*1023))<<6;
                 uv[x*2]=uv[x*2+1]=512<<6;
-                if(full && y>=96){
+                if(full && y>=h-32){
                     // Single-pixel red/blue alternation detects any chroma subsampling.
                     double r=pq(x%2?0:50),g=pq(0),b=pq(x%2?50:0);
                     double yy=.2627*r+.6780*g+.0593*b;

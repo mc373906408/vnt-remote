@@ -8,13 +8,13 @@ Windows 采集优先 DXGI，WGC/GDI 按能力兜底。BGRA 纹理通过四槽池
 
 编码按适配器选择 NVENC、AMF 或 QSV，失败回退 MF 和同格式软件编码。QSV 使用 VPL Dispatcher。能力探测必须产出真实码流，缓存按 GPU、驱动和后端版本失效。重配结果区分热应用、未变和重建，替代实例失败时保留可用实例，不把不支持的参数报告为已应用。
 
-Windows 使用 FFmpeg D3D11VA、GPUI 的 D3D11 设备和受保护上下文。独立四槽展示池隔离解码参考纹理，复制租约保持到 GPU 完成。窗口化、最大化和全屏均使用同一条 HWND flip-model 路径。GPUI 按刷新提交视频和界面。
+Windows 使用 FFmpeg D3D11VA、GPUI 的 D3D11 设备和受保护上下文。独立四槽展示池隔离解码参考纹理。同设备的硬解展示纹理由解码池按 D3D11 fence 完成值回收，池满时跳过展示候选并维护压缩参考链。解码积压超过 8 帧或 100 ms 时优先保留可解码的最新关键帧及后继。仍缺参考时，解码线程清理旧参考后请求一次关键帧。窗口化、最大化和全屏均使用同一条 HWND flip-model 路径。[展示租约和恢复时序](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)
 
 macOS 使用 ScreenCaptureKit、VideoToolbox 和 Metal，与 Windows 共用 GPUI 窗口和 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧。GPUI 取得 drawable 后选取最新帧，在同一命令缓冲内绘制视频和界面。键鼠和窗口生命周期在 AppKit 主线程处理，后台释放网络和解码任务。早期 Metal 链路的测试见 [2026-12-06 本机验证](macos-validation-20261206.md)。Android 使用原生媒体路径。
 
 ## 网络、画质与输入
 
-连接包序号与发送时间配合默认 50ms 到达反馈。原生 UDP 按到达趋势、丢包和 RTT 调节估计；QUIC/VNT 服从底层拥塞控制并限制应用队列。多屏、音频和冗余共享连接预算，音频保留额度，RTX 上限为原始流量的 10%，FEC+RTX 合计 30%，包头计入发送开销。失败或取消不创造重传额度，只重传能赶上期限的数据，过期参考链请求关键帧。
+连接包序号与发送时间配合默认 50 ms 到达反馈。原生 UDP 按到达趋势、丢包和 RTT 调节估计。直连 QUIC 与 VNT Application QUIC 由底层拥塞控制定速，数据报发送缓冲上限均为 64 KiB。多屏、音频和冗余共享连接预算，音频保留额度。最近一秒原始音视频流量为 RTX 和 FEC 分别提供最多 10% 和 50% 的额度，包头计入发送开销。失败或取消不创造额度。只重传能赶上期限的数据，过期参考链请求关键帧。[纠错和恢复规则](fec.md)
 
 默认流畅优先：优先保持交互帧率，必要时降低编码画质和分辨率。清晰优先保持分辨率，先降帧率。两种模式服从相同预算，采集率、编码提交率和编码配置独立；持续健康 5 秒后逐级恢复。分辨率不超过用户选择，不改变远端物理分辨率。
 
@@ -30,7 +30,7 @@ UI 与 JSON 导出提供阶段 P50/P90/P95/P99、丢弃原因、卡顿次数和�
 
 Windows 全工作区 check、Clippy 全目标无警告，前端 254 项测试、lint、格式和构建通过。采集 34 项、编码 46 项、主机 154 项批量通过；吞吐测试批量运行时基线不足，独立复核通过原阈值（12.5fps / 14fps），未改产品代码。网络、协议、音频、FEC、RTX 和多屏预算已有本机测试，具体范围见关联笔记。
 
-UHD 630 的验证覆盖 QSV H.264/HEVC、D3D11VA/同格式软解、GPU NV12 转换、alpha/XOR 光标、透明 WebView、四槽池、尺寸/代次变化、恢复与反复关闭。QSV 码率变化返回 `Rebuilt { quality_applied: true }`，不声明本机支持热应用。
+UHD 630 的验证覆盖 QSV H.264/HEVC、D3D11VA/同格式软解、GPU NV12 转换、alpha/XOR 光标、透明 WebView、四槽池、尺寸/代次变化、恢复与反复关闭。1080p60 下，QSV H.264 与 HEVC 各跨 11 档码率、330 帧，保持同一编码器与硬解实例。H.264 CBR 降档时按驱动查询结果核对实际下限，传输预算继续使用网络估计。回读不符时显式重建。[重配规则和硬件回归](../.agents/notes/implemented/bug-fix/2026-12-08-windows-stream-recovery.md)
 
 Windows 11、Intel UHD Graphics 630、驱动 31.0.101.2140，1920×1080、60fps 目标、12Mbps，各编码 1200 帧，排除 20 帧预热：
 
@@ -61,6 +61,10 @@ VNT_CAPTURE_BENCH_FRAMES=1200 cargo test -p vnt-render --release capture_vendor_
 
 原始日志和工作区基线保存在 `.cache/uu-low-latency/`。UU 并发状态、停用后测试及设备隔离测试分别记录；不能凭停用前后单次波动推断 UU 是瓶颈原因。
 
-Mac 双机交互及系统生命周期、NVENC/AMF、双显卡、Android 设备、双机网络压力、实际输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性仍待验收。主验收目标是 1080p60、12Mbps、有线 RTT≤5ms 下呈现至少 58fps，采集到提交 P95≤50ms/P99≤80ms，并通过显示时间戳或高速摄影比较输入到显示。虚拟 HID、虚拟显示器、HDR、4:4:4 与麦克风不在本轮范围。
+Windows 有线主验收以 1080p60、12 Mbps、最高 RTT ≤ 5 ms 为基准。预热 3 秒后统计 60 秒，成功呈现的独立采集画面须达到 [59 fps](../.agents/notes/implemented/testing/2026-12-24-1080p59-acceptance-floor.md)。采集到提交、采集到 Present 返回各至少 100 个样本，两组均要求 P95 ≤ 50 ms、P99 ≤ 80 ms。4K 验证原生 3840×2160，逐帧检查降档，报告实际吞吐与时延。公网另记录实际路由、独立帧率、最长间隔和恢复计数。
+
+RTX 4070 的 NVENC 到 Windows D3D11VA 和 Mac M1 Pro 的 VideoToolbox / Metal 均有原尺寸 4K 双机记录。Mac 覆盖 HEVC HDR 4:2:0、HDR 4:4:4 和 SDR 4:4:4。公网 IPv4 直连、QUIC 中继和 TLS/TCP 中继均有 1080p 的 60 秒记录。中继时延随时段波动。[4K 采集与跨机格式](../.agents/notes/implemented/testing/2026-12-18-independent-4k-qsv-benchmark.md) · [公网路由与恢复](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)
+
+Mac 完整交互及系统生命周期、AMF、双显卡、Android 设备、双机可控网络损伤、物理输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性仍待验收。物理输入到显示须有对应的显示时间戳或高速摄影证据。
 
 当前决定分别由[媒体](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)、[网络](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)、[输入](../.agents/notes/implemented/feature/2026-12-05-uu-input-cursor.md)和[Metal](../.agents/notes/proposed/architecture/2026-12-05-native-metal-cleanup.md)笔记记录。Metal 笔记保留 proposed，待双机交互、系统生命周期及长期资源验证补齐后再迁移状态。

@@ -434,6 +434,8 @@ fn capture(
     let monitor = crate::Monitor::from_index(selected.index)
         .map_err(|e| CaptureError::Create(e.to_string()))?;
     let mut grabber = crate::open_grabber_for(&monitor, secure)?;
+    #[cfg(windows)]
+    let mut format = crate::CaptureFormat::Sdr;
     let (w, h) = monitor
         .size()
         .map_err(|e| CaptureError::Grab(e.to_string()))?;
@@ -453,9 +455,11 @@ fn capture(
                 ));
             }
         }
+        #[cfg(windows)]
+        format.update(&mut grabber, &monitor, tx, secure)?;
         let captured_at = Instant::now();
         #[cfg(windows)]
-        let native = grabber.next_native_frame();
+        let native = grabber.next_native_frame_wait(pacer.capture_timeout_ms());
         #[cfg(target_os = "macos")]
         let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]
@@ -488,8 +492,21 @@ fn capture(
         bgra.truncate(len);
         #[cfg(target_os = "macos")]
         let source_captured_at = native.as_ref().map_or(captured_at, |f| f.captured_at);
+        #[cfg(target_os = "macos")]
+        let capture_ms = captured_at.elapsed().as_millis() as u32;
         #[cfg(windows)]
-        let source_captured_at = captured_at;
+        let source_captured_at = if grabber.is_dxgi() {
+            let Some(timestamp) = native.as_deref().and_then(|frame| {
+                pacer.dxgi_timestamp(tx, frame, grabber.dxgi_refresh_hz(), captured_at)
+            }) else {
+                continue;
+            };
+            timestamp
+        } else {
+            captured_at
+        };
+        #[cfg(windows)]
+        let capture_ms = source_captured_at.elapsed().as_millis() as u32;
         let frame = buffer.share(CapturedFrame {
             #[cfg(any(windows, target_os = "macos"))]
             native,
@@ -501,10 +518,14 @@ fn capture(
             height,
             bgra,
             pts_ms: start.elapsed().as_millis() as u64,
-            capture_ms: captured_at.elapsed().as_millis() as u32,
+            capture_ms,
         });
         if !desktop.submit(target, &monitors, &selected, frame, tx) {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if grabber.is_dxgi() {
+            continue;
         }
         pace(tx, &mut pacer, captured_at);
     }
@@ -620,6 +641,43 @@ mod tests {
             capture_ms: 0
         })));
     }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and HDR-capable WGC"]
+    fn named_desktop_tracks_hdr_subscribers_and_returns_to_sdr() {
+        fn wait_for_format(sub: &mut crate::CaptureSubscription, hdr: bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match sub.recv_event(true, Some(Duration::from_millis(100))) {
+                    crate::CaptureEvent::Frame(frame)
+                        if frame.native.as_ref().is_some_and(|f| f.is_hdr() == hdr) =>
+                    {
+                        return
+                    }
+                    crate::CaptureEvent::Closed => panic!("desktop capture closed"),
+                    _ => {}
+                }
+            }
+            panic!("no native desktop frame with HDR={hdr}");
+        }
+
+        let primary = crate::list_monitors()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.primary)
+            .unwrap();
+        let desktop = DesktopCapture::named(primary.index, Some(primary.name), input_name());
+        let source = SharedCapture::switching(desktop);
+        let mut sdr = source.subscribe(30).unwrap();
+        wait_for_format(&mut sdr, false);
+        let mut hdr = source.subscribe(30).unwrap();
+        hdr.set_hdr(true);
+        wait_for_format(&mut hdr, true);
+        wait_for_format(&mut sdr, true);
+        drop(hdr);
+        wait_for_format(&mut sdr, false);
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_backend_reopens_without_ending_subscription() {

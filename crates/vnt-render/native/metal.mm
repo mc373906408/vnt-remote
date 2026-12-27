@@ -41,6 +41,18 @@ fragment float4 video_fragment(Vertex v [[stage_in]], constant Parameters &p [[b
     float yy=y.sample(s,v.uv).r*p.mode.z;
     float2 cc=u.sample(s,v.uv).rg*p.mode.z;
     if(p.mode.x==0) cc.y=z.sample(s,v.uv).r*p.mode.z;
+    if(p.mode.x==4) cc=y.sample(s,v.uv).gb;
+    if(p.hdr.z>0) {
+        uint2 at=uint2(v.position.xy)+uint2(p.cursor.xy);
+        if(p.hdr.z==2) {
+            float2 cb=u.read(uint2(at.x/2, at.y)).rg;
+            cc=float2(cb[at.x & 1], y.read(at+uint2(0,uint(p.hdr.w))).r)*p.mode.z;
+        } else if(p.hdr.z==3) {
+            cc=u.read(at/2).rg*p.mode.z;
+            if(p.mode.x==0) cc.y=z.read(at/2).r*p.mode.z;
+        }
+        return float4(yy,cc,1);
+    }
     yy=(yy-p.color.x)*p.color.y;cc=(cc-p.color.z)*p.color.w;
     float kr=p.mode.y==1?0.299:p.mode.y==2?0.2627:0.2126;
     float kb=p.mode.y==1?0.114:p.mode.y==2?0.0593:0.0722;
@@ -65,12 +77,12 @@ struct MetalImage {
     std::vector<uint8_t> scratch;
 };
 static void upload(MetalDevice &gpu,const VntFrameInfo &f,MetalImage &image) {
-    metal_check(f.width && f.height && (f.format<=5 || f.format==7 || f.format==8) && f.texture_width<=16384 && f.texture_height<=16384 &&
+    metal_check(f.width && f.height && (f.format<=5 || f.format==7 || f.format==8 || f.format==10 || f.format==11) && f.texture_width<=16384 && f.texture_height<=16384 &&
         uint64_t(f.crop_x)+f.width<=f.texture_width && uint64_t(f.crop_y)+f.height<=f.texture_height,"Invalid video geometry");
     bool ten=(f.format==2 || f.format==3 || f.format==7 || f.format==8),pair=f.format==1 || f.format==2 || f.format==4 || f.format==7;
     if(f.hardware) {
         for(int i=0;i<2;++i) {
-            id<MTLTexture> texture=(__bridge id<MTLTexture>)f.textures[i];
+            id<MTLTexture> texture=(__bridge id<MTLTexture>)f.textures[f.format>=10?0:i];
             metal_check(texture && texture.device==gpu.device,"Decoded texture belongs to another device");
             image.planes[i]=texture;
         }
@@ -130,7 +142,7 @@ struct MetalPainter {
         }
         std::copy(value->rect,value->rect+4,cursor_rect);
     }
-    void draw(id<MTLCommandBuffer> command,id<MTLTexture> target,const VntFrameInfo *f,const VntViewport &v,bool upload_frame=true) {
+    void draw(id<MTLCommandBuffer> command,id<MTLTexture> target,const VntFrameInfo *f,const VntViewport &v,bool upload_frame=true,unsigned canvas=0) {
         auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture=target;
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;
@@ -143,13 +155,20 @@ struct MetalPainter {
             size_t w=std::min(v.width,v.window_width>v.x?v.window_width-v.x:0),h=std::min(v.height,v.window_height>v.y?v.window_height-v.y:0);
             if(f && w && h) {
                 if(upload_frame) upload(*gpu,*f,image);
-                bool ten=(f->format==2 || f->format==3 || f->format==7 || f->format==8),pair=f->format==1 || f->format==2 || f->format==4 || f->format==7;
+                bool ten=(f->format==2 || f->format==3 || f->format==7 || f->format==8 || f->format==11),pair=f->format==1 || f->format==2 || f->format==4 || f->format==7 || f->format>=10;
                 float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
                 float params[20]={float(f->crop_x)/f->texture_width,float(f->crop_y)/f->texture_height,
                     float(f->width)/f->texture_width,float(f->height)/f->texture_height,
                     f->full_range?0.f:16.f*unit/max,f->full_range?1.f:max/(219.f*unit),128.f*unit/max,f->full_range?1.f:max/(224.f*unit),
                     pair?1.f:0.f,float(f->matrix),(f->format==2 || f->format==7)?65535.f/(1023.f*64.f):(f->format==3 || f->format==8)?65535.f/1023.f:1.f,float(f->transfer),0.f,0.f,0.f,0.f,float(linear_output),float(hdr_display),0.f,0.f};
                 std::copy(cursor_rect,cursor_rect+4,params+12);
+                if(f->format>=10) params[8]=4.f;
+                if(canvas) {
+                    params[12]=float(f->crop_x);
+                    params[13]=float(f->crop_y);
+                    params[18]=float(canvas);
+                    params[19]=float(f->height);
+                }
                 [encoder setRenderPipelineState:pipeline];
                 MTLViewport viewport={double(v.x),double(v.y),double(w),double(h),0,1};
                 [encoder setViewport:viewport];
@@ -166,6 +185,8 @@ struct MetalPainter {
         [encoder endEncoding];
     }
 };
+#include "canvas_metal.hpp"
+
 struct MetalCompletion {std::mutex mutex;uint64_t sequence=0;double milliseconds=-1;};
 struct MetalDisplay {
     MetalHandle gpu;

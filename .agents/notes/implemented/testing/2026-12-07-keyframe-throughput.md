@@ -24,6 +24,8 @@ Mac 真桌面与 uulan 的独占性能采样及编码器重建回归见[主机�
 
 服务在创建采集源前建立单调时钟原点，沿用[媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)的非零、阶段顺序及时间语义约束。独立测试不依赖其他用例为进程预热时钟。
 
+非 Windows 端的 `now_us()` 将相对原点经过的微秒数限制在 1 到 u64::MAX。协议以零表示时间戳缺失，主控冷启动时的第一个时钟请求也需要有效时间。只在服务端预热时钟无法覆盖单独启动的主控。Windows 继续使用与 DXGI 同源的 QPC。[连接级反馈](../architecture/2026-12-05-uu-network-control.md)依赖这个时钟。
+
 ## 关联笔记审计
 
 - [媒体链路](../architecture/2026-12-05-uu-media-pipeline.md)：部分重叠，持有软件编码及计时语义，原有吞吐失败和复核均保留；本篇补充 CI 的资源隔离与冷进程验证，互链。
@@ -42,6 +44,8 @@ Mac 真桌面与 uulan 的独占性能采样及编码器重建回归见[主机�
 同一测试在本机独立进程启动，修复前首帧封包解码为空并报 `video session ended`；提前初始化时钟后，基线 30 fps、重复关键帧期间 29 fps，通过原有断言。失败、诊断和通过日志保存在 `target/fork-checks-20261207/throughput-*`。临时诊断代码不进入提交。
 
 本机基准记录对应独立进程和当时的机器负载。后续 CI 采用功能回归覆盖关键帧及数据报路径，具体范围见本篇开头的链接。
+
+2026-12-26，M1 Pro 主控冷启动后首个 `ClockSync.client_sent_us` 为 0，Windows 随即关闭控制流，Mac 收到 0 张画面。用例 `first_clock_sync_at_process_start_survives_wire_validation` 在零时刻构造请求并通过控制消息的实际编解码校验，另查 999 ns 和普通微秒值。恢复未插桩的传输代码后，冷启动的 Mac 经 QUIC 接收 1,411 张 4K 整帧，稳态统计见 [4K 实测](2026-12-18-independent-4k-qsv-benchmark.md)。前后记录位于 `target/tail-20261225/verify-01a2ad11/mac-m1pro/` 的 `irisclock.log`、`viewfixed.log` 和 `irisvpn.json`。
 
 ## Consequences
 

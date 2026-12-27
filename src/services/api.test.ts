@@ -15,7 +15,6 @@ const connection: ConnectionParams = {
   codecs: ['hevc', 'h264'],
   fps: 30,
   bitrateKbps: 8000,
-  transport: 'hybrid',
   resolutionMode: 'none',
   targetWidth: 0,
   targetHeight: 0,
@@ -26,7 +25,6 @@ const connection: ConnectionParams = {
 it('passes the selected device, video, and input options to the native window', async () => {
   const params: ConnectionParams = {
     ...connection,
-    transport: 'vnt',
     serverConfigId: 'server',
     serverNodeId: 'peer',
     serverNetworkCode: 'group',
@@ -39,7 +37,6 @@ it('passes the selected device, video, and input options to the native window', 
     clipboardEnabled: true,
     showWallpaper: true,
     dragFullWindows: false,
-    fecEnabled: true,
     resolutionMode: 'scale',
     targetWidth: 1920,
     targetHeight: 1080,

@@ -281,7 +281,7 @@ impl ScreenGrabber {
             // Transfer the unique Close obligation into the copy slot.
             let frame = unsafe { std::ptr::read(&guard.0) };
             self.native
-                .copy(&self.device, &self.context, &texture, Some(frame))
+                .copy(&self.device, &self.context, &texture, Some(frame), None, 0)
         } else {
             self.native.latest()
         }

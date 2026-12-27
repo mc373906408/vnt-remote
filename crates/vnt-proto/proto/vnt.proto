@@ -1,4 +1,4 @@
-// vnt-remote 控制协议（TCP 通道 + 会话协商）
+// vnt-remote 控制协议（QUIC reliable stream + DATAGRAM 会话协商）
 // 帧格式: [u8 msg_type][u32 len_be][protobuf payload]
 syntax = "proto3";
 
@@ -36,6 +36,11 @@ message VideoDependencies {
   bool unknown = 5;
   FrameTiming timing = 6;
   bool cursor_embedded = 7;
+  // True when data is a UHR2/UHR3 canvas update rather than a complete picture.
+  bool region = 8;
+  // The primary canvas/reference frame for a region update. Zero means no
+  // base is required (independent full picture).
+  uint64 base_frame_id = 9;
 }
 
 // Monotonic microseconds in the capture host's clock domain. These are stage
@@ -104,7 +109,7 @@ message ClientInfo {
   string name = 1;
 }
 
-// C→S 连接握手（TCP）
+// C→S 连接握手（QUIC reliable stream）
 enum ResolutionMode {
   RESOLUTION_NONE = 0;
   RESOLUTION_SCALE = 1;
@@ -154,6 +159,8 @@ message Hello {
   uint32 fps = 5; // Controller requested frame rate
   uint32 bitrate_kbps = 6; // Controller target: whole Mbps, 1000..500000 kbps
   bool audio_enabled = 7; // 固定于本次连接，不支持运行时切换
+  // Region-video capabilities. Bits are defined by vnt-proto::VIDEO_CAP_*.
+  uint32 video_capabilities = 27;
 }
 
 enum MouseMode { MOUSE_ABSOLUTE = 0; MOUSE_RELATIVE = 1; }
@@ -211,6 +218,8 @@ message Welcome {
   // 被控端「仅共享屏幕」：主控端只能观看。服务端据此忽略输入事件并
   // 禁用剪贴板同步；客户端据此隐藏控制能力（不绑定键鼠、不启剪贴板）。
   bool view_only = 12;
+  // Negotiated region-video capabilities.
+  uint32 video_capabilities = 27;
 }
 
 // Screen-scoped messages preserve the existing codec/input payloads. The inner
@@ -235,6 +244,7 @@ message ScreenInfo {
   bool available = 8;
   string reason = 9;
   uint32 generation = 10;
+  uint32 video_capabilities = 14;
 }
 message ScreenCommand {
   enum Action { SELECT = 0; CLOSE = 1; }
@@ -369,6 +379,7 @@ message StreamReset {
   uint32 height = 2;
   uint32 fps = 3;
   bytes decoder_config = 4;
+  uint32 video_capabilities = 9;
 }
 
 enum MouseButton {

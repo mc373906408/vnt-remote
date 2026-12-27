@@ -37,7 +37,7 @@ struct PlatformDecoder {
     // The pinned FFmpeg recipe requires hardware in VTDecompressionSessionCreate.
     // Do not access FFmpeg's private VTContext or assume hwaccel_context is populated.
     void verify(AVCodecContext *) {}
-    std::shared_ptr<PlatformFrame> import(AVFrame *frame, VntFrameInfo &info) {
+    std::shared_ptr<PlatformFrame> import(AVFrame *frame, VntFrameInfo &info, bool /*required*/) {
         @autoreleasepool {
         auto pixel = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
         const auto format = CVPixelBufferGetPixelFormatType(pixel);

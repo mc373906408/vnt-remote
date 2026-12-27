@@ -257,10 +257,13 @@ impl VideoEncoder for X264Encoder {
             .as_mut()
             .ok_or_else(|| EncodeError::Encode("x264 尚未启动".into()))?;
         let (width, height) = (p.width as usize, p.height as usize);
-        if bgra.len() != width * height * 4 {
+        if p.atlas_qp != 0 {
+            crate::color::atlas_to_i420(bgra, width * height, &mut self.i420)?;
+        } else if bgra.len() != width * height * 4 {
             return Err(EncodeError::Encode("x264 BGRA 帧尺寸不符".into()));
+        } else {
+            crate::color::bgra_to_i420(bgra, width, height, &mut self.i420);
         }
-        crate::color::bgra_to_i420(bgra, width, height, &mut self.i420);
         let frame = Frame {
             pixels: std::mem::take(&mut self.i420),
             force_idr: self.force_idr,

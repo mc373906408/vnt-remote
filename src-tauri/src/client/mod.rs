@@ -190,28 +190,18 @@ impl vnt_client::platform::AudioSender for Sender {
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
+#[path = "../../tests/support/quic_peer.rs"]
+mod quic_peer;
+#[cfg(test)]
 mod tests {
     use super::*;
     use vnt_client::address;
 
     #[test]
-    fn fec_confirmation_must_match_the_request_and_transport() {
-        for transport in [
-            vnt_proto::Transport::Tcp,
-            vnt_proto::Transport::Hybrid,
-            vnt_proto::Transport::Quic,
-            vnt_proto::Transport::Vnt,
-        ] {
-            for enabled in [false, true] {
-                let expected = u32::from(enabled && transport != vnt_proto::Transport::Tcp);
-                for confirmed in [0, 1, 2] {
-                    assert_eq!(
-                        validate_fec(enabled, transport, confirmed).is_ok(),
-                        confirmed == expected
-                    );
-                }
-            }
-        }
+    fn adaptive_recovery_requires_the_negotiated_version() {
+        assert!(validate_fec(0).is_err());
+        assert!(validate_fec(vnt_net::fec::VERSION).is_ok());
+        assert!(validate_fec(vnt_net::fec::VERSION + 1).is_err());
     }
 
     #[test]
@@ -228,7 +218,6 @@ mod tests {
             "colorDepth",
             "showWallpaper",
             "dragFullWindows",
-            "fecEnabled",
             "hardwareCodecs",
         ] {
             let mut incomplete = value.clone();
@@ -240,7 +229,6 @@ mod tests {
         }
         let mut params: ConnectParams = serde_json::from_value(value).unwrap();
         assert!(params.audio_enabled && params.audio_device_id.is_none());
-        assert!(!params.fec_enabled);
         assert!(params.show_wallpaper);
         assert!(!params.drag_full_windows);
         assert_eq!(params.color_depth, 24);
@@ -293,11 +281,11 @@ mod tests {
             (15, 16, false),
             (24, 8, false),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
+            let (address, listener) = quic_peer::listen("test").await;
             let (done, finish) = tokio::sync::oneshot::channel();
             let serving = tokio::spawn(async move {
-                let (mut channel, _listener_task) = accept_managed(listener).await;
+                let (accepted, _listener_task) = quic_peer::accept(listener).await;
+                let mut channel = accepted.channel;
                 let Some(ControlMessage::Hello(hello)) = channel.recv().await.unwrap() else {
                     panic!("missing Hello")
                 };
@@ -321,7 +309,9 @@ mod tests {
                         }],
                         color_depth: applied,
                         host_edition: pb::HostEdition::Portable as i32,
-                        transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+                        transport: pb::Transport::Quic as i32,
+                        fec_version: vnt_net::fec::VERSION,
+                        bind_token: vec![7; 16],
                         proto_ver: vnt_proto::PROTO_VER,
                         session_id: 42,
                         codec: pb::Codec::H264 as i32,
@@ -336,7 +326,7 @@ mod tests {
             });
             let params: ConnectParams = serde_json::from_value(serde_json::json!({"showWallpaper":true,"dragFullWindows":false,"fecEnabled":false,"hardwareCodecs":[],
                 "colorDepth": requested,
-                "transport":"tcp", "host":"127.0.0.1", "port":address.port(),
+                "host":"127.0.0.1", "port":address.port(),
                 "password":"test", "codecs":["h264"], "fps":30, "bitrateKbps":8000,
                 "clipboardEnabled":true, "audioEnabled":false, "audioDeviceId":null,
                 "resolutionMode":"none", "targetWidth":0, "targetHeight":0,
@@ -364,76 +354,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn feedback_keeps_reporting_without_udp_video() {
-        check_feedback_without_video(
-            vnt_proto::Transport::Hybrid,
-            pb::HostEdition::Portable,
-            false,
-        )
-        .await;
+    async fn feedback_keeps_reporting_without_quic_datagrams() {
+        check_feedback_without_video(pb::HostEdition::Portable, false).await;
     }
-    #[tokio::test]
-    async fn feedback_keeps_reporting_without_tcp_video() {
-        check_feedback_without_video(vnt_proto::Transport::Tcp, pb::HostEdition::Portable, false)
-            .await;
-    }
-    async fn accept_managed(
-        listener: tokio::net::TcpListener,
-    ) -> (
-        vnt_net::session::SessionChannel,
-        tokio_util::task::AbortOnDropHandle<()>,
-    ) {
-        let router = vnt_net::session::SessionListener::default();
-        let (stream, peer) = listener.accept().await.unwrap();
-        let channel = router.accept(stream, peer).await.unwrap().unwrap();
-        let task = tokio::spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    next=listener.accept()=>{let (stream,peer)=next.unwrap();let router=router.clone();tasks.spawn(async move {let _=router.accept(stream,peer).await;});},
-                    Some(_)=tasks.join_next(), if !tasks.is_empty()=>{},
-                }
-            }
-        });
-        (channel, tokio_util::task::AbortOnDropHandle::new(task))
-    }
+
     #[tokio::test]
     async fn sas_is_allowed_only_for_installed_controllable_hosts() {
-        check_feedback_without_video(vnt_proto::Transport::Tcp, pb::HostEdition::Installed, false)
-            .await;
-        check_feedback_without_video(vnt_proto::Transport::Tcp, pb::HostEdition::Installed, true)
-            .await;
-        check_feedback_without_video(vnt_proto::Transport::Tcp, pb::HostEdition::Portable, true)
-            .await;
+        check_feedback_without_video(pb::HostEdition::Installed, false).await;
+        check_feedback_without_video(pb::HostEdition::Installed, true).await;
+        check_feedback_without_video(pb::HostEdition::Portable, true).await;
     }
-    async fn check_feedback_without_video(
-        transport: vnt_proto::Transport,
-        edition: pb::HostEdition,
-        view_only: bool,
-    ) {
+
+    async fn check_feedback_without_video(edition: pb::HostEdition, view_only: bool) {
         let sas_allowed = edition == pb::HostEdition::Installed && !view_only;
-        // Windows reserves different ephemeral ranges for TCP and UDP.
-        let mut bound = None;
-        for _ in 0..256 {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            match tokio::net::UdpSocket::bind(address).await {
-                Ok(udp) => {
-                    bound = Some((listener, udp));
-                    break;
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
-                    ) => {}
-                Err(error) => panic!("mock UDP bind: {error}"),
-            }
-        }
-        let (listener, _udp) = bound.expect("available TCP/UDP test port");
-        let address = listener.local_addr().unwrap();
+        let (address, listener) = quic_peer::listen("test").await;
         let server = tokio::spawn(async move {
-            let (mut channel, _listener_task) = accept_managed(listener).await;
+            let (accepted, _listener_task) = quic_peer::accept(listener).await;
+            let mut channel = accepted.channel;
             let Some(ControlMessage::Hello(hello)) = channel.recv().await.unwrap() else {
                 panic!()
             };
@@ -458,14 +395,11 @@ mod tests {
                         ..Default::default()
                     }],
                     host_edition: edition as i32,
-                    transport: transport.to_proto() as i32,
+                    transport: pb::Transport::Quic as i32,
+                    fec_version: vnt_net::fec::VERSION,
                     proto_ver: vnt_proto::PROTO_VER,
                     session_id: 42,
-                    bind_token: if transport != vnt_proto::Transport::Tcp {
-                        vec![7; 16]
-                    } else {
-                        vec![]
-                    },
+                    bind_token: vec![7; 16],
                     codec: pb::Codec::H264.into(),
                     width: 64,
                     height: 48,
@@ -529,13 +463,11 @@ mod tests {
                 color_depth: 24,
                 show_wallpaper: true,
                 drag_full_windows: false,
-                fec_enabled: false,
                 resolution_mode: "none".into(),
                 target_width: 0,
                 target_height: 0,
                 audio_device_id: None,
                 audio_enabled: false,
-                transport,
                 host: "127.0.0.1".into(),
                 port: address.port(),
                 password: "test".into(),
@@ -579,7 +511,7 @@ mod tests {
             }],
             color_depth: 24,
             host_edition: pb::HostEdition::Portable as i32,
-            transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+            transport: pb::Transport::Quic as i32,
             session_id: 1,
             bind_token: vec![1; 16],
             codec: pb::Codec::H264.into(),
@@ -595,20 +527,18 @@ mod tests {
                 system,
                 ..valid.clone()
             };
-            assert!(validate_welcome(&invalid, &codecs, vnt_proto::Transport::Hybrid).is_err());
+            assert!(validate_welcome(&invalid, &codecs, vnt_proto::Transport::Quic).is_err());
         }
-        assert!(validate_welcome(&valid, &codecs, vnt_proto::Transport::Hybrid).is_ok());
-        let tcp = pb::Welcome {
-            video_format: 0,
-            system: vnt_proto::system::local() as i32,
-            host_edition: pb::HostEdition::Portable as i32,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
-            bind_token: vec![],
-            ..valid.clone()
-        };
-        assert!(validate_welcome(&tcp, &codecs, vnt_proto::Transport::Tcp).is_ok());
-        assert!(validate_welcome(&tcp, &codecs, vnt_proto::Transport::Hybrid).is_err());
-        assert!(validate_welcome(&valid, &codecs, vnt_proto::Transport::Tcp).is_err());
+        assert!(validate_welcome(&valid, &codecs, vnt_proto::Transport::Quic).is_ok());
+        for unsupported in [vnt_proto::Transport::Tcp, vnt_proto::Transport::Hybrid] {
+            let other = pb::Welcome {
+                transport: unsupported.to_proto() as i32,
+                ..valid.clone()
+            };
+            assert!(validate_welcome(&other, &codecs, unsupported).is_err());
+            assert!(validate_welcome(&other, &codecs, vnt_proto::Transport::Quic).is_err());
+            assert!(validate_welcome(&valid, &codecs, unsupported).is_err());
+        }
         for host_edition in [0, -1, 3] {
             assert!(validate_welcome(
                 &pb::Welcome {
@@ -618,7 +548,7 @@ mod tests {
                     ..valid.clone()
                 },
                 &codecs,
-                vnt_proto::Transport::Hybrid
+                vnt_proto::Transport::Quic
             )
             .is_err());
         }
@@ -632,7 +562,7 @@ mod tests {
                     ..valid.clone()
                 },
                 &codecs,
-                vnt_proto::Transport::Tcp
+                vnt_proto::Transport::Quic
             )
             .is_err());
         }
@@ -647,7 +577,7 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 session_id: 0,
                 ..valid.clone()
             },
@@ -655,7 +585,7 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 bind_token: vec![],
                 ..valid.clone()
             },
@@ -663,7 +593,7 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 width: u32::MAX,
                 ..valid.clone()
             },
@@ -671,7 +601,7 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 height: 0,
                 ..valid.clone()
             },
@@ -679,7 +609,7 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 fps: 0,
                 ..valid.clone()
             },
@@ -687,12 +617,12 @@ mod tests {
                 video_format: 0,
                 system: vnt_proto::system::local() as i32,
                 host_edition: pb::HostEdition::Portable as i32,
-                transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                transport: pb::Transport::Quic as i32,
                 codec: pb::Codec::Hevc.into(),
                 ..valid.clone()
             },
         ] {
-            assert!(validate_welcome(&invalid, &codecs, vnt_proto::Transport::Hybrid).is_err());
+            assert!(validate_welcome(&invalid, &codecs, vnt_proto::Transport::Quic).is_err());
         }
     }
 
@@ -738,11 +668,11 @@ mod tests {
     }
 
     async fn check_session_end(host: &str) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (addr, listener) = quic_peer::listen("pw").await;
         let (end_tx, end_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut channel, _listener_task) = accept_managed(listener).await;
+            let (accepted, _listener_task) = quic_peer::accept(listener).await;
+            let mut channel = accepted.channel;
             let Some(ControlMessage::Hello(hello)) = channel.recv().await.unwrap() else {
                 panic!("expected Hello");
             };
@@ -761,7 +691,7 @@ mod tests {
                     system: vnt_proto::system::local() as i32,
                     color_depth: 24,
                     capabilities: vnt_proto::platform_capabilities(),
-                    fec_version: 0,
+                    fec_version: vnt_net::fec::VERSION,
                     screens: vec![pb::ScreenInfo {
                         stream_id: 1,
                         generation: 1,
@@ -778,7 +708,7 @@ mod tests {
                     resolution_reason: String::new(),
                     session_token: Vec::new(),
                     audio_enabled: false,
-                    transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+                    transport: pb::Transport::Quic as i32,
                     proto_ver: vnt_proto::PROTO_VER,
                     session_id: 42,
                     bind_token: vec![7; 16],
@@ -790,6 +720,7 @@ mod tests {
                     decoder_config: vec![],
                     encoder_name: "test".into(),
                     view_only: false,
+                    video_capabilities: vnt_proto::VIDEO_CAP_ALL_SDR,
                 }))
                 .await
                 .unwrap();
@@ -805,7 +736,7 @@ mod tests {
                 while channel.recv().await.unwrap().is_some() {}
             })
             .await
-            .expect("TCP writer remained alive after SessionEnd");
+            .expect("Control stream remained alive after SessionEnd");
         });
         let sink = Arc::new(RecordingSink::default());
         let (client, info) = connect_split(
@@ -826,13 +757,11 @@ mod tests {
                 color_depth: 24,
                 show_wallpaper: true,
                 drag_full_windows: false,
-                fec_enabled: false,
                 resolution_mode: "none".into(),
                 target_width: 0,
                 target_height: 0,
                 audio_device_id: None,
                 audio_enabled: false,
-                transport: vnt_proto::Transport::Hybrid,
                 host: host.into(),
                 port: addr.port(),
                 password: "pw".into(),
@@ -844,7 +773,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!info.fec_enabled);
+        assert!(info.fec_enabled);
 
         let port = info.ws_port;
         end_tx.send(()).unwrap();

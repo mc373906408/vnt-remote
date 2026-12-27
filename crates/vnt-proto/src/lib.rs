@@ -22,7 +22,7 @@ pub mod udp;
 pub mod validation;
 
 /// Input sequencing and datagram movement; both peers must use this version.
-pub const PROTO_VER: u32 = 4;
+pub const PROTO_VER: u32 = 5;
 
 /// 默认端口（TCP 与 UDP 各监听一份）。
 pub const DEFAULT_PORT: u16 = 29875;
@@ -111,6 +111,18 @@ pub const CAP_IMAGE: u32 = 2;
 pub const CAP_FILES: u32 = 4;
 pub const CAP_RESOLUTION: u32 = 8;
 pub const CAP_CURSOR: u32 = 16;
+
+/// Region-video capability bits shared by Hello/Welcome/ScreenInfo/StreamReset.
+// Keep the stable uulan capability numbers on the wire; bits 6..8 are reserved
+// for layouts that were never released.
+pub const VIDEO_CAP_REGIONS: u32 = 8;
+pub const VIDEO_CAP_TIERS: u32 = 16;
+pub const VIDEO_CAP_DUAL_ATLAS: u32 = 32;
+pub const VIDEO_CAP_444: u32 = 1 << 9;
+pub const VIDEO_CAP_HDR: u32 = 1 << 11;
+pub const VIDEO_CAP_UHR3: u32 = VIDEO_CAP_DUAL_ATLAS;
+pub const VIDEO_CAP_ALL_SDR: u32 =
+    VIDEO_CAP_REGIONS | VIDEO_CAP_TIERS | VIDEO_CAP_DUAL_ATLAS | VIDEO_CAP_444;
 pub fn platform_capabilities() -> u32 {
     CAP_TEXT
         | CAP_CURSOR

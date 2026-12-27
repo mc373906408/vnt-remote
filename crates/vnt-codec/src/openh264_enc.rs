@@ -102,10 +102,13 @@ impl VideoEncoder for OpenH264Encoder {
         // BGRA → I420 直转（复用缓冲），避免额外的整帧
         // 色度重排与一次逐帧分配
         let (w, h) = (p.width as usize, p.height as usize);
-        if bgra.len() != w * h * 4 {
+        if p.atlas_qp != 0 {
+            color::atlas_to_i420(bgra, w * h, &mut self.i420)?;
+        } else if bgra.len() != w * h * 4 {
             return Err(EncodeError::Encode("BGRA 尺寸不符".into()));
+        } else {
+            color::bgra_to_i420(bgra, w, h, &mut self.i420);
         }
-        color::bgra_to_i420(bgra, w, h, &mut self.i420);
         // 以切片视图喂给编码器（YUVSlices 借用，零拷贝）
         let y_size = w * h;
         let uv_size = (h / 2) * (w / 2);

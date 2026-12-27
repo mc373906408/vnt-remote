@@ -102,6 +102,7 @@ pub(crate) fn record(
     t: &DecodedTrace,
     acquired: u64,
     submitted: u64,
+    window_wait: Option<crate::gpu::WindowWait>,
 ) {
     use std::{
         io::Write,
@@ -157,6 +158,7 @@ pub(crate) fn record(
             "packetSentUs":t.frame.packet_sent_us,"packetReceivedUs":t.frame.packet_received_us,
             "assembledUs":t.frame.assembled_us,"decodeStartedUs":t.decode_started_us,
             "decodedUs":t.decoded_us,"acquiredUs":acquired,"submittedUs":submitted,
+            "windowWaitUs":window_wait.as_ref().map(|w| w.total_us),"windowWait":window_wait,
             "actualDisplayUs":null,"clock":t.frame.clock});
         if sender.try_send(value.to_string()).is_err() {
             TRACE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

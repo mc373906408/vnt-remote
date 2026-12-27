@@ -22,7 +22,7 @@ use vnt_proto::udp::{
 const MAX_PACKET: usize = FRAG_HEADER_LEN + DEFAULT_MTU + 8 + vnt_proto::transport::HEADER;
 // Routed video follows the base header with u32 stream_id + u32 generation.
 // Bit one belongs to audio; bit two identifies this eight-byte extension.
-const FLAG_SCREEN: u8 = 0x04;
+pub(crate) const FLAG_SCREEN: u8 = 0x04;
 
 /// 内核 UDP socket 缓冲（收/发同值）：一整帧上限 + 全部分片协议头的余量。
 /// 即使启用限时重传，缓冲仍至少要容得下一次完整的
@@ -220,8 +220,6 @@ impl UdpFrameSender {
         route: Option<(u32, u32)>,
         metadata: Option<&vnt_proto::pb::VideoDependencies>,
     ) -> io::Result<usize> {
-        // Keep inter-burst gaps below the receiver's 20 ms quiet deadline, even
-        // at low adaptive bitrates. Shrink fragments when one MTU takes >4 ms.
         let peak_kbps = peak_kbps.max(100);
         let wire_ceiling = self.wire_ceiling_kbps.unwrap_or(peak_kbps);
         self.connection = Some(crate::transport::connection(
@@ -230,7 +228,6 @@ impl UdpFrameSender {
             session_id,
             wire_ceiling,
         )?);
-        let wire_budget = (peak_kbps as usize / 2).max(127); // four ms of link bytes
         let minimum_mtu = data.len().div_ceil(vnt_proto::udp::MAX_FRAGS).max(64);
         let mtu = mtu
             .min(
@@ -238,12 +235,18 @@ impl UdpFrameSender {
                     .packet_limit()
                     .saturating_sub(FRAG_HEADER_LEN + 8 + vnt_proto::transport::HEADER),
             )
-            .clamp(64, DEFAULT_MTU)
-            .min(
-                wire_budget
-                    .saturating_sub(FRAG_HEADER_LEN + 48 + vnt_proto::transport::HEADER)
-                    .max(minimum_mtu),
-            );
+            .clamp(64, DEFAULT_MTU);
+        // Only the local token bucket needs sub-4 ms bursts to keep a partial
+        // frame alive. QUIC paces its own packets. Splitting those into 64-byte
+        // fragments at low rates repeats the timing and FEC headers per slice.
+        let mtu = if matches!(socket, UdpSocket::Udp(_) | UdpSocket::Proxy { .. }) {
+            let wire_budget = (peak_kbps as usize / 2).max(127);
+            let payload =
+                wire_budget.saturating_sub(FRAG_HEADER_LEN + 48 + vnt_proto::transport::HEADER);
+            mtu.min(payload.max(minimum_mtu))
+        } else {
+            mtu
+        };
         let mtu = if self.fec.is_some() {
             mtu.saturating_sub(crate::fec::OVERHEAD).max(minimum_mtu)
         } else {
@@ -522,8 +525,18 @@ impl UdpVideoReceiver {
     }
     fn recovery_tick(&mut self) {
         let now = std::time::Instant::now();
-        self.recovery.advance(now);
         if let Some(tx) = &self.recovery_tx {
+            // Admit requests for broken chains before optional telemetry. If
+            // the queue is full, the next tick can retry without a cooldown.
+            self.recovery.try_send_idrs(now, |route, _| {
+                let msg = vnt_proto::control::ControlMessage::RequestKeyframe;
+                let msg = if route.stream == 0 {
+                    msg
+                } else {
+                    vnt_proto::screen::wrap(route.stream, route.generation, msg)
+                };
+                tx.try_send(msg).is_ok()
+            });
             if let Some(report) = self.arrivals.report(now) {
                 let _ = tx.try_send(vnt_proto::control::ControlMessage::TransportFeedback(
                     report,
@@ -532,20 +545,8 @@ impl UdpVideoReceiver {
             for nack in self.recovery.nacks(now) {
                 let _ = tx.try_send(vnt_proto::control::ControlMessage::VideoNack(nack));
             }
-            for (route, reason) in self.recovery.idrs(now) {
-                log::info!(
-                    "UDP reference chain unavailable: stream={} generation={} reason={reason:?}",
-                    route.stream,
-                    route.generation
-                );
-                let msg = vnt_proto::control::ControlMessage::RequestKeyframe;
-                let msg = if route.stream == 0 {
-                    msg
-                } else {
-                    vnt_proto::screen::wrap(route.stream, route.generation, msg)
-                };
-                let _ = tx.try_send(msg);
-            }
+        } else {
+            self.recovery.advance(now);
         }
         let stats = self.recovery.stats(0);
         self.stats.lost_frames = self.stats.lost_frames.max(stats.lost_frames as u32);
@@ -754,10 +755,11 @@ impl UdpVideoReceiver {
                 let len = len - vnt_proto::transport::HEADER;
                 if len > 10 && self.buf[10] & crate::fec::FLAG != 0 {
                     if let Some(fec) = &mut self.fec {
-                        let decoded = fec.push(
+                        let decoded = fec.push_with_recovery(
                             &self.buf[..len],
                             self.reassembler.session_id(),
                             std::time::Instant::now(),
+                            Some(&self.recovery),
                         );
                         // Only the systematic shard was sent at this stamp.
                         // Parity recovery must not fabricate a network latency.
@@ -936,6 +938,52 @@ mod tests {
     }
     use super::*;
     use vnt_proto::udp::fragment_frame;
+
+    #[tokio::test]
+    async fn full_control_queue_does_not_spend_a_screen_recovery_request() {
+        use vnt_proto::{control::ControlMessage, pb::VideoDependencies, recovery::Route};
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut receiver = UdpVideoReceiver::bind(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tx, mut control) = tokio::sync::mpsc::channel(1);
+        tx.try_send(ControlMessage::RequestKeyframe).unwrap();
+        receiver.set_recovery_sender(tx);
+        receiver.recovery.push(
+            Route {
+                stream: 2,
+                generation: 3,
+            },
+            vnt_proto::udp::FragHeader {
+                session_id: 7,
+                frame_seq: 1,
+                frag_idx: 0,
+                frag_count: 1,
+                flags: 0,
+                pts_ms: 1,
+            },
+            VideoDependencies {
+                epoch: 1,
+                frame_id: 1,
+                unknown: true,
+                ..Default::default()
+            },
+            &[1],
+            std::time::Instant::now(),
+        );
+        receiver.recovery_tick();
+        assert_eq!(receiver.recovery_stats(2).idr_requests, 0);
+        assert_eq!(control.try_recv().unwrap(), ControlMessage::RequestKeyframe);
+        receiver.recovery_tick();
+        assert_eq!(
+            control.try_recv().unwrap(),
+            vnt_proto::screen::wrap(2, 3, ControlMessage::RequestKeyframe)
+        );
+        assert_eq!(receiver.recovery_stats(2).idr_requests, 1);
+        receiver.recovery_tick();
+        assert!(control.try_recv().is_err());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn binding_keepalive_uses_the_media_socket_during_streaming_and_idle_and_stops() {

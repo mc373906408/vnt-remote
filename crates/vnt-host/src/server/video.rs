@@ -5,6 +5,47 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(windows, test))]
+pub(super) struct StillSource {
+    content: u64,
+    embedded: bool,
+    since: Instant,
+    refinements: u8,
+}
+
+#[cfg(any(windows, test))]
+impl StillSource {
+    pub fn new(content: u64, embedded: bool, since: Instant) -> Self {
+        Self {
+            content,
+            embedded,
+            since,
+            refinements: 0,
+        }
+    }
+
+    pub fn matches(&self, content: u64, embedded: bool) -> bool {
+        self.content == content && self.embedded == embedded
+    }
+
+    pub fn idle(&self, now: Instant) -> bool {
+        now.duration_since(self.since) >= Duration::from_millis(200)
+    }
+
+    // A static DXGI source can deliver one tick per two 60 Hz periods. Allow
+    // the twelve updates at that cadence, then stop even on slower sources.
+    pub fn take_refinement(&mut self, now: Instant) -> bool {
+        let age = now.duration_since(self.since);
+        if !(Duration::from_millis(32)..Duration::from_millis(450)).contains(&age)
+            || self.refinements >= 12
+        {
+            return false;
+        }
+        self.refinements += 1;
+        true
+    }
+}
+
 /// Every creation path (including desktop recovery and format fallback) must
 /// retain independent output. A VT encoder without a waker becomes synchronous.
 pub(super) fn create_encoder(
@@ -38,6 +79,31 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use vnt_capture::CapturedFrame;
+
+    #[test]
+    fn still_refinement_stops_at_the_frame_or_time_limit() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut held = StillSource::new(7, false, start);
+        assert!(held.matches(7, false));
+        assert!(!held.matches(8, false));
+        assert!(!held.matches(7, true));
+        assert!(!held.take_refinement(at(16)));
+        for i in 0..12 {
+            assert!(held.take_refinement(at(32 + i * 7)));
+        }
+        assert!(!held.take_refinement(at(120)));
+        assert!(!held.idle(at(199)));
+        assert!(held.idle(at(200)));
+        let mut refreshed = StillSource::new(7, false, at(200));
+        for tick in 1..=12 {
+            assert!(refreshed.take_refinement(at(200 + tick * 33)));
+        }
+        assert!(!refreshed.take_refinement(at(629)));
+        let mut slow = StillSource::new(7, false, at(200));
+        assert!(slow.take_refinement(at(649)));
+        assert!(!slow.take_refinement(at(650)));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

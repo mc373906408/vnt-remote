@@ -72,6 +72,11 @@ impl Monitor {
     }
 
     pub fn size(&self) -> io::Result<(u32, u32)> {
+        let mode = self.current_mode()?;
+        Ok((mode.dmPelsWidth, mode.dmPelsHeight))
+    }
+
+    pub(crate) fn current_mode(&self) -> io::Result<DEVMODEW> {
         let name = self.device_name_wide()?;
         unsafe {
             let mut device_mode = DEVMODEW {
@@ -89,7 +94,7 @@ impl Monitor {
                     "EnumDisplaySettingsW failed for the selected monitor",
                 ));
             }
-            Ok((device_mode.dmPelsWidth, device_mode.dmPelsHeight))
+            Ok(device_mode)
         }
     }
     pub fn device_name_wide(&self) -> io::Result<Vec<u16>> {

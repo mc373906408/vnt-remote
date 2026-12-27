@@ -60,7 +60,7 @@ fn hdr_capture_shared_sdr_encoding_and_return_to_sdr() {
         if full && !full_supported {
             continue;
         }
-        let mut params = vnt_codec::EncodeParams::new(192, 128, 144, 2000);
+        let mut params = vnt_codec::EncodeParams::new(192, crate::HEVC_PROBE_HEIGHT, 144, 2000);
         params.hdr = dynamic;
         params.full_chroma = full;
         let mut encoder = vnt_codec::create_encoder(vnt_proto::Codec::Hevc, true).unwrap();
@@ -85,7 +85,7 @@ fn hdr_capture_shared_sdr_encoding_and_return_to_sdr() {
             vnt_codec::dependencies::is_hevc_hdr444(&packets[0].data),
             dynamic && full
         );
-        let mut decoder = Decoder::new("hevc", 192, 128, true, &gpu).unwrap();
+        let mut decoder = Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, true, &gpu).unwrap();
         let mut decoded = decoder.decode(&packets[0].data, 0).unwrap();
         decoded.extend(decoder.flush().unwrap());
         assert_eq!(decoded.len(), 1);

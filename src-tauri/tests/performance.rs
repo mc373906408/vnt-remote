@@ -135,11 +135,9 @@ async fn measure(
                 color_depth: 24,
                 show_wallpaper: true,
                 drag_full_windows: false,
-                fec_enabled: false,
                 host: "127.0.0.1".into(),
                 port: server.port,
                 password: "local-performance-test".into(),
-                transport,
                 codecs: vec!["h264".into()],
                 fps: 30,
                 bitrate_kbps: 8000,
@@ -261,37 +259,27 @@ async fn measure(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an unlocked desktop displaying continuous motion; 130 seconds"]
-async fn desktop_tcp_and_hybrid_keep_comparable_throughput() {
-    let tcp = measure(Transport::Tcp, Arc::default(), 1, false).await;
-    let hybrid = measure(Transport::Hybrid, Arc::default(), 1, false).await;
+async fn desktop_quic_sustains_motion() {
+    let fps = measure(Transport::Quic, Arc::default(), 1, false).await;
     assert!(
-        tcp >= 10.0,
-        "desktop must display continuous motion: TCP {tcp:.2} fps"
-    );
-    assert!(
-        hybrid >= tcp * 0.9,
-        "hybrid {hybrid:.2} fps vs TCP {tcp:.2} fps"
+        fps >= 10.0,
+        "desktop must display continuous motion: {fps:.2} fps"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real capture/encoder lifecycle soak; requires an unlocked desktop"]
 async fn ten_reconnections_release_each_session() {
-    measure(Transport::Hybrid, Arc::default(), 10, true).await;
+    measure(Transport::Quic, Arc::default(), 10, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "4K hardware encoder throughput benchmark; 130 seconds"]
-async fn synthetic_4k_tcp_and_hybrid_keep_comparable_throughput() {
-    let tcp = measure(Transport::Tcp, Arc::default(), 1, true).await;
-    let hybrid = measure(Transport::Hybrid, Arc::default(), 1, true).await;
+async fn synthetic_4k_quic_sustains_motion() {
+    let fps = measure(Transport::Quic, Arc::default(), 1, true).await;
     assert!(
-        tcp >= 10.0,
-        "hardware encoder failed to sustain video: {tcp:.2}"
-    );
-    assert!(
-        hybrid >= tcp * 0.9,
-        "hybrid {hybrid:.2} fps vs TCP {tcp:.2} fps"
+        fps >= 10.0,
+        "hardware encoder failed to sustain video: {fps:.2}"
     );
 }
 
@@ -441,32 +429,6 @@ async fn bench_config(
     warmup_secs: u64,
     duration_secs: u64,
 ) -> BenchOutcome {
-    bench_config_with_fec(
-        codecs,
-        hardware_encode,
-        transport,
-        fps,
-        bitrate_kbps,
-        synthetic,
-        warmup_secs,
-        duration_secs,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn bench_config_with_fec(
-    codecs: Vec<String>,
-    hardware_encode: bool,
-    transport: Transport,
-    fps: u32,
-    bitrate_kbps: u32,
-    synthetic: Option<(u32, u32)>,
-    warmup_secs: u64,
-    duration_secs: u64,
-    fec_enabled: bool,
-) -> BenchOutcome {
     let clipboard = vnt_remote_lib::clipboard::ClipboardService::with_writer(Arc::new(|_, _| {}));
     let cfg = server::ServerConfig {
         region: None,
@@ -546,11 +508,9 @@ async fn bench_config_with_fec(
             color_depth: 24,
             show_wallpaper: true,
             drag_full_windows: false,
-            fec_enabled,
             host: "127.0.0.1".into(),
             port: server.port,
             password: "local-performance-test".into(),
-            transport,
             codecs,
             fps,
             bitrate_kbps,
@@ -828,11 +788,7 @@ async fn local_high_fps_measurement() {
         .map(|s| s.trim().parse().unwrap())
         .collect();
     let codec = std::env::var("LOCAL_FPS_CODEC").unwrap_or_else(|_| "hevc".into());
-    let transport = match std::env::var("LOCAL_FPS_TRANSPORT").as_deref() {
-        Ok("udp") => Transport::Hybrid,
-        Ok("tcp") | Err(_) => Transport::Tcp,
-        Ok(_) => panic!("LOCAL_FPS_TRANSPORT must be tcp or udp"),
-    };
+    let transport = Transport::Quic;
     let receiver = std::env::var("LOCAL_FPS_RECEIVER").unwrap_or_else(|_| "ws".into());
     assert!(matches!(receiver.as_str(), "ws" | "native"));
     let kbps: u32 = std::env::var("LOCAL_FPS_KBPS")
@@ -884,16 +840,15 @@ async fn throughput_matrix() {
         (
             vec!["h264".into()],
             true,
-            Transport::Hybrid,
+            Transport::Quic,
             vec![2000, 4000, 8000, 16000, 32000],
         ),
         (
             vec!["h264".into()],
             false,
-            Transport::Hybrid,
+            Transport::Quic,
             vec![8000, 16000],
         ),
-        (vec!["h264".into()], true, Transport::Tcp, vec![8000, 16000]),
     ];
     let capabilities = vnt_codec::probe_caps();
     for (codec, name, bitrates) in [
@@ -904,7 +859,7 @@ async fn throughput_matrix() {
             .iter()
             .any(|cap| cap.codec == codec && cap.hardware)
         {
-            cases.push((vec![name.into()], true, Transport::Hybrid, bitrates));
+            cases.push((vec![name.into()], true, Transport::Quic, bitrates));
         }
     }
     let mut lines = Vec::new();
@@ -959,11 +914,6 @@ async fn native_hevc_motion_matrix() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(6);
-    let transports = match std::env::var("HEVC_BENCH_TRANSPORT").as_deref() {
-        Ok("tcp") => vec![Transport::Tcp],
-        Ok("hybrid") => vec![Transport::Hybrid],
-        _ => vec![Transport::Tcp, Transport::Hybrid],
-    };
     let path = std::env::var("BENCH_OUT").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -982,61 +932,57 @@ async fn native_hevc_motion_matrix() {
     writeln!(results, "\n=== native HEVC motion; 2 s warmup / {seconds} s sample; capture→encode→real loopback→WebSocket; WebView excluded ===").unwrap();
     let _timer = motion::Timer::new();
     let _motion = motion::Stimulus::new().unwrap();
-    for transport in transports {
-        for &fps in &fps_values {
-            for &kbps in &bitrates {
-                let outcome = bench_config(
-                    vec!["hevc".into()],
-                    true,
-                    transport,
-                    fps,
-                    kbps,
-                    None,
-                    2,
-                    seconds,
-                )
-                .await;
-                assert_eq!(outcome.codec, "hevc");
-                assert!(
-                    outcome.hardware,
-                    "native HEVC comparison requires hardware encoding"
-                );
-                let line = bench_line(&outcome);
-                eprintln!("HEVC_MOTION {line}");
-                writeln!(results, "{line}").unwrap();
-                results.flush().unwrap();
-            }
+    let transport = Transport::Quic;
+    for &fps in &fps_values {
+        for &kbps in &bitrates {
+            let outcome = bench_config(
+                vec!["hevc".into()],
+                true,
+                transport,
+                fps,
+                kbps,
+                None,
+                2,
+                seconds,
+            )
+            .await;
+            assert_eq!(outcome.codec, "hevc");
+            assert!(
+                outcome.hardware,
+                "native HEVC comparison requires hardware encoding"
+            );
+            let line = bench_line(&outcome);
+            eprintln!("HEVC_MOTION {line}");
+            writeln!(results, "{line}").unwrap();
+            results.flush().unwrap();
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "explicit FEC lossless CPU/memory/traffic comparison; about 20 seconds"]
-async fn fec_lossless_comparison() {
-    for enabled in [false, true] {
-        let out = bench_config_with_fec(
-            vec!["h264".into()],
-            true,
-            Transport::Hybrid,
-            30,
-            8000,
-            Some((1280, 720)),
-            2,
-            4,
-            enabled,
-        )
-        .await;
-        eprintln!(
-            "FEC_COMPARE enabled={enabled} cpu_one_core={:.1}% wire={:.3}Mbps {}",
-            out.cpu_percent,
-            out.wire_mbps,
-            bench_line(&out)
-        );
-        assert!(
-            out.bridge_fps >= 27.0,
-            "lossless FEC comparison must sustain 30 fps: {}",
-            out.bridge_fps
-        );
-        assert_eq!(out.loss_permille, Some(0));
-    }
+#[ignore = "explicit adaptive FEC CPU/memory/traffic benchmark"]
+async fn fec_lossless_throughput() {
+    let out = bench_config(
+        vec!["h264".into()],
+        true,
+        Transport::Quic,
+        30,
+        8000,
+        Some((1280, 720)),
+        2,
+        4,
+    )
+    .await;
+    eprintln!(
+        "FEC_COMPARE adaptive cpu_one_core={:.1}% wire={:.3}Mbps {}",
+        out.cpu_percent,
+        out.wire_mbps,
+        bench_line(&out)
+    );
+    assert!(
+        out.bridge_fps >= 27.0,
+        "lossless FEC comparison must sustain 30 fps: {}",
+        out.bridge_fps
+    );
+    assert_eq!(out.loss_permille, Some(0));
 }

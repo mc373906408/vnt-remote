@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn feedback_and_extended_stats_roundtrip() {
-        assert_eq!(crate::PROTO_VER, 4);
+        assert_eq!(crate::PROTO_VER, 5);
         let report = pb::LinkFeedback {
             fec: Vec::new(),
             sequence: 7,
@@ -866,6 +866,7 @@ mod tests {
                 client: Some(pb::ClientInfo {
                     name: "webview".into(),
                 }),
+                video_capabilities: 0,
             }),
             ControlMessage::Welcome(pb::Welcome {
                 encoder_mode: pb::EncoderMode::Hardware as i32,
@@ -893,6 +894,7 @@ mod tests {
                 decoder_config: vec![1, 2, 3, 4],
                 encoder_name: "MF hw".into(),
                 view_only: true,
+                video_capabilities: 0,
             }),
             ControlMessage::InputEvent(pb::InputEvent {
                 order: None,

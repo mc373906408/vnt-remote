@@ -364,7 +364,7 @@ impl ServerLink {
             let endpoint = api
                 .application_endpoint()
                 .ok_or_else(|| anyhow::anyhow!("核心应用通道不可用"))?;
-            let datagrams = Arc::new(OverlayDatagrams::default());
+            let datagrams = Arc::new(OverlayDatagrams::with_routes(api.clone()));
             datagrams.set_local(SocketAddr::from((network.ip, 29875)));
             let scope = cancel.child_token();
             let (accepted, rx) = mpsc::channel(16);

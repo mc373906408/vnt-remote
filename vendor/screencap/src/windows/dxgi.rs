@@ -3,7 +3,7 @@ use crate::windows::monitor::Monitor;
 use crate::Region;
 use std::io;
 use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -12,10 +12,14 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT, Common::DXGI_MODE_ROTATION_IDENTITY,
 };
 
 pub struct ScreenGrabber {
     cursor_embedded:bool,
+    previous_id: Option<u64>,
+    monitor: Monitor,
+    refresh_hz: Option<u32>,
     native: super::native::NativePool,
     duplication: Option<IDXGIOutputDuplication>,
     output: IDXGIOutput1,
@@ -26,6 +30,15 @@ pub struct ScreenGrabber {
 }
 
 impl ScreenGrabber {
+    pub fn refresh_hz(&self) -> Option<u32> {
+        self.refresh_hz
+    }
+
+    fn current_refresh(monitor: &Monitor) -> Option<u32> {
+        let hz = monitor.current_mode().ok()?.dmDisplayFrequency;
+        (hz > 1).then_some(hz)
+    }
+
     pub fn new(monitor: &Monitor) -> io::Result<Self> {
         unsafe {
             // GDI monitor indices are not DXGI output indices, and the selected
@@ -74,6 +87,9 @@ impl ScreenGrabber {
             let duplication = output.DuplicateOutput(&device)?;
             Ok(Self {
                 cursor_embedded:true,
+                previous_id: None,
+                monitor: monitor.clone(),
+                refresh_hz: Self::current_refresh(monitor),
                 duplication: Some(duplication),
                 output,
                 device,
@@ -84,18 +100,27 @@ impl ScreenGrabber {
             })
         }
     }
-    fn next_texture(&mut self) -> io::Result<Option<(ID3D11Texture2D, DxgiFrameGuard, bool)>> {
+    fn next_texture(&mut self, timeout_ms: u32) -> io::Result<Option<(ID3D11Texture2D, DxgiFrameGuard, Option<u64>, i64)>> {
         unsafe {
             if self.duplication.is_none() {
                 self.duplication = Some(self.output.DuplicateOutput(&self.device)?);
+                self.refresh_hz = Self::current_refresh(&self.monitor);
             }
             let duplication = self.duplication.as_ref().unwrap();
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_resource = None;
 
-            if let Err(error) =
-                duplication.AcquireNextFrame(0, &mut frame_info, &mut desktop_resource)
-            {
+            static TRACE_STAGES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::env::var("VNT_DIAGNOSTIC_STAGES").as_deref() == Ok("1")
+            });
+            let started = (*TRACE_STAGES).then(std::time::Instant::now);
+            let acquired = duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource);
+            if let Some(started) = started {
+                eprintln!("DXGI wait_us={} present_qpc={} accumulated={} acquired={}",
+                    started.elapsed().as_micros(), frame_info.LastPresentTime,
+                    frame_info.AccumulatedFrames, acquired.is_ok());
+            }
+            if let Err(error) = acquired {
                 if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(None); // An idle desktop is not a failed capture session.
                 }
@@ -114,32 +139,37 @@ impl ScreenGrabber {
             // DXGI reports whether the pointer is supplied separately. When it
             // is part of the desktop bitmap the controller must not draw it twice.
             if frame_info.LastMouseUpdateTime != 0 {self.cursor_embedded=!frame_info.PointerPosition.Visible.as_bool();}
+            // A pointer-only wake can precede the very first desktop image.
+            // Release it and use the same cache / WouldBlock path as an idle
+            // desktop. Its texture can be black and has no capture timestamp.
+            if frame_info.LastPresentTime == 0 {
+                return Ok(None);
+            }
+            // A failed texture import or a busy pool breaks the delta chain.
+            let previous = self.previous_id.take();
 
             let desktop_resource = desktop_resource
                 .ok_or_else(|| io::Error::other("Failed to acquire desktop resource"))?;
 
             let desktop_texture: ID3D11Texture2D = desktop_resource.cast()?;
-            Ok(Some((desktop_texture, guard, frame_info.LastPresentTime != 0)))
+            Ok(Some((desktop_texture, guard, previous, frame_info.LastPresentTime)))
         }
     }
     fn invalidate_duplication(&mut self) {
         self.duplication = None;
+        self.previous_id = None;
         self.cursor_embedded = true;
         self.native = Default::default();
         self.staging = None;
         self.staging_key = (0, 0, 0);
     }
-    pub fn next_native_frame(&mut self) -> io::Result<std::sync::Arc<super::NativeFrame>> {
+    pub fn next_native_frame(&mut self, timeout_ms: u32) -> io::Result<std::sync::Arc<super::NativeFrame>> {
         self.native.retire();
-        if let Some((texture, _guard, pixels_updated)) = self.next_texture()? {
-            if !pixels_updated {
-                // DXGI also wakes for a separately reported pointer update.
-                if let Ok(previous) = self.native.latest() {
-                    return Ok(previous);
-                }
-            }
-            self.native
-                .copy(&self.device, &self.context, &texture, None)
+        if let Some((texture, guard, previous, present_qpc)) = self.next_texture(timeout_ms)? {
+            let damage = previous.and_then(|id| guard.damage(id));
+            let frame = self.native.copy(&self.device, &self.context, &texture, None, damage, present_qpc)?;
+            self.previous_id = Some(frame.content_id());
+            Ok(frame)
         } else {
             self.native.latest()
         }
@@ -159,7 +189,7 @@ impl Grabber for ScreenGrabber {
         buf: &mut [u8],
         region: Option<Region>,
     ) -> io::Result<(usize, u32, u32)> {
-        if let Some((texture, _guard, _)) = self.next_texture()? {
+        if let Some((texture, _guard, _, _)) = self.next_texture(0)? {
             let (desc, width, height) = self.get_desc(&texture, None)?;
             let key = (width, height, desc.Format.0);
             if self.staging.is_none() || self.staging_key != key {
@@ -178,6 +208,46 @@ impl Grabber for ScreenGrabber {
     }
 }
 struct DxgiFrameGuard(IDXGIOutputDuplication);
+impl DxgiFrameGuard {
+    fn damage(&self, previous_id: u64) -> Option<super::DesktopDamage> {
+        // Keep the metadata bounded. Overflow, rotation and missing damage
+        // all use the ordinary full-picture comparison.
+        let desc = unsafe { self.0.GetDesc() };
+        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+            return None;
+        }
+        let mut dirty = [RECT::default(); 256];
+        let mut moves = [DXGI_OUTDUPL_MOVE_RECT::default(); 128];
+        let (mut dirty_len, mut move_len) = (0, 0);
+        unsafe {
+            self.0.GetFrameDirtyRects(std::mem::size_of_val(&dirty) as u32, dirty.as_mut_ptr(), &mut dirty_len).ok()?;
+            self.0.GetFrameMoveRects(std::mem::size_of_val(&moves) as u32, moves.as_mut_ptr(), &mut move_len).ok()?;
+        }
+        let dirty = dirty.get(..dirty_len as usize / std::mem::size_of::<RECT>())?;
+        let moves = moves.get(..move_len as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())?;
+        let (width, height) = (desc.ModeDesc.Width, desc.ModeDesc.Height);
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for r in dirty.iter().chain(moves.iter().map(|m| &m.DestinationRect)) {
+            if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top
+                || r.right as u32 > width || r.bottom as u32 > height {
+                return None;
+            }
+            left = left.min(r.left as u32);
+            top = top.min(r.top as u32);
+            right = right.max(r.right as u32);
+            bottom = bottom.max(r.bottom as u32);
+        }
+        let motion = moves.iter().max_by_key(|m| {
+            let d = m.DestinationRect;
+            (d.right - d.left) * (d.bottom - d.top)
+        }).map(|m| (m.SourcePoint.x - m.DestinationRect.left, m.SourcePoint.y - m.DestinationRect.top));
+        (right > left && bottom > top).then_some(super::DesktopDamage {
+            previous_id,
+            bounds: [left, top, right, bottom],
+            motion,
+        })
+    }
+}
 impl Drop for DxgiFrameGuard {
     fn drop(&mut self) {
         unsafe {
@@ -194,7 +264,7 @@ mod tests {
     fn frame(grabber: &mut ScreenGrabber) -> Arc<super::super::NativeFrame> {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            match grabber.next_native_frame() {
+            match grabber.next_native_frame(0) {
                 Ok(frame) => return frame,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));

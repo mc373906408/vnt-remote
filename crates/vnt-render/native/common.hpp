@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <string>
 #include <cstdlib>
+#include <chrono>
+#include <thread>
 
 struct VideoFrame {
     AVFrame *av = av_frame_alloc();
@@ -76,6 +78,9 @@ extern "C" void *vnt_decoder_create(const char *name, uint32_t width, uint32_t h
 }
 
 extern "C" void vnt_decoder_destroy(void *decoder) { delete static_cast<VideoDecoder *>(decoder); }
+extern "C" void vnt_decoder_reset(void *decoder) {
+    avcodec_flush_buffers(static_cast<VideoDecoder *>(decoder)->codec);
+}
 extern "C" void vnt_frame_destroy(void *frame) { delete static_cast<VideoFrame *>(frame); }
 
 extern "C" int vnt_decoder_send(void *opaque, const uint8_t *data, size_t size, int64_t pts,
@@ -100,7 +105,7 @@ extern "C" int vnt_decoder_send(void *opaque, const uint8_t *data, size_t size, 
     } catch (const std::exception &e) { error_text(error, capacity, e.what()); return -1; }
 }
 
-extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info,
+extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info, int required,
                                    char *error, size_t capacity) {
     *out = nullptr;
     try {
@@ -129,9 +134,18 @@ extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info,
                        av->colorspace == AVCOL_SPC_BT2020_NCL ? 2 : 0;
         if (av->format == decoder->hardware_format) {
             decoder->gpu->verify(decoder->codec);
-            frame->gpu = decoder->gpu->import(av, *info);
-            // GPU slots can be busy while a display is blocked. Decode reference frames
-            // continue advancing, but this obsolete presentation is dropped.
+            frame->gpu = decoder->gpu->import(av, *info, required != 0);
+            // An atlas or canvas base cannot be skipped after advancing the DPB.
+            // Retain this AVFrame and retry the import outside the device lock.
+            if (!frame->gpu && required) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(32);
+                do {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    frame->gpu = decoder->gpu->import(av, *info, true);
+                } while (!frame->gpu && std::chrono::steady_clock::now() < deadline);
+                if (!frame->gpu) throw std::runtime_error("Canvas GPU copy pool exhausted");
+            }
+            // A standalone video picture can still be superseded.
             if (!frame->gpu) return 2;
             info->hardware = 1;
             // Both native copy pools retain the source until GPU completion;

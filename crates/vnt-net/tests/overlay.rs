@@ -139,9 +139,9 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
     })
     .await
     .unwrap();
-    let host_media = Arc::new(OverlayDatagrams::default());
+    let host_media = Arc::new(OverlayDatagrams::with_routes(b.clone()));
     host_media.set_local("0.0.3.234:29875".parse().unwrap());
-    let client_media = Arc::new(OverlayDatagrams::default());
+    let client_media = Arc::new(OverlayDatagrams::with_routes(a.clone()));
     client_media.set_local("0.0.3.233:29875".parse().unwrap());
     let cancel = CancellationToken::new();
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -170,6 +170,7 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
     })
     .await
     .unwrap();
+    assert!(prepared.media.is_lan(prepared.peer));
     let mut client = prepared.channel;
     client
         .send(&Msg::Hello(pb::Hello {
@@ -177,7 +178,7 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
             color_depth: 24,
             desktop_effects: Some(Default::default()),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: 3,
+            transport: pb::Transport::Quic as i32,
             ..Default::default()
         }))
         .await
@@ -197,7 +198,7 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
     host.send(&Msg::Welcome(pb::Welcome {
         system: vnt_proto::system::local() as i32,
         session_id: 19,
-        transport: 3,
+        transport: pb::Transport::Quic as i32,
         ..Default::default()
     }))
     .await
@@ -216,21 +217,24 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
         .await
         .unwrap();
     let media = Datagram::overlay_peer(host_media.clone(), "0.0.3.233:29875".parse().unwrap());
-    let data = vec![37; 1415];
-    media
-        .send_to(&data, "0.0.3.233:29875".parse().unwrap())
+    assert!(media.is_lan("0.0.3.233:29875".parse().unwrap()));
+    for size in [1100, 1415] {
+        let data = vec![37; size];
+        media
+            .send_to(&data, "0.0.3.233:29875".parse().unwrap())
+            .await
+            .unwrap();
+        let mut buffer = vec![0; 1500];
+        let (len, peer) = tokio::time::timeout(
+            Duration::from_secs(3),
+            prepared.media.recv_from(&mut buffer),
+        )
         .await
+        .unwrap()
         .unwrap();
-    let mut buffer = vec![0; 1500];
-    let (len, peer) = tokio::time::timeout(
-        Duration::from_secs(3),
-        prepared.media.recv_from(&mut buffer),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(peer.ip().to_string(), "0.0.3.234");
-    assert_eq!(&buffer[..len], data);
+        assert_eq!(peer.ip().to_string(), "0.0.3.234");
+        assert_eq!(&buffer[..len], data);
+    }
     let mut file = false;
     let mut control = false;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -271,7 +275,7 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
             color_depth: 24,
             desktop_effects: Some(Default::default()),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: 3,
+            transport: pb::Transport::Quic as i32,
             ..Default::default()
         }))
         .await

@@ -9,11 +9,15 @@ const FRESH: Duration = Duration::from_secs(3);
 const BITRATE_INTERVAL: Duration = Duration::from_secs(1);
 const TIER_INTERVAL: Duration = Duration::from_secs(3);
 const HEALTHY_WINDOW: Duration = Duration::from_secs(5);
+const RESOLUTION_BAD_WINDOW: Duration = Duration::from_secs(8);
+const RESOLUTION_BAD_REQUIRED_MS: u32 = 4_000;
+const RESOLUTION_CHANGE_HOLD: Duration = Duration::from_secs(10);
+const RESOLUTION_HEALTHY_WINDOW: Duration = Duration::from_secs(30);
 #[cfg(any(windows, test))]
 const BUDGET_STALE_AFTER: Duration = Duration::from_secs(5);
 #[cfg(any(windows, test))]
 const BUDGET_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-const SCALES: [u32; 4] = [1000, 833, 667, 500];
+const SCALES: [u32; 3] = [1000, 750, 500];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -87,7 +91,10 @@ pub struct SendCongestion {
     transport_budget: bool,
     fec_ratio: u32,
     scale: usize,
-    speed: bool,
+    source_dimensions: Option<(u32, u32)>,
+    resolution_floor_kbps: u32,
+    resolution_bad_samples: VecDeque<(Instant, u32)>,
+    last_resolution_change: Option<Instant>,
     sequence: u64,
     last_feedback: Option<Instant>,
     latest_feedback: Option<(u32, u32, u32)>,
@@ -124,7 +131,10 @@ impl SendCongestion {
             transport_budget: false,
             fec_ratio: 0,
             scale: 0,
-            speed: false,
+            source_dimensions: None,
+            resolution_floor_kbps: 0,
+            resolution_bad_samples: VecDeque::new(),
+            last_resolution_change: None,
             sequence: 0,
             last_feedback: None,
             latest_feedback: None,
@@ -146,14 +156,24 @@ impl SendCongestion {
         }
     }
     pub fn quality(&self) -> vnt_codec::QualityTier {
-        if self.speed {
-            vnt_codec::QualityTier::Speed
-        } else {
-            vnt_codec::QualityTier::Balanced
-        }
+        // Encoder complexity never changes with network health. Congestion
+        // adaptation adjusts bitrate, frame rate, and resolution independently.
+        vnt_codec::QualityTier::Speed
     }
     pub fn scale_permille(&self) -> u32 {
         SCALES[self.scale]
+    }
+    pub fn set_source_dimensions(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 || self.source_dimensions == Some((width, height)) {
+            return;
+        }
+        self.source_dimensions = Some((width, height));
+        self.resolution_floor_kbps =
+            (u64::from(width) * u64::from(height) * 3 / 2_000).min(u64::from(u32::MAX)) as u32;
+        self.scale = 0;
+        self.resolution_bad_samples.clear();
+        self.last_resolution_change = None;
+        self.healthy_since = None;
     }
     pub fn target(&self) -> Target {
         let mut target = self.target;
@@ -273,6 +293,16 @@ impl SendCongestion {
         self.last_held_frame = Some(now);
     }
     #[cfg(any(windows, test))]
+    pub fn can_refine_still(&self, now: Instant) -> bool {
+        !self.background
+            && self.network_bad_since.is_none()
+            && self.loss_permille(now).unwrap_or_default() == 0
+            && self.applied.kbps <= self.target().kbps
+            && self
+                .last_local_pressure
+                .is_none_or(|last| now.saturating_duration_since(last) > BITRATE_INTERVAL)
+    }
+    #[cfg(any(windows, test))]
     pub fn held_quality_refresh_due(&self, now: Instant) -> bool {
         let target = self.target();
         (target.kbps, target.peak_kbps) != (self.applied.kbps, self.applied.peak_kbps)
@@ -314,6 +344,7 @@ impl SendCongestion {
             self.healthy_since = None;
             self.network_bad_since = None;
             self.bad_streak = 0;
+            self.resolution_bad_samples.clear();
         }
         self.sequence = report.sequence;
         self.last_feedback = Some(now);
@@ -384,19 +415,61 @@ impl SendCongestion {
                 self.healthy_since = None;
             }
         }
+        if total >= 10 {
+            self.record_resolution_pressure(now, report.interval_ms, bad);
+        }
+    }
+    fn resolution_starved(&self) -> bool {
+        self.resolution_floor_kbps > 0
+            && self.target.kbps <= self.resolution_floor_kbps
+            && u64::from(self.target.kbps) * 10 <= u64::from(self.limits.kbps) * 6
+    }
+    fn record_resolution_pressure(&mut self, now: Instant, interval_ms: u32, network_bad: bool) {
+        while self
+            .resolution_bad_samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > RESOLUTION_BAD_WINDOW)
+        {
+            self.resolution_bad_samples.pop_front();
+        }
+        let bad_ms = if network_bad && self.resolution_starved() {
+            interval_ms.clamp(1, 500)
+        } else {
+            0
+        };
+        self.resolution_bad_samples.push_back((now, bad_ms));
+        let total_bad_ms: u32 = self
+            .resolution_bad_samples
+            .iter()
+            .map(|(_, duration)| *duration)
+            .sum();
+        if total_bad_ms < RESOLUTION_BAD_REQUIRED_MS
+            || self.scale + 1 >= SCALES.len()
+            || !elapsed(self.last_resolution_change, now, RESOLUTION_CHANGE_HOLD)
+        {
+            return;
+        }
+        self.scale += 1;
+        self.last_resolution_change = Some(now);
+        self.resolution_bad_samples.clear();
+        self.healthy_since = None;
+        self.last_recovery = None;
+        self.reason = "拥塞持续且码率不足，降低分辨率";
     }
     fn worsen(&mut self, now: Instant, since: Instant, reason: &'static str) {
         if elapsed(self.last_bitrate_change, now, BITRATE_INTERVAL) {
             self.target.kbps = (self.target.kbps * 7 / 10).max(100);
             self.last_bitrate_change = Some(now);
         }
-        if !self.speed {
-            self.speed = true;
+        if self.last_tier_change.is_none() {
             self.last_tier_change = Some(now);
         } else if now.saturating_duration_since(since) >= TIER_INTERVAL
             && elapsed(self.last_tier_change, now, TIER_INTERVAL)
         {
-            if self.scale + 1 < SCALES.len() {
+            if self.source_dimensions.is_none() && self.scale + 1 < SCALES.len() {
+                // Keep the pre-existing generic controller behavior for
+                // callers that do not provide a display size. Production
+                // sessions set dimensions and use the uulan ladder below.
                 self.scale += 1;
             } else {
                 self.target.fps = (self.target.fps * 8 / 10).max(10.min(self.limits.fps));
@@ -433,20 +506,28 @@ impl SendCongestion {
                 .saturating_add((self.target.kbps / 2).max(500))
                 .min(self.limits.kbps)
                 .min(self.budget);
-        } else if self.target.kbps == self.limits.kbps.min(self.budget) && self.scale > 0 {
+        } else if self.target.kbps == self.limits.kbps.min(self.budget)
+            && self.scale > 0
+            && (self.source_dimensions.is_none()
+                || self.healthy_since.is_some_and(|since| {
+                    now.saturating_duration_since(since) >= RESOLUTION_HEALTHY_WINDOW
+                }))
+        {
             self.scale -= 1;
+            self.last_resolution_change = Some(now);
         } else if self.target.kbps == self.limits.kbps.min(self.budget)
             && self.target.fps < self.limits.fps
         {
             self.target.fps = (self.target.fps + 5).min(self.limits.fps);
-        } else if self.target.kbps == self.limits.kbps.min(self.budget) && self.speed {
-            self.speed = false;
         } else {
             return;
         }
         self.last_recovery = Some(now);
-        self.last_tier_change = Some(now);
-        self.reason = "链路持续稳定，逐级恢复";
+        self.reason = if self.scale == 0 {
+            "链路持续稳定，逐级恢复"
+        } else {
+            "链路持续稳定，逐级恢复分辨率"
+        };
     }
 }
 fn elapsed(last: Option<Instant>, now: Instant, duration: Duration) -> bool {
@@ -524,7 +605,7 @@ mod tests {
 
         assert_eq!(c.loss_permille(now), Some(666));
         assert_eq!(c.target().kbps, 8000);
-        assert_eq!(c.quality(), vnt_codec::QualityTier::Balanced);
+        assert_eq!(c.quality(), vnt_codec::QualityTier::Speed);
     }
     #[test]
     fn sustained_loss_with_enough_samples_and_no_frame_gap_still_degrades() {
@@ -628,6 +709,31 @@ mod tests {
         assert!(c.held_quality_refresh_due(now + Duration::from_secs(10)));
         c.applied_successfully(c.target());
         assert!(!c.held_quality_refresh_due(now + Duration::from_secs(10)));
+    }
+    #[test]
+    fn still_refinements_yield_to_network_and_local_pressure() {
+        let now = Instant::now();
+        let mut c = SendCongestion::new(8000, 60);
+        assert!(c.can_refine_still(now));
+        c.set_background(true);
+        assert!(!c.can_refine_still(now));
+        c.set_background(false);
+        c.on_pressure(now);
+        assert!(!c.can_refine_still(now));
+        let later = now + Duration::from_secs(2);
+        assert!(c.can_refine_still(later));
+        c.constrain_budget(
+            pb::TransportEstimate {
+                video_kbps: 4000,
+                video_peak_kbps: 0,
+            },
+            later,
+        );
+        assert!(!c.can_refine_still(later));
+        c.applied_successfully(c.target());
+        assert!(c.can_refine_still(later));
+        c.on_feedback(report(1, 3, Some(20)), later);
+        assert!(!c.can_refine_still(later));
     }
     #[test]
     fn held_idle_feedback_with_loss_still_reduces_target() {
@@ -878,7 +984,6 @@ mod tests {
             now,
         );
         c.scale = 2;
-        c.speed = true;
         c.target.kbps = 8000;
         c.applied_successfully(c.target());
         for second in 0..5 {
@@ -901,5 +1006,63 @@ mod tests {
         }
         assert_eq!(c.scale, 0);
         assert_eq!(c.target().kbps, 8000);
+    }
+
+    #[test]
+    fn starved_link_steps_resolution_down_and_recovers_after_thirty_healthy_seconds() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(12_000, 60);
+        c.set_source_dimensions(1920, 1080);
+        c.target.kbps = 3_000;
+        c.applied_successfully(c.target());
+
+        for sequence in 1..=8 {
+            let mut report = report(sequence, 3, Some(150));
+            report.interval_ms = 500;
+            c.on_feedback(report, start + Duration::from_secs(sequence));
+        }
+        assert_eq!(c.scale_permille(), 750);
+
+        c.target.kbps = 12_000;
+        c.target.fps = 60;
+        c.applied_successfully(c.target());
+        for second in 9..=39 {
+            c.on_feedback(
+                report(second, 0, Some(150)),
+                start + Duration::from_secs(second),
+            );
+            c.tick(start + Duration::from_secs(second));
+        }
+        assert_eq!(c.scale_permille(), 1000);
+    }
+
+    #[test]
+    fn clean_link_keeps_full_resolution() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(12_000, 60);
+        c.set_source_dimensions(1920, 1080);
+        for sequence in 1..=20 {
+            c.on_feedback(
+                report(sequence, 0, Some(150)),
+                start + Duration::from_secs(sequence),
+            );
+            c.tick(start + Duration::from_secs(sequence));
+        }
+        assert_eq!(c.scale_permille(), 1000);
+    }
+
+    #[test]
+    fn short_congestion_does_not_step_resolution() {
+        let start = Instant::now();
+        let mut c = SendCongestion::new(12_000, 60);
+        c.set_source_dimensions(1920, 1080);
+        c.target.kbps = 3_000;
+        c.applied_successfully(c.target());
+        for sequence in 1..=6 {
+            let mut feedback = report(sequence, 3, Some(150));
+            feedback.interval_ms = 500;
+            c.on_feedback(feedback, start + Duration::from_secs(sequence));
+        }
+        assert_eq!(c.scale_permille(), 1000);
     }
 }

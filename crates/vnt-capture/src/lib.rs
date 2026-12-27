@@ -395,6 +395,63 @@ fn open_grabber_for(monitor: &Monitor, secure: bool) -> Result<ScreenGrabber, Ca
     open_windows_grabber(monitor, capture_backends(secure))
 }
 
+// Both fixed monitors and switching desktops share a single native producer.
+// Retry a failed WGC transition only after the HDR demand has gone away.
+#[cfg(windows)]
+enum CaptureFormat {
+    Sdr,
+    Hdr,
+    HdrUnavailable,
+}
+
+#[cfg(windows)]
+impl CaptureFormat {
+    fn open_hdr(monitor: &Monitor) -> Result<ScreenGrabber, CaptureError> {
+        let mut candidate = ScreenGrabber::new_hdr(monitor)
+            .map_err(|error| CaptureError::Create(error.to_string()))?;
+        // A cold WGC pool can miss its first 250 ms wait. Keep the working
+        // SDR source until we have verified a float texture on this monitor.
+        let ready = first_native_frame(Duration::from_secs(1), |wait| {
+            candidate
+                .next_native_frame_wait(wait)
+                .map(|frame| frame.filter(|f| f.is_hdr()))
+        })?;
+        if !ready {
+            return Err(CaptureError::Grab("missing HDR capture texture".into()));
+        }
+        Ok(candidate)
+    }
+
+    fn update(
+        &mut self,
+        grabber: &mut ScreenGrabber,
+        monitor: &Monitor,
+        tx: &CapturePublisher,
+        secure: bool,
+    ) -> Result<(), CaptureError> {
+        let requested = !secure && tx.source().hdr.load(Ordering::Acquire);
+        if !requested {
+            if matches!(self, Self::Hdr) {
+                *grabber = open_grabber_for(monitor, secure)?;
+            }
+            *self = Self::Sdr;
+        } else if matches!(self, Self::Sdr) {
+            match Self::open_hdr(monitor) {
+                Ok(hdr) => {
+                    *grabber = hdr;
+                    *self = Self::Hdr;
+                    log::info!("抓屏后端: Graphics HDR");
+                }
+                Err(error) => {
+                    *self = Self::HdrUnavailable;
+                    log::warn!("HDR capture unavailable, retain SDR capture: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 fn open_windows_grabber(
     monitor: &Monitor,
@@ -404,11 +461,13 @@ fn open_windows_grabber(
         backends,
         |ty| ScreenGrabber::new(monitor, ty).map_err(|e| CaptureError::Create(e.to_string())),
         |grabber| {
-            match grabber.next_native_frame() {
-                Ok(Some(_)) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(CaptureError::Grab(e.to_string())),
-                Ok(None) => {}
+            // DXGI can open successfully and then time out indefinitely. Only
+            // admit it once the pool holds a real desktop image. WGC already
+            // waits up to 250 ms internally. GDI has no native texture path.
+            if first_native_frame(Duration::from_millis(250), |wait_ms| {
+                grabber.next_native_frame_wait(wait_ms)
+            })? {
+                return Ok(());
             }
             let (w, h) = monitor
                 .size()
@@ -416,13 +475,36 @@ fn open_windows_grabber(
             let mut pixels = vec![0; w as usize * h as usize * 4];
             // Some drivers create a source successfully and fail on its first read.
             // Admission and actual capture must apply the same fallback in that case.
-            match grabber.next_frame_region_format(&mut pixels, None, PixelFormat::BGRA) {
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-                Err(e) => Err(CaptureError::Grab(e.to_string())),
-            }
+            grabber
+                .next_frame_region_format(&mut pixels, None, PixelFormat::BGRA)
+                .map(|_| ())
+                .map_err(|e| CaptureError::Grab(e.to_string()))
         },
     )
+}
+
+#[cfg(windows)]
+fn first_native_frame<T>(
+    timeout: Duration,
+    mut read: impl FnMut(u32) -> std::io::Result<Option<T>>,
+) -> Result<bool, CaptureError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = remaining.as_micros().div_ceil(1000).min(16) as u32;
+        match read(wait_ms) {
+            Ok(frame) => return Ok(frame.is_some()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(CaptureError::Grab(format!(
+                        "等待首张桌面画面超时（{} ms）: {e}",
+                        timeout.as_millis()
+                    )));
+                }
+            }
+            Err(e) => return Err(CaptureError::Grab(e.to_string())),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -448,6 +530,9 @@ fn try_capture_backends<T>(
         }) {
             Ok(g) => {
                 log::info!("抓屏后端: {ty:?}");
+                if !failures.is_empty() {
+                    log::warn!("已切换至 {ty:?}，此前采集失败: {}", failures.join("; "));
+                }
                 return Ok(g);
             }
             Err(e) => failures.push(format!("{ty:?}: {e}")),
@@ -462,6 +547,47 @@ fn try_capture_backends<T>(
 #[cfg(all(test, windows))]
 mod backend_tests {
     use super::*;
+
+    #[test]
+    fn pointer_only_wakeup_waits_for_the_first_desktop_image() {
+        let mut reads = 0;
+        let ready = first_native_frame(Duration::from_millis(250), |wait_ms| {
+            assert!(wait_ms <= 16);
+            reads += 1;
+            if reads == 1 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            Ok(Some(()))
+        })
+        .unwrap();
+        assert!(ready);
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn open_but_frameless_dxgi_falls_back_to_a_readable_backend() {
+        for secure in [false, true] {
+            let selected = try_capture_backends(capture_backends(secure), Ok, |ty| {
+                let native = first_native_frame(Duration::ZERO, |_| match ty {
+                    CaptureType::Dxgi => Err(std::io::ErrorKind::WouldBlock.into()),
+                    CaptureType::Graphics => Ok(Some(())),
+                    CaptureType::Gdi => Ok(None),
+                    CaptureType::Compatible => unreachable!(),
+                })?;
+                assert_eq!(native, *ty == CaptureType::Graphics);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                selected,
+                if secure {
+                    CaptureType::Gdi
+                } else {
+                    CaptureType::Graphics
+                }
+            );
+        }
+    }
 
     #[test]
     fn secure_desktop_uses_gdi_when_dxgi_cannot_read_a_frame() {
@@ -638,10 +764,10 @@ fn capture_loop(
         .map_err(e2s)
         .map_err(CaptureError::Create)?;
     let mut grabber = open_grabber(&monitor)?;
-    // 只保留一个可复用候选帧；消费者仍持有时绝不改写其像素。
+    #[cfg(target_os = "macos")]
     let mut hdr_failed = false;
     #[cfg(windows)]
-    let mut capture_hdr = false;
+    let mut format = CaptureFormat::Sdr;
     let mut published = false;
     // 显示器尺寸只在开流时查一次：循环内每帧查询是每帧一次系统调用。
     // 分辨率变化不主动轮询，靠下方抓帧失败时重新取尺寸来感知并更新。
@@ -662,6 +788,13 @@ fn capture_loop(
         {
             return Err(CaptureError::Grab("普通桌面不可访问".into()));
         }
+        #[cfg(windows)]
+        format.update(
+            &mut grabber,
+            &monitor,
+            tx,
+            SECURE_DESKTOP.load(Ordering::Acquire),
+        )?;
         let t_frame_start = Instant::now();
         #[cfg(target_os = "macos")]
         if monitor.size().map_err(e2s).map_err(CaptureError::Grab)? != (mw, mh) {
@@ -693,35 +826,11 @@ fn capture_loop(
                     .map_err(|e| CaptureError::Grab(e.to_string()))?;
             }
         }
-        #[cfg(windows)]
-        {
-            let requested = tx.source().hdr.load(Ordering::Acquire);
-            if !requested {
-                hdr_failed = false;
-            }
-            if requested != capture_hdr && !hdr_failed {
-                if requested {
-                    match ScreenGrabber::new_hdr(&monitor) {
-                        Ok(hdr_grabber) => {
-                            grabber = hdr_grabber;
-                            capture_hdr = true;
-                        }
-                        Err(error) => {
-                            hdr_failed = true;
-                            log::warn!("HDR capture unavailable, retain SDR capture: {error}");
-                        }
-                    }
-                } else {
-                    grabber = open_grabber(&monitor)?;
-                    capture_hdr = false;
-                }
-            }
-        }
 
         // 缓冲区按显示器当前尺寸分配（分辨率变化后自动扩容重试）
         let need = mw as usize * mh as usize * 4;
         #[cfg(windows)]
-        let native = grabber.next_native_frame();
+        let native = grabber.next_native_frame_wait(pacer.capture_timeout_ms());
         #[cfg(target_os = "macos")]
         let native = grabber.next_native_frame();
         #[cfg(any(windows, target_os = "macos"))]
@@ -762,11 +871,23 @@ fn capture_loop(
                 return Err(CaptureError::Grab(msg));
             }
         };
-        let capture_ms = t_frame_start.elapsed().as_millis() as u32;
         #[cfg(target_os = "macos")]
         let captured_at = native.as_ref().map_or(t_frame_start, |f| f.captured_at);
         #[cfg(windows)]
-        let captured_at = t_frame_start;
+        let captured_at = if grabber.is_dxgi() {
+            let Some(timestamp) = native.as_deref().and_then(|frame| {
+                pacer.dxgi_timestamp(tx, frame, grabber.dxgi_refresh_hz(), t_frame_start)
+            }) else {
+                continue;
+            };
+            timestamp
+        } else {
+            t_frame_start
+        };
+        #[cfg(windows)]
+        let capture_ms = captured_at.elapsed().as_millis() as u32;
+        #[cfg(not(windows))]
+        let capture_ms = t_frame_start.elapsed().as_millis() as u32;
         if desktop.is_some_and(|d| !d.load(Ordering::Acquire))
             || (published && available.is_some_and(|a| !a.load(Ordering::Acquire)))
         {
@@ -805,6 +926,10 @@ fn capture_loop(
             return Ok(());
         }
 
+        #[cfg(windows)]
+        if grabber.is_dxgi() {
+            continue;
+        }
         let fps = target_fps.load(Ordering::Relaxed);
         pacer.wait(tx, fps, t_frame_start);
     }

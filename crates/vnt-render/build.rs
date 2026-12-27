@@ -82,10 +82,16 @@ fn main() {
             .and_then(std::path::Path::parent)
             .expect("Cargo profile build directory")
             .to_path_buf();
-        for folder in [sdk.join("bin"), sdk.join("runtime")] {
-            if let Ok(entries) = std::fs::read_dir(folder) {
+        let runtime = sdk.join("runtime");
+        for folder in [sdk.join("bin"), runtime.clone()] {
+            if let Ok(entries) = std::fs::read_dir(&folder) {
                 for entry in entries.flatten() {
                     let path = entry.path();
+                    // The same CRT can be bundled twice. Install the final
+                    // runtime copy once, even when another test has it mapped.
+                    if folder != runtime && runtime.join(entry.file_name()).is_file() {
+                        continue;
+                    }
                     if path.extension().is_some_and(|e| e == "dll") {
                         for output in [out_dir.clone(), profile.clone(), profile.join("deps")] {
                             std::fs::create_dir_all(&output).unwrap();

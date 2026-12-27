@@ -38,8 +38,15 @@ struct Amf:Backend {
                 set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,9);
                 set(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,16);
             }
-            set(rate(),amf_int64(p.kbps)*1000);
-            set(property(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE),amf_int64(p.kbps)*1000/p.fps);
+            if (p.atlas_qp) {
+                set(codec==1?AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD:AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+                    codec==1?AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP:AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP);
+                set(codec==1?AMF_VIDEO_ENCODER_QP_I:AMF_VIDEO_ENCODER_HEVC_QP_I,p.atlas_qp);
+                set(codec==1?AMF_VIDEO_ENCODER_QP_P:AMF_VIDEO_ENCODER_HEVC_QP_P,p.atlas_qp);
+            } else {
+                set(rate(),amf_int64(p.kbps)*1000);
+                set(property(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE),amf_int64(p.kbps)*1000/p.fps);
+            }
             check(encoder->SetProperty(property(AMF_VIDEO_ENCODER_FRAMESIZE,AMF_VIDEO_ENCODER_HEVC_FRAMESIZE,AMF_VIDEO_ENCODER_AV1_FRAMESIZE),AMFConstructSize(p.width,p.height)),"AMF frame size");
             check(encoder->SetProperty(property(AMF_VIDEO_ENCODER_FRAMERATE,AMF_VIDEO_ENCODER_HEVC_FRAMERATE,AMF_VIDEO_ENCODER_AV1_FRAMERATE),AMFConstructRate(p.fps,1)),"AMF frame rate");
             if(codec==1)set(AMF_VIDEO_ENCODER_B_PIC_PATTERN,0);

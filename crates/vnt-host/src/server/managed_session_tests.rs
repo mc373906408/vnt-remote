@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quic_single_screen_video_audio_and_fec_use_datagrams() {
-    for fec in [false, true] {
+    {
+        let fec = true;
         let host = start(
             Arc::new(crate::NoopEventSink),
             ServerConfig {
@@ -107,7 +108,8 @@ async fn quic_single_screen_video_audio_and_fec_use_datagrams() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_control() {
+async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_control() {
+    let _ = env_logger::builder().is_test(true).try_init();
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
@@ -138,13 +140,17 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
     .await
     .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-    let mut old = vnt_net::session::connect(address).await.unwrap();
+    let (mut old, _) = vnt_net::quic::connect(address, "repair-test".into())
+        .await
+        .unwrap();
     old.send(&ControlMessage::Hello(pb::Hello {
         system: vnt_proto::system::local() as i32,
         color_depth: 24,
         desktop_effects: Some(Default::default()),
         capabilities: vnt_proto::platform_capabilities(),
         proto_ver: 3,
+        transport: 4,
+        fec_version: vnt_net::fec::VERSION,
         ..Default::default()
     }))
     .await
@@ -153,7 +159,9 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         matches!(recv(&mut old).await.unwrap(), Some(ControlMessage::Denied(d)) if d.reason.contains("协议版本"))
     );
     drop(old);
-    let mut client = vnt_net::session::connect(address).await.unwrap();
+    let (mut client, media) = vnt_net::quic::connect(address, "repair-test".into())
+        .await
+        .unwrap();
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -161,7 +169,8 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 30,
             bitrate_kbps: 20000,
@@ -191,7 +200,9 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
     let idrs = requests.clone();
     let control = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if matches!(msg, ControlMessage::RequestKeyframe) {
+            if matches!(msg, ControlMessage::RequestKeyframe)
+                || matches!(&msg, ControlMessage::ScreenPacket(packet) if matches!(vnt_proto::screen::unwrap(packet),Some(ControlMessage::RequestKeyframe)))
+            {
                 idrs.fetch_add(1, Ordering::Relaxed);
             }
             if writer.send_owned(msg).await.is_err() {
@@ -200,26 +211,30 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
         }
     });
     let drain = tokio::spawn(async move { while matches!(reader.recv().await, Ok(Some(_))) {} });
+    let destination = receiver.local_addr().unwrap();
     let proxy = tokio::spawn(async move {
-        let mut client = None;
+        let client = SocketAddr::from(([127, 0, 0, 1], destination.port()));
         let mut dropped = None;
         let mut window = std::time::Instant::now();
         let mut original_bytes = 0usize;
         let mut bytes = vec![0; 65536];
         loop {
-            let (len, from) = relay.recv_from(&mut bytes).await.unwrap();
-            if from != address {
-                client = Some(from);
-                relay.send_to(&bytes[..len], address).await.unwrap();
-                continue;
-            }
-            let Some(client) = client else {
-                continue;
+            let (len, _) = media.recv_from(&mut bytes).await.unwrap();
+            let (outer, wire) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
+            // Drop after FEC to exercise the residual-loss NACK path deterministically.
+            let wire_payload = if wire[10] & vnt_net::fec::FLAG != 0 {
+                if wire[33] >= wire[34] {
+                    continue;
+                }
+                let payload = &wire[vnt_net::fec::HEADER..];
+                &payload[2..2 + u16::from_be_bytes([payload[0], payload[1]]) as usize]
+            } else {
+                wire
             };
-            let (_, wire_payload) = vnt_proto::transport::Header::decode(&bytes[..len]).unwrap();
+            let packet = outer.wrap(wire_payload);
             let (h, payload) = vnt_proto::udp::FragHeader::decode(wire_payload).unwrap();
             if h.flags == vnt_proto::recovery::FLAG_FRAME_END {
-                relay.send_to(&bytes[..len], client).await.unwrap();
+                relay.send_to(&packet, client).await.unwrap();
                 continue;
             }
             let (d, _) = vnt_proto::recovery::decode_dependencies(if h.flags & 0x04 != 0 {
@@ -241,6 +256,13 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
                 && window.elapsed() < Duration::from_millis(750);
             original_bytes += wire;
             if !h.is_keyframe() && fits && dropped.is_none() {
+                log::debug!(
+                    "Simulating frame loss {} epoch {} fragments {} credit {}",
+                    d.frame_id,
+                    d.epoch,
+                    h.frag_count,
+                    original_bytes
+                );
                 dropped = Some((d.epoch, d.frame_id));
             }
             if dropped == Some((d.epoch, d.frame_id))
@@ -248,13 +270,9 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
             {
                 continue;
             }
-            relay.send_to(&bytes[..len], client).await.unwrap();
+            relay.send_to(&packet, client).await.unwrap();
         }
     });
-    receiver
-        .send_bind(welcome.session_id, &welcome.bind_token)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             assert!(receiver.recv_frame().await.unwrap().is_some());
@@ -284,10 +302,7 @@ async fn managed_udp_retransmits_a_whole_lost_frame_through_authenticated_contro
     drain.abort();
 }
 
-async fn connect_keyframe_test_session(
-    fps: u32,
-    bitrate_kbps: u32,
-) -> (ServerHandle, vnt_net::session::SessionChannel) {
+async fn connect_keyframe_test_session(fps: u32, bitrate_kbps: u32) -> (ServerHandle, TestPeer) {
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
@@ -306,9 +321,8 @@ async fn connect_keyframe_test_session(
     )
     .await
     .unwrap();
-    let mut client = vnt_net::session::connect(SocketAddr::from(([127, 0, 0, 1], host.port)))
-        .await
-        .unwrap();
+    let mut client =
+        TestPeer::connect(([127, 0, 0, 1], host.port).into(), "keyframe-throughput").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -316,7 +330,8 @@ async fn connect_keyframe_test_session(
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps,
             bitrate_kbps,
@@ -335,11 +350,7 @@ async fn repeated_keyframe_requests_keep_video_and_control_live() {
     let (host, mut client) = connect_keyframe_test_session(15, 2000).await;
     let initial_pts = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            match recv(&mut client)
-                .await
-                .unwrap()
-                .expect("video session ended")
-            {
+            match client.next().await.unwrap().expect("video session ended") {
                 ControlMessage::VideoFrame(frame) if frame.keyframe => {
                     assert!(!frame.data.is_empty());
                     break frame.pts_ms;
@@ -366,11 +377,7 @@ async fn repeated_keyframe_requests_keep_video_and_control_live() {
         let (mut pong_received, mut video_resumed) = (false, false);
         let mut refresh_pts = None;
         while !pong_received || !video_resumed {
-            match recv(&mut client)
-                .await
-                .unwrap()
-                .expect("video session ended")
-            {
+            match client.next().await.unwrap().expect("video session ended") {
                 ControlMessage::Pong(pong) if pong.timestamp_ms == ping_timestamp => {
                     pong_received = true;
                 }
@@ -406,7 +413,7 @@ async fn keyframe_refresh_preserves_single_screen_throughput() {
                     client.send(&ControlMessage::RequestKeyframe).await.unwrap();
                 }
             }
-            message = recv(&mut client) => {
+            message = client.next() => {
                 let message = message.unwrap().expect("video session ended");
                 if let ControlMessage::StatsReport(ref stats) = message {
                     eprintln!("throughput stats: {stats:?}");
@@ -436,7 +443,7 @@ async fn keyframe_refresh_preserves_single_screen_throughput() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn even_region_dimensions_stream_over_hybrid_transport_without_block_alignment() {
+async fn even_region_dimensions_stream_over_quic_without_block_alignment() {
     let region = vnt_capture::ScreenRegion {
         id: "r".into(),
         name: "r".into(),
@@ -452,7 +459,7 @@ async fn even_region_dimensions_stream_over_hybrid_transport_without_block_align
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
-            password: "region-hybrid-test".into(),
+            password: "region-quic-test".into(),
             port: 0,
             monitor_index: 0,
             region: Some(region),
@@ -468,7 +475,9 @@ async fn even_region_dimensions_stream_over_hybrid_transport_without_block_align
     .await
     .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-    let mut client = vnt_net::session::connect(address).await.unwrap();
+    let (mut client, media) = vnt_net::quic::connect(address, "region-quic-test".into())
+        .await
+        .unwrap();
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -476,7 +485,8 @@ async fn even_region_dimensions_stream_over_hybrid_transport_without_block_align
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
             bitrate_kbps: 2000,
@@ -484,7 +494,7 @@ async fn even_region_dimensions_stream_over_hybrid_transport_without_block_align
         }))
         .await
         .unwrap();
-    vnt_net::auth::respond(&mut client, "region-hybrid-test")
+    vnt_net::auth::respond(&mut client, "region-quic-test")
         .await
         .unwrap();
     let welcome = match recv(&mut client).await.unwrap().unwrap() {
@@ -492,12 +502,9 @@ async fn even_region_dimensions_stream_over_hybrid_transport_without_block_align
         other => panic!("{other:?}"),
     };
     assert_eq!((welcome.width, welcome.height), (200, 150));
-    let mut receiver = vnt_net::udp::UdpVideoReceiver::bind(address).await.unwrap();
+    let mut receiver = vnt_net::udp::UdpVideoReceiver::from_socket(media, address).unwrap();
     receiver.set_session(welcome.session_id);
-    receiver
-        .send_bind(welcome.session_id, &welcome.bind_token)
-        .await
-        .unwrap();
+    receiver.set_fec(true);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match recv(&mut client).await.unwrap().unwrap() {
@@ -609,12 +616,21 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     )
     .await
     .unwrap();
-    async fn frame(client: &mut vnt_net::session::SessionChannel, expected: (u32, u32)) {
+    async fn frame(client: &mut TestPeer, expected: (u32, u32)) {
         tokio::time::timeout(Duration::from_secs(10), async {
+            let mut floor = None;
+            let mut reset = false;
             loop {
-                match recv(client).await.unwrap().unwrap() {
-                    ControlMessage::StreamReset(s) => assert_eq!((s.width, s.height), expected),
-                    ControlMessage::VideoFrame(f) if f.keyframe => break,
+                match client.next().await.unwrap().unwrap() {
+                    ControlMessage::DesktopState(s) if s.ready => floor = Some(s.min_pts_ms),
+                    ControlMessage::StreamReset(s) => {
+                        assert_eq!((s.width, s.height), expected);
+                        reset = true;
+                    }
+                    ControlMessage::VideoFrame(f) if f.keyframe && reset => {
+                        assert!(f.pts_ms >= floor.expect("missing desktop ready"));
+                        break;
+                    }
                     ControlMessage::SessionEnd(e) => panic!("{}", e.reason),
                     _ => {}
                 }
@@ -625,7 +641,7 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     }
     let mut old = portable_connect(host.port, &saved.password).await;
     assert!(
-        matches!(recv(&mut old).await.unwrap(),Some(ControlMessage::Welcome(w)) if (w.width,w.height)==(320,240))
+        matches!(old.next().await.unwrap(),Some(ControlMessage::Welcome(w)) if (w.width,w.height)==(320,240))
     );
     frame(&mut old, (320, 240)).await;
     saved.screen_regions[0].width = 640;
@@ -633,7 +649,7 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     crate::store::save_at(&path, &saved).unwrap();
     let mut new = portable_connect(host.port, &saved.password).await;
     assert!(
-        matches!(recv(&mut new).await.unwrap(),Some(ControlMessage::Welcome(w)) if (w.width,w.height)==(640,360))
+        matches!(new.next().await.unwrap(),Some(ControlMessage::Welcome(w)) if (w.width,w.height)==(640,360))
     );
     frame(&mut new, (640, 360)).await;
     assert_eq!(portable.captures.lock().unwrap().len(), 1);
@@ -642,14 +658,23 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     crate::store::save_at(&path, &saved).unwrap();
     let mut denied = portable_connect(host.port, &saved.password).await;
     assert!(matches!(
-        recv(&mut denied).await.unwrap(),
+        denied.next().await.unwrap(),
         Some(ControlMessage::Denied(_))
     ));
     normal.store(false, Ordering::Release);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(recv(&mut old).await.unwrap(),Some(ControlMessage::DesktopState(s)) if !s.ready)
-        {
+    // Each snapshot observes the monitor on its own 50 ms tick. Resuming
+    // after only one pause can skip the transition on the second session.
+    async fn paused(client: &mut TestPeer) {
+        loop {
+            match client.next().await.unwrap().unwrap() {
+                ControlMessage::DesktopState(s) if !s.ready => return,
+                ControlMessage::SessionEnd(e) => panic!("{}", e.reason),
+                _ => {}
+            }
         }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(paused(&mut old), paused(&mut new));
     })
     .await
     .unwrap();
@@ -658,7 +683,7 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            match recv(&mut old).await.unwrap().unwrap() {
+            match old.next().await.unwrap().unwrap() {
                 ControlMessage::Pong(p) if p.timestamp_ms == 999 => break,
                 ControlMessage::VideoFrame(_) => panic!("region video leaked while paused"),
                 _ => {}
@@ -669,16 +694,13 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     .unwrap();
     normal.store(true, Ordering::Release);
     portable.capture_available.store(true, Ordering::Release);
-    frame(&mut old, (320, 240)).await;
-    frame(&mut new, (640, 360)).await;
+    tokio::join!(frame(&mut old, (320, 240)), frame(&mut new, (640, 360)));
     host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hybrid_defers_capture_subscription_until_udp_is_bound() {
+async fn quic_reports_failed_capture_without_an_extra_binding_exchange() {
     let capture = SharedCapture::synthetic(16, 16);
-    // Any attempt to subscribe fails immediately. The control connection must
-    // remain healthy until a valid UDP binding actually enables video.
     capture.cancel();
     let host = start_with_capture(
         Arc::new(crate::NoopEventSink),
@@ -700,7 +722,9 @@ async fn hybrid_defers_capture_subscription_until_udp_is_bound() {
     .await
     .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-    let mut client = vnt_net::session::connect(address).await.unwrap();
+    let (mut client, _) = vnt_net::quic::connect(address, "lazy-capture-test".into())
+        .await
+        .unwrap();
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -708,7 +732,8 @@ async fn hybrid_defers_capture_subscription_until_udp_is_bound() {
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Hybrid.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
             bitrate_kbps: 2000,
@@ -719,35 +744,10 @@ async fn hybrid_defers_capture_subscription_until_udp_is_bound() {
     vnt_net::auth::respond(&mut client, "lazy-capture-test")
         .await
         .unwrap();
-    let welcome = match recv(&mut client).await.unwrap().unwrap() {
-        ControlMessage::Welcome(welcome) => welcome,
-        _ => panic!("missing welcome"),
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    client
-        .send(&ControlMessage::Ping(pb::Ping { timestamp_ms: 42 }))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match recv(&mut client).await.unwrap().unwrap() {
-                ControlMessage::Pong(pong) if pong.timestamp_ms == 42 => break,
-                ControlMessage::SessionEnd(end) => {
-                    panic!("capture started before UDP binding: {}", end.reason)
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    udp.send_to(
-        &vnt_proto::control::encode_udp_bind_frame(welcome.session_id, &welcome.bind_token),
-        address,
-    )
-    .await
-    .unwrap();
+    assert!(matches!(
+        recv(&mut client).await.unwrap(),
+        Some(ControlMessage::Welcome(_))
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(ControlMessage::ScreensState(state)) = client.recv().await.unwrap() {
@@ -762,14 +762,12 @@ async fn hybrid_defers_capture_subscription_until_udp_is_bound() {
         }
     })
     .await
-    .expect("UDP binding must expose the failed screen subscription");
+    .expect("QUIC must expose the failed screen subscription");
     host.stop().await;
 }
 
-async fn portable_connect(port: u16, password: &str) -> vnt_net::session::SessionChannel {
-    let mut client = vnt_net::session::connect(([127, 0, 0, 1], port).into())
-        .await
-        .unwrap();
+async fn portable_connect(port: u16, password: &str) -> TestPeer {
+    let mut client = TestPeer::connect(([127, 0, 0, 1], port).into(), password).await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -777,7 +775,8 @@ async fn portable_connect(port: u16, password: &str) -> vnt_net::session::Sessio
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
             bitrate_kbps: 2000,
@@ -833,13 +832,13 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     .unwrap();
     let mut original = portable_connect(host.port, &saved.password).await;
     assert!(
-        matches!(recv(&mut original).await.unwrap(), Some(ControlMessage::Welcome(w))
+        matches!(original.next().await.unwrap(), Some(ControlMessage::Welcome(w))
         if !w.view_only && w.audio_enabled && !w.hardware)
     );
     // Wait for the original session's clipboard registration and desktop readiness.
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
-            recv(&mut original).await.unwrap(),
+            original.next().await.unwrap(),
             Some(ControlMessage::VideoFrame(_))
         ) {}
     })
@@ -852,7 +851,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     crate::store::save_at(&path, &saved).unwrap();
     let mut restricted = portable_connect(host.port, &saved.password).await;
     assert!(
-        matches!(recv(&mut restricted).await.unwrap(), Some(ControlMessage::Welcome(w))
+        matches!(restricted.next().await.unwrap(), Some(ControlMessage::Welcome(w))
         if w.view_only && !w.audio_enabled && !w.hardware)
     );
     original
@@ -873,12 +872,12 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     crate::store::save_at(&path, &saved).unwrap();
     let mut no_clipboard = portable_connect(host.port, &saved.password).await;
     assert!(
-        matches!(recv(&mut no_clipboard).await.unwrap(), Some(ControlMessage::Welcome(w))
+        matches!(no_clipboard.next().await.unwrap(), Some(ControlMessage::Welcome(w))
         if !w.view_only && !w.audio_enabled)
     );
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
-            recv(&mut no_clipboard).await.unwrap(),
+            no_clipboard.next().await.unwrap(),
             Some(ControlMessage::VideoFrame(_))
         ) {}
     })
@@ -900,7 +899,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     crate::store::save_at(&path, &saved).unwrap();
     let mut missing_monitor = portable_connect(host.port, &saved.password).await;
     assert!(matches!(
-        recv(&mut missing_monitor).await.unwrap(),
+        missing_monitor.next().await.unwrap(),
         Some(ControlMessage::Denied(_)) | Some(ControlMessage::Welcome(_))
     ));
     assert!(saved
@@ -960,15 +959,15 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
         Some(portable.clone()),
     )
     .await;
-    assert!(matches!(collision, Err(error) if error.contains("TCP 绑定端口")));
+    assert!(matches!(collision, Err(error) if error.contains("QUIC 绑定端口")));
     let mut client = portable_connect(host.port, "first-password").await;
     assert!(matches!(
-        recv(&mut client).await.unwrap(),
+        client.next().await.unwrap(),
         Some(ControlMessage::Welcome(w)) if w.host_edition == pb::HostEdition::Portable as i32
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
-            recv(&mut client).await.unwrap(),
+            client.next().await.unwrap(),
             Some(ControlMessage::VideoFrame(_))
         ) {}
     })
@@ -978,7 +977,7 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
     normal.store(false, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if matches!(recv(&mut client).await.unwrap(), Some(ControlMessage::DesktopState(s)) if !s.ready) { break; }
+            if matches!(client.next().await.unwrap(), Some(ControlMessage::DesktopState(s)) if !s.ready) { break; }
         }
     }).await.unwrap();
     client
@@ -987,7 +986,7 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            match recv(&mut client).await.unwrap().unwrap() {
+            match client.next().await.unwrap().unwrap() {
                 ControlMessage::Pong(p) if p.timestamp_ms == 123 => break,
                 ControlMessage::VideoFrame(_) => panic!("video leaked while paused"),
                 ControlMessage::SessionEnd(end) => panic!("paused session ended: {}", end.reason),
@@ -1003,15 +1002,27 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
     portable.capture_available.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut floor = None;
-        let mut reset = false;
+        let mut reset_epoch = None;
         loop {
-            match recv(&mut client).await.unwrap().unwrap() {
+            match client.next().await.unwrap().unwrap() {
                 ControlMessage::DesktopState(s) if s.ready => floor = Some(s.min_pts_ms),
-                ControlMessage::StreamReset(_) => reset = true,
-                ControlMessage::VideoFrame(frame) if floor.is_some() => {
-                    assert!(reset);
+                ControlMessage::StreamReset(config) => reset_epoch = Some(config.epoch),
+                ControlMessage::VideoFrame(frame) => {
+                    let floor = floor.expect("resume missing desktop ready");
+                    let expected = reset_epoch.expect("resume missing StreamReset");
+                    let epoch = frame
+                        .dependencies
+                        .expect("missing video dependencies")
+                        .epoch;
+                    // Reliable control can overtake pre-pause QUIC datagrams.
+                    // The renderer discards retired epochs before decoding.
+                    if epoch < expected {
+                        assert!(frame.pts_ms < floor, "old encoder sent a new desktop frame");
+                        continue;
+                    }
+                    assert_eq!(epoch, expected);
                     assert!(frame.keyframe);
-                    assert!(frame.pts_ms >= floor.unwrap());
+                    assert!(frame.pts_ms >= floor);
                     break;
                 }
                 ControlMessage::SessionEnd(end) => panic!("resume ended: {}", end.reason),
@@ -1031,7 +1042,8 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
         tokio::time::timeout(Duration::from_secs(5), async {
             let (mut pong, mut video) = (false, false);
             while !pong || !video {
-                match recv(&mut client)
+                match client
+                    .next()
                     .await
                     .unwrap()
                     .expect("SAS disconnected portable session")
@@ -1052,32 +1064,23 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
 
     saved.password = "replacement-password".into();
     crate::store::save_at(&path, &saved).unwrap();
-    let mut rejected = portable_connect(host.port, "first-password").await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match recv(&mut rejected).await.unwrap() {
-                Some(ControlMessage::Denied(_)) => break,
-                Some(ControlMessage::TransportState(_)) => {}
-                unexpected => panic!("unexpected authentication result: {unexpected:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        vnt_net::quic::connect(([127, 0, 0, 1], host.port).into(), "first-password".into())
+            .await
+            .is_err()
+    );
     let mut accepted = portable_connect(host.port, "replacement-password").await;
     assert!(matches!(
-        recv(&mut accepted).await.unwrap(),
+        accepted.next().await.unwrap(),
         Some(ControlMessage::Welcome(_))
     ));
     std::fs::write(&path, "corrupted config").unwrap();
-    let mut invalid = portable_connect(host.port, "replacement-password").await;
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), recv(&mut invalid))
-            .await
-            .unwrap()
-            .unwrap(),
-        Some(ControlMessage::Denied(_))
-    ));
+    assert!(vnt_net::quic::connect(
+        ([127, 0, 0, 1], host.port).into(),
+        "replacement-password".into()
+    )
+    .await
+    .is_err());
     let port = host.port;
     host.stop().await;
     assert!(UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -1090,7 +1093,7 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_remote_tcp_streams_synthetic_video_and_audio_after_configuration() {
+async fn managed_remote_quic_streams_synthetic_video_and_audio_after_configuration() {
     let host = start(
         Arc::new(crate::NoopEventSink),
         ServerConfig {
@@ -1110,7 +1113,7 @@ async fn managed_remote_tcp_streams_synthetic_video_and_audio_after_configuratio
     .await
     .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-    let mut client = vnt_net::session::connect(address).await.unwrap();
+    let mut client = TestPeer::connect(address, "transport-integration-test").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -1118,7 +1121,8 @@ async fn managed_remote_tcp_streams_synthetic_video_and_audio_after_configuratio
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
             bitrate_kbps: 2000,
@@ -1131,17 +1135,13 @@ async fn managed_remote_tcp_streams_synthetic_video_and_audio_after_configuratio
         .await
         .unwrap();
     assert!(
-        matches!(recv(&mut client).await.unwrap(),Some(ControlMessage::Welcome(w)) if w.session_token.len()==32 && w.view_only)
+        matches!(client.next().await.unwrap(),Some(ControlMessage::Welcome(w)) if w.session_token.len()==32 && w.view_only)
     );
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let (mut video_config, mut audio_config, mut video, mut audio) =
             (false, false, false, false);
         while !video || !audio {
-            match recv(&mut client)
-                .await
-                .unwrap()
-                .expect("remote session ended")
-            {
+            match client.next().await.unwrap().expect("remote session ended") {
                 ControlMessage::StreamReset(_) => video_config = true,
                 ControlMessage::AudioState(state) => audio_config = state.available,
                 ControlMessage::VideoFrame(frame) => {
@@ -1199,9 +1199,12 @@ async fn stalled_video_consumer_keeps_the_control_writer_responsive() {
     )
     .await
     .unwrap();
-    let mut client = vnt_net::session::connect(SocketAddr::from(([127, 0, 0, 1], host.port)))
-        .await
-        .unwrap();
+    let (mut client, _media) = vnt_net::quic::connect(
+        ([127, 0, 0, 1], host.port).into(),
+        "video-pressure-test".into(),
+    )
+    .await
+    .unwrap();
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
@@ -1209,7 +1212,8 @@ async fn stalled_video_consumer_keeps_the_control_writer_responsive() {
             desktop_effects: Some(Default::default()),
             capabilities: vnt_proto::platform_capabilities(),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 30,
             bitrate_kbps: 8000,
@@ -1288,7 +1292,7 @@ async fn each_session_scales_its_own_video_without_changing_shared_capture() {
         (16, 1, (640, 360), (640, 360)),
         (32, 2, (320, 240), (320, 180)),
     ] {
-        let mut client = vnt_net::session::connect(address).await.unwrap();
+        let mut client = TestPeer::connect(address, "scale-test").await;
         client
             .send(&ControlMessage::Hello(pb::Hello {
                 system: vnt_proto::system::local() as i32,
@@ -1296,7 +1300,8 @@ async fn each_session_scales_its_own_video_without_changing_shared_capture() {
                 color_depth: depth,
                 capabilities: vnt_proto::platform_capabilities(),
                 proto_ver: vnt_proto::PROTO_VER,
-                transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+                transport: vnt_proto::Transport::Quic.to_proto() as i32,
+                fec_version: vnt_net::fec::VERSION,
                 codecs: vec![pb::Codec::H264 as i32],
                 fps: 15,
                 bitrate_kbps: 2000,
@@ -1310,7 +1315,7 @@ async fn each_session_scales_its_own_video_without_changing_shared_capture() {
         vnt_net::auth::respond(&mut client, "scale-test")
             .await
             .unwrap();
-        let Some(ControlMessage::Welcome(welcome)) = recv(&mut client).await.unwrap() else {
+        let Some(ControlMessage::Welcome(welcome)) = client.next().await.unwrap() else {
             panic!("missing welcome")
         };
         assert_eq!(welcome.color_depth, depth);
@@ -1324,7 +1329,7 @@ async fn each_session_scales_its_own_video_without_changing_shared_capture() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut configured = false;
             loop {
-                match recv(client).await.unwrap().unwrap() {
+                match client.next().await.unwrap().unwrap() {
                     ControlMessage::StreamReset(reset) => {
                         assert_eq!((reset.width, reset.height), *expected);
                         configured = true;
@@ -1344,6 +1349,75 @@ async fn each_session_scales_its_own_video_without_changing_shared_capture() {
     }
     drop(clients);
     host.stop().await;
+}
+
+// Merge the two real QUIC lanes only in tests that assert cross-lane behavior.
+struct TestPeer {
+    channel: vnt_net::session::SessionChannel,
+    video: vnt_net::udp::UdpVideoReceiver,
+    audio: mpsc::Receiver<pb::AudioFrame>,
+    video_ready: bool,
+    audio_ready: bool,
+}
+impl std::ops::Deref for TestPeer {
+    type Target = vnt_net::session::SessionChannel;
+    fn deref(&self) -> &Self::Target {
+        &self.channel
+    }
+}
+impl std::ops::DerefMut for TestPeer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.channel
+    }
+}
+impl TestPeer {
+    async fn connect(address: SocketAddr, password: &str) -> Self {
+        let (channel, media) = vnt_net::quic::connect(address, password.to_owned())
+            .await
+            .unwrap();
+        let mut video = vnt_net::udp::UdpVideoReceiver::from_socket(media, address).unwrap();
+        let (tx, audio) = mpsc::channel(64);
+        video.set_audio_sender(tx);
+        video.set_fec(true);
+        Self {
+            channel,
+            video,
+            audio,
+            video_ready: false,
+            audio_ready: false,
+        }
+    }
+    async fn recv(&mut self) -> std::io::Result<Option<ControlMessage>> {
+        tokio::select! {
+            biased;
+            result=self.channel.recv()=>{
+                let message=result?;
+                match &message {
+                    Some(ControlMessage::Welcome(w)) => self.video.set_session(w.session_id),
+                    Some(ControlMessage::AudioState(s))=>self.audio_ready=s.available,
+                    Some(ControlMessage::ScreenPacket(p)) => match vnt_proto::screen::unwrap(p) {
+                        Some(ControlMessage::StreamReset(_))=>self.video_ready=true,
+                        Some(ControlMessage::DesktopState(s)) if !s.ready=>self.video_ready=false,
+                        _=>{}
+                    },
+                    Some(ControlMessage::DesktopState(s)) if !s.ready=>self.video_ready=false,
+                    _=>{}
+                }
+                Ok(message)
+            },
+            Some(frame)=self.audio.recv(), if self.audio_ready=>Ok(Some(ControlMessage::AudioFrame(frame))),
+            result=self.video.recv_screen_frame(), if self.video_ready=>Ok(result?.map(|(stream,generation,f)|vnt_proto::screen::wrap(stream,generation,ControlMessage::VideoFrame(pb::VideoFrame{dependencies:f.dependencies,keyframe:f.keyframe,pts_ms:f.pts_ms,data:f.data})))),
+        }
+    }
+    async fn next(&mut self) -> std::io::Result<Option<ControlMessage>> {
+        loop {
+            return match self.recv().await? {
+                Some(ControlMessage::ScreenPacket(p)) => Ok(vnt_proto::screen::unwrap(&p)),
+                Some(ControlMessage::ScreensState(_)) => continue,
+                msg => Ok(msg),
+            };
+        }
+    }
 }
 
 async fn recv(
@@ -1384,7 +1458,8 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             proto_ver: vnt_proto::PROTO_VER,
             desktop_effects: Some(Default::default()),
             color_depth: 24,
-            transport: 2,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 30,
             bitrate_kbps: 2000,
@@ -1400,11 +1475,9 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             6 => hello.encoder_mode = 999,
             _ => hello.encoder_mode = pb::EncoderMode::Hardware as i32,
         }
-        let mut client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
-            .await
-            .unwrap();
+        let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "handshake").await;
         client.send(&ControlMessage::Hello(hello)).await.unwrap();
-        if matches!(case, 2 | 3 | 6 | 7) {
+        if matches!(case, 2 | 6 | 7) {
             vnt_net::auth::respond(&mut client, "handshake")
                 .await
                 .unwrap();
@@ -1447,9 +1520,8 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     )
     .await
     .unwrap();
-    let mut av1_client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
-        .await
-        .unwrap();
+    let mut av1_client =
+        TestPeer::connect(([127, 0, 0, 1], host.port).into(), "encoder-mode").await;
     av1_client
         .send(&ControlMessage::Hello(pb::Hello {
             encoder_mode: pb::EncoderMode::Software as i32,
@@ -1457,7 +1529,8 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
             proto_ver: vnt_proto::PROTO_VER,
             desktop_effects: Some(Default::default()),
             color_depth: 24,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::Av1 as i32],
             hardware_codecs: vec![pb::Codec::Av1 as i32],
             fps: 15,
@@ -1469,14 +1542,12 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     vnt_net::auth::respond(&mut av1_client, "encoder-mode")
         .await
         .unwrap();
-    let Some(ControlMessage::Denied(denied)) = recv(&mut av1_client).await.unwrap() else {
+    let Some(ControlMessage::Denied(denied)) = av1_client.next().await.unwrap() else {
         panic!("software AV1 request was not denied");
     };
     assert!(denied.reason.contains("AV1 需要硬件编码"));
 
-    let mut client = vnt_net::session::connect(([127, 0, 0, 1], host.port).into())
-        .await
-        .unwrap();
+    let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "encoder-mode").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
             encoder_mode: pb::EncoderMode::Software as i32,
@@ -1484,7 +1555,8 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
             proto_ver: vnt_proto::PROTO_VER,
             desktop_effects: Some(Default::default()),
             color_depth: 24,
-            transport: vnt_proto::Transport::Tcp.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::H264 as i32],
             hardware_codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
@@ -1496,7 +1568,7 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     vnt_net::auth::respond(&mut client, "encoder-mode")
         .await
         .unwrap();
-    let Some(ControlMessage::Welcome(welcome)) = recv(&mut client).await.unwrap() else {
+    let Some(ControlMessage::Welcome(welcome)) = client.next().await.unwrap() else {
         panic!("software-only negotiation did not succeed");
     };
     assert_eq!(welcome.encoder_mode(), pb::EncoderMode::Software);
@@ -1506,7 +1578,7 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         let mut video = false;
         let mut stats_received = false;
         while !video || !stats_received {
-            match recv(&mut client).await.unwrap().unwrap() {
+            match client.next().await.unwrap().unwrap() {
                 ControlMessage::VideoFrame(frame) => video = !frame.data.is_empty(),
                 ControlMessage::StatsReport(report) => {
                     if let Some(encoder) = report.encoder {
@@ -1563,14 +1635,15 @@ async fn extended_format_runtime_downgrade(hdr: bool) {
     .await
     .unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-    let mut client = vnt_net::session::connect(address).await.unwrap();
+    let mut client = TestPeer::connect(address, "chroma-test").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
             color_depth: 24,
             desktop_effects: Some(Default::default()),
             proto_ver: vnt_proto::PROTO_VER,
-            transport: 2,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
+            fec_version: vnt_net::fec::VERSION,
             codecs: vec![pb::Codec::Hevc as i32],
             hardware_codecs: vec![pb::Codec::Hevc as i32],
             hevc444: true,

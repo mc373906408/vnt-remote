@@ -1,29 +1,37 @@
-import { basename, resolve } from 'node:path';
 import console from 'node:console';
+import { basename, resolve } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 
-export function createWindowsUpdaterManifest({
+export function createUpdaterManifest({
   version,
   tag,
   repository,
-  assetName,
-  signature,
+  windowsAssetName,
+  windowsSignature,
+  macosAssetName,
+  macosSignature,
   publishedAt = new Date().toISOString(),
 }) {
   if (tag !== `v${version}`) throw new Error('Release tag must match the application version');
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository)) throw new Error('Invalid RELEASE_REPOSITORY');
-  if (!assetName || !signature.trim())
-    throw new Error('Updater asset name and signature are required');
+  if (!windowsAssetName || !windowsSignature.trim())
+    throw new Error('Windows updater asset name and signature are required');
+  if (!macosAssetName || !macosSignature.trim())
+    throw new Error('macOS updater asset name and signature are required');
 
   return {
     version: tag,
-    notes: `VNT Remote ${tag} Windows update`,
+    notes: `VNT Remote ${tag}`,
     pub_date: publishedAt,
     platforms: {
       'windows-x86_64': {
-        signature: signature.trim(),
-        url: `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`,
+        signature: windowsSignature.trim(),
+        url: `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(windowsAssetName)}`,
+      },
+      'darwin-aarch64': {
+        signature: macosSignature.trim(),
+        url: `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(macosAssetName)}`,
       },
     },
   };
@@ -36,17 +44,22 @@ function main() {
 
   const root = resolve('.');
   const { version } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-  const updaterPath = resolve(
+  const windowsPath = resolve(
     root,
-    `target/release/bundle/inno/vnt-remote-${version}-windows-x64-update.exe`,
+    `target/release/bundle/inno/vnt-remote-${version}-windows-x64-setup.exe.sig`,
   );
-  const signature = readFileSync(`${updaterPath}.sig`, 'utf8');
-  const manifest = createWindowsUpdaterManifest({
+  const macosPath = resolve(
+    root,
+    `target/release/bundle/updater/vnt-remote-${version}-macos-arm64.app.tar.gz.sig`,
+  );
+  const manifest = createUpdaterManifest({
     version,
     tag,
     repository,
-    assetName: basename(updaterPath),
-    signature,
+    windowsAssetName: basename(windowsPath, '.sig'),
+    windowsSignature: readFileSync(windowsPath, 'utf8'),
+    macosAssetName: basename(macosPath, '.sig'),
+    macosSignature: readFileSync(macosPath, 'utf8'),
   });
   const output = resolve(root, 'target/release/bundle/inno/latest.json');
   writeFileSync(output, `${JSON.stringify(manifest, null, 2)}\n`);

@@ -1434,19 +1434,11 @@ mod tests {
         // No session probes run before cancellation on this single-threaded test
         // runtime. No firewall or real installation state is modified.
         for _ in 0..3 {
-            // Windows can reserve different port ranges for TCP and UDP. A
-            // free ephemeral TCP port alone does not establish UDP availability.
-            let mut selected = None;
-            for _ in 0..64 {
-                let reserved = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
-                let port = reserved.local_addr().unwrap().port();
-                if let Ok(udp) = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
-                    drop(udp);
-                    selected = Some(port);
-                    break;
-                }
-            }
-            let port = selected.expect("a port available to both TCP and UDP");
+            // The remote listener only binds QUIC. Windows allocates TCP and
+            // UDP ports from independent ranges, including excluded ports.
+            let reserved = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.unwrap();
+            let port = reserved.local_addr().unwrap().port();
+            drop(reserved);
             host.start_config(
                 crate::config::AppConfig {
                     port,
@@ -1458,6 +1450,9 @@ mod tests {
             .await
             .unwrap();
             assert!(host.broker.is_some());
+            assert!(tokio::net::UdpSocket::bind(("0.0.0.0", port))
+                .await
+                .is_err());
             assert!(host
                 .set_with(true, &root, |_| anyhow::bail!("disk failure"))
                 .await
@@ -1474,7 +1469,6 @@ mod tests {
             .unwrap();
             assert!(!root.is_cancelled());
             assert!(host.broker.is_none());
-            let _tcp = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
             let _udp = tokio::net::UdpSocket::bind(("0.0.0.0", port))
                 .await
                 .unwrap();

@@ -124,6 +124,7 @@ async fn multiscreen_recovery_replays_only_open_routes_and_gates_each_reference_
                     height: 48,
                     fps: 30,
                     decoder_config: vec![],
+                    video_capabilities: 0,
                 }),
             ))
             .await
@@ -842,6 +843,7 @@ async fn media_failure_reconnects_only_media_and_replays_configuration_before_ke
             height: 48,
             fps: 30,
             decoder_config: vec![],
+            video_capabilities: 0,
         }))
         .await
         .unwrap();

@@ -27,7 +27,7 @@ pub fn stats(stream_id: u32, generation: u32, stats: &pb::StatsReport) -> serde_
 pub fn info(info: &pb::ScreenInfo) -> serde_json::Value {
     serde_json::json!({"streamId":info.stream_id,"name":info.name,"width":info.width,"height":info.height,
         "fps":info.fps,"codec":vnt_proto::Codec::from_proto(info.codec()).map(|c|c.as_str()).unwrap_or("h264"),
-        "hardware":info.hardware,"available":info.available,"reason":info.reason,"generation":info.generation,"videoFormat":info.video_format,"videoFormatReason":info.video_format_reason,"epoch":info.epoch})
+        "hardware":info.hardware,"available":info.available,"reason":info.reason,"generation":info.generation,"videoFormat":info.video_format,"videoFormatReason":info.video_format_reason,"epoch":info.epoch,"videoCapabilities":info.video_capabilities})
 }
 
 pub fn json(state: &pb::ScreensState) -> serde_json::Value {

@@ -16,7 +16,7 @@ Checks 与 Release 使用运行 Node.js 24 的 checkout、setup-node、setup-pyt
 
 ## 关联笔记审计
 
-[发布目标默认跟随仓库主分支](2026-12-12-release-target-default-branch.md)说明默认分支和 `target_commitish` 的来源。[Windows 原生 SDK 的 MSVC 与 MSYS2 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)约束编译器和工具的搜索顺序。两者与本篇部分重叠，保留并互链。Windows 安装包和 macOS 镜像的筛选规则独立于下载地址的生成。没有发现同一问题的活跃提案或拒绝记录。
+[发布目标默认跟随仓库主分支](2026-12-12-release-target-default-branch.md)说明默认分支和 `target_commitish` 的来源。[Windows 原生 SDK 的 MSVC 与 MSYS2 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)约束编译器和工具的搜索顺序。两者与本篇部分重叠，保留并互链。[Release 仅发布安装包和 DMG](2026-12-22-release-installers-only.md)限定附件筛选范围，[Windows 与 macOS 应用内签名更新](2026-12-22-signed-in-app-updates.md)记录 updater 载荷，本篇继续持有下载地址的生成规则。没有发现同一问题的活跃提案或拒绝记录。
 
 ## Alternatives considered
 
@@ -27,7 +27,7 @@ Checks 与 Release 使用运行 Node.js 24 的 checkout、setup-node、setup-pyt
 
 ## Testing
 
-`scripts/release-notes.test.mjs` 的 12 项测试通过，覆盖附件筛选、Android APK、DMG 顺序、重建已有表格、规范标签 URL 和 `untagged-*` 链接修复。用两个仓库已发布的 Beta 6 附件重建下载表，六个链接与公开页面一致。将表格中的版本替换成 `untagged-draft` 后再次生成，完整正文与原文一致。
+`scripts/release-notes.test.mjs` 的 12 项测试通过，覆盖附件筛选、Android APK、DMG 链接、重建已有表格、规范标签 URL 和 `untagged-*` 链接修复。用两个仓库已发布的 Beta 6 附件重建下载表，六个链接与公开页面一致。将表格中的版本替换成 `untagged-draft` 后再次生成，完整正文与原文一致。
 
 ## Consequences
 

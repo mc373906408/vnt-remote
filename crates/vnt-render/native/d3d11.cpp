@@ -43,28 +43,54 @@ Vertex vs(uint id : SV_VertexID) {
     o.uv = crop.xy + uv * crop.zw; o.screen=uv; return o;
 }
 float4 ps(Vertex p) : SV_TARGET {
+#ifdef VNT_SDR_NV12
+    float yy = yplane.Sample(linearSampler, p.uv).r;
+    float2 cc = uvplane.Sample(linearSampler, p.uv);
+    const float kr = 0.2126, kb = 0.0722;
+    const bool linearOutput = false;
+#else
     float4 packed = yplane.Sample(linearSampler, p.uv);
     float yy = packed.r * mode.z;
     float2 cc = uvplane.Sample(linearSampler, p.uv) * mode.z;
     if (mode.x == 2) { yy=packed.b;cc=packed.gr; }
     if (mode.x == 3) { yy=packed.g;cc=packed.rb; }
     if (mode.x == 0) cc.y = vplane.Sample(linearSampler, p.uv) * mode.z;
-    yy = (yy - color.x) * color.y; cc = (cc - color.z) * color.w;
+    if (mode.x == 4) cc = packed.gb;
+    if (hdr.z > 0) {
+        int2 at = int2(p.position.xy) + int2(cursorRect.xy);
+        if (hdr.z == 2) {
+            // Packed 4:4:4 stores Cr under Y, and consecutive Cb in the UV pairs.
+            float2 cb = uvplane.Load(int3(at.x / 2, at.y, 0));
+            cc = float2(cb[at.x & 1], yplane.Load(int3(at.x, at.y + int(hdr.w), 0)).r) * mode.z;
+        } else if (hdr.z == 3) {
+            // Never interpolate across unrelated neighboring atlas blocks.
+            int3 sampleAt = int3(at / 2, 0);
+            cc = uvplane.Load(sampleAt) * mode.z;
+            if (mode.x == 0) cc.y = vplane.Load(sampleAt) * mode.z;
+        }
+        return float4(yy, cc, 1);
+    }
     float kr = mode.y == 1 ? 0.299 : mode.y == 2 ? 0.2627 : 0.2126;
     float kb = mode.y == 1 ? 0.114 : mode.y == 2 ? 0.0593 : 0.0722;
+    bool linearOutput = hdr.x > 0;
+#endif
+    yy = (yy - color.x) * color.y; cc = (cc - color.z) * color.w;
     float r = yy + 2 * (1 - kr) * cc.y;
     float b = yy + 2 * (1 - kb) * cc.x;
     float g = yy - 2 * kb * (1 - kb) / (1 - kr - kb) * cc.x - 2 * kr * (1 - kr) / (1 - kr - kb) * cc.y;
-    float3 rgb=video_color(float3(r,g,b),mode.w,hdr.x,hdr.y);
-    if (cursorRect.z>0 && cursorRect.w>0) {
+    float3 rgb=float3(r,g,b);
+#ifndef VNT_SDR_NV12
+    rgb=video_color(rgb,mode.w,hdr.x,hdr.y);
+#endif
+    [branch] if (cursorRect.z>0 && cursorRect.w>0) {
         float2 at=(p.screen-cursorRect.xy)/cursorRect.zw;
-        if (all(at>=0) && all(at<1)) {
+        [branch] if (all(at>=0) && all(at<1)) {
             uint width,height; cursorColor.GetDimensions(width,height);
             int3 texel=int3(at*float2(width,height),0);
             float4 pointer=cursorColor.Load(texel);
             uint3 mask=uint3(round(cursorInvert.Load(texel).rgb*255));
-            if(any(mask)) { float3 base=hdr.x>0?srgb(saturate(rgb)):rgb;base=float3(uint3(round(base*255)) ^ mask)/255;rgb=hdr.x>0?linear_srgb(base):base; }
-            rgb=lerp(rgb,hdr.x>0?linear_srgb(pointer.rgb):pointer.rgb,pointer.a);
+            if(any(mask)) { float3 base=linearOutput?srgb(saturate(rgb)):rgb;base=float3(uint3(round(base*255)) ^ mask)/255;rgb=linearOutput?linear_srgb(base):base; }
+            rgb=lerp(rgb,linearOutput?linear_srgb(pointer.rgb):pointer.rgb,pointer.a);
         }
     }
     return float4(rgb,1);
@@ -76,7 +102,7 @@ struct DxImage {
     std::vector<uint8_t> scratch;
 };
 static DxImage upload(DxDevice &gpu, const VntFrameInfo &info, DxImage *cache=nullptr) {
-    if (!info.width || !info.height || info.format > 9 || info.texture_width > 16384 || info.texture_height > 16384 ||
+    if (!info.width || !info.height || info.format > 11 || info.texture_width > 16384 || info.texture_height > 16384 ||
         uint64_t(info.crop_x) + info.width > info.texture_width || uint64_t(info.crop_y) + info.height > info.texture_height)
         throw std::runtime_error("Invalid video geometry");
     DxImage image = cache ? std::move(*cache) : DxImage{};
@@ -87,6 +113,10 @@ static DxImage upload(DxDevice &gpu, const VntFrameInfo &info, DxImage *cache=nu
         ComPtr<ID3D11Device> owner; texture->GetDevice(&owner);
         if (owner.Get() != gpu.device.Get()) throw std::runtime_error("Decoded texture belongs to another device");
         image.textures.clear(); image.textures.push_back(texture);
+        if (info.format >= 10) {
+            dx_check(gpu.device->CreateShaderResourceView(texture, nullptr, &image.views[0]));
+            return image;
+        }
         for (int i=0;i<((info.format==6 || info.format==9)?1:2);++i) {
             D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
             desc.Format = info.format==9 ? DXGI_FORMAT_R10G10B10A2_UNORM : info.format==6 ? DXGI_FORMAT_R8G8B8A8_UNORM : i ? (ten ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM) : (ten ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM);
@@ -126,7 +156,7 @@ static DxImage upload(DxDevice &gpu, const VntFrameInfo &info, DxImage *cache=nu
 struct DxPainter {
     DxHandle gpu;
     ComPtr<ID3D11VertexShader> vertex;
-    ComPtr<ID3D11PixelShader> pixel;
+    ComPtr<ID3D11PixelShader> pixel, sdr_nv12;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> constants;
     std::array<DxImage,4> uploads;
@@ -141,6 +171,12 @@ struct DxPainter {
         code.Reset(); errors.Reset();
         dx_check(D3DCompile(shader,std::strlen(shader),"vnt-video",nullptr,nullptr,"ps","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors));
         dx_check(gpu->device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&pixel));
+        // Keep HDR transfer functions and atlas addressing out of the common
+        // full-screen SDR draw, including the register allocation for those paths.
+        const D3D_SHADER_MACRO defines[]={{"VNT_SDR_NV12","1"},{nullptr,nullptr}};
+        code.Reset(); errors.Reset();
+        dx_check(D3DCompile(shader,std::strlen(shader),"vnt-video",defines,nullptr,"ps","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors));
+        dx_check(gpu->device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&sdr_nv12));
         D3D11_SAMPLER_DESC sd={}; sd.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD=D3D11_FLOAT32_MAX;
         dx_check(gpu->device->CreateSamplerState(&sd,&sampler));
@@ -165,17 +201,26 @@ struct DxPainter {
         }
         std::copy(value->rect,value->rect+4,cursor_rect);
     }
-    void draw(ID3D11RenderTargetView *target,const VntFrameInfo *info,const VntViewport &v,uint64_t slot=0) {
+    void draw(ID3D11RenderTargetView *target,const VntFrameInfo *info,const VntViewport &v,uint64_t slot=0, unsigned canvas=0) {
         auto ctx=gpu->context.Get();
-        float black[4]={0,0,0,1}; ctx->ClearRenderTargetView(target,black);
+        if (!info || v.x || v.y || v.width!=v.window_width || v.height!=v.window_height) {
+            float black[4]={0,0,0,1}; ctx->ClearRenderTargetView(target,black);
+        }
         if (!info || !v.width || !v.height) return;
         auto image=upload(*gpu,*info,info->hardware?nullptr:&uploads[slot%uploads.size()]);
-        bool ten=(info->format==2 || info->format==3 || info->format>=7); float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
+        bool ten=(info->format==2 || info->format==3 || (info->format>=7 && info->format!=10)); float max=ten?1023.f:255.f,unit=ten?4.f:1.f;
         float params[20]={float(info->crop_x)/info->texture_width,float(info->crop_y)/info->texture_height,
             float(info->width)/info->texture_width,float(info->height)/info->texture_height,
             info->full_range?0.f:16.f*unit/max,info->full_range?1.f:max/(219.f*unit),128.f*unit/max,info->full_range?1.f:max/(224.f*unit),
             info->format==9?3.f:info->format==6?2.f:(info->format==1 || info->format==2 || info->format==4 || info->format==7)?1.f:0.f,float(info->matrix),(info->format==2 || info->format==7)?65535.f/(1023.f*64.f):(info->format==3 || info->format==8)?65535.f/1023.f:1.f,float(info->transfer),0.f,0.f,0.f,0.f,float(linear_output),float(hdr_display),0.f,0.f};
         std::copy(cursor_rect,cursor_rect+4,params+12);
+        if (info->format >= 10) params[8]=4.f;
+        if (canvas) {
+            params[12]=float(info->crop_x);
+            params[13]=float(info->crop_y);
+            params[18]=float(canvas);
+            params[19]=float(info->height);
+        }
         ctx->UpdateSubresource(constants.Get(),0,nullptr,params,0,0);
         // The UI already computes letterboxing; preserve the exact viewport contract.
         float width=float(std::min(v.width,v.window_width>v.x?v.window_width-v.x:0));
@@ -184,7 +229,10 @@ struct DxPainter {
         D3D11_VIEWPORT viewport={float(v.x),float(v.y),width,height,0,1};
         ctx->RSSetViewports(1,&viewport); ctx->OMSetRenderTargets(1,&target,nullptr);
         ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->VSSetShader(vertex.Get(),nullptr,0); ctx->PSSetShader(pixel.Get(),nullptr,0);
+        const bool use_sdr_nv12=info->format==1 && info->matrix==0 && info->transfer!=16
+            && !linear_output && !canvas;
+        ctx->VSSetShader(vertex.Get(),nullptr,0);
+        ctx->PSSetShader(use_sdr_nv12?sdr_nv12.Get():pixel.Get(),nullptr,0);
         auto cb=constants.Get(); ctx->VSSetConstantBuffers(0,1,&cb); ctx->PSSetConstantBuffers(0,1,&cb);
         auto ss=sampler.Get(); ctx->PSSetSamplers(0,1,&ss);
         // Never overwrite the cached planar V view when an NV12 frame uses the
@@ -196,6 +244,8 @@ struct DxPainter {
         if(!info->hardware) uploads[slot%uploads.size()]=std::move(image);
     }
 };
+#include "canvas_d3d11.hpp"
+
 struct DxSubmission {
     uint64_t sequence;
     ComPtr<ID3D11Query> complete, disjoint, begin, end;
@@ -335,7 +385,7 @@ struct DxDisplay {
         gpu->context->End(submission.end.Get()); gpu->context->End(submission.disjoint.Get()); gpu->context->End(submission.complete.Get());
         pending.push_back(std::move(submission));
         acquired=false;
-        dx_check(chain->Present(1,0));
+        dx_check(chain->Present(0,0));
         return sequence;
     }
 };
@@ -362,14 +412,51 @@ extern "C" void *vnt_gpu_from_d3d11(void *device,char *error,size_t size) {
     } catch(const std::exception &e) { dx_error(error,size,e.what()); return nullptr; }
 }
 
+// Shared with WindowWait in gpu.rs. All durations are CPU wall times.
+struct WindowWait {
+    uint64_t total_us, lock_us, check_us, flush_us, sleep_us, release_us;
+    uint32_t checks, fence;
+};
+
 struct DxWindowPainter {
     DxHandle gpu;
     DxPainter painter;
     uint64_t sequence=0, completed=0;
+    ComPtr<ID3D11DeviceContext4> context4;
+    ComPtr<ID3D11Fence> fence;
+    ComPtr<IDXGIDevice> scheduled_device;
+    HANDLE ready=nullptr;
     std::deque<std::pair<uint64_t,ComPtr<ID3D11Query>>> pending;
 
-    explicit DxWindowPainter(DxHandle device):gpu(std::move(device)),painter(gpu){}
+    explicit DxWindowPainter(DxHandle device):gpu(std::move(device)),painter(gpu) {
+        ComPtr<ID3D11Device5> device5;
+        if (SUCCEEDED(gpu->device.As(&device5)) && SUCCEEDED(gpu->context.As(&context4)) &&
+            SUCCEEDED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+            ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if (!ready) fence.Reset();
+        }
+        // Decode, copies and GPUI draw calls share this device. Give their
+        // queue a small preference over background GPU work while streaming.
+        ComPtr<IDXGIDevice> dxgi;
+        INT priority=0;
+        if (SUCCEEDED(gpu->device.As(&dxgi)) && SUCCEEDED(dxgi->GetGPUThreadPriority(&priority)) &&
+            priority==0 && SUCCEEDED(dxgi->SetGPUThreadPriority(2))) {
+            scheduled_device=std::move(dxgi);
+        }
+    }
+    ~DxWindowPainter() {
+        if (ready) CloseHandle(ready);
+        INT priority=0;
+        if (scheduled_device && SUCCEEDED(scheduled_device->GetGPUThreadPriority(&priority)) && priority==2)
+            scheduled_device->SetGPUThreadPriority(0);
+    }
     void retire() {
+        if (fence) {
+            const auto value=fence->GetCompletedValue();
+            if (value==UINT64_MAX) throw std::runtime_error("D3D11 device lost");
+            completed=value;
+            return;
+        }
         while(!pending.empty() && dx_complete(*gpu,pending.front().second.Get())) {
             completed=pending.front().first;
             pending.pop_front();
@@ -382,24 +469,79 @@ extern "C" void *vnt_gpu_window_painter_create(void *p,char *error,size_t size) 
 }
 extern "C" void vnt_gpu_window_painter_destroy(void *p) {delete static_cast<DxWindowPainter *>(p);}
 extern "C" uint64_t vnt_gpu_window_paint(void *p,void *target,const VntFrameInfo *info,
-    const VntViewport *viewport,const VntCursor *cursor,uint64_t *completed,char *error,size_t size) {
+    const VntViewport *viewport,const VntCursor *cursor,void *decoded,uint32_t *tracked,
+    uint64_t *completed,char *error,size_t size) {
     try {
         auto window=static_cast<DxWindowPainter *>(p);
         auto &gpu=*window->gpu;
         DxLock lock(gpu.mutex);
         if(gpu.lost())throw std::runtime_error("D3D11 device lost");
         window->retire(); *completed=window->completed;
-        auto query=dx_query(gpu,D3D11_QUERY_EVENT);
+        ComPtr<ID3D11Query> query;
+        if (!window->fence) query=dx_query(gpu,D3D11_QUERY_EVENT);
         window->painter.cursor(cursor);
         gpu.context->OMSetBlendState(nullptr,nullptr,~0u);
         gpu.context->OMSetDepthStencilState(nullptr,0);
         gpu.context->RSSetState(nullptr);
         const auto seq=++window->sequence;
         window->painter.draw(static_cast<ID3D11RenderTargetView *>(target),info,*viewport,seq);
-        gpu.context->End(query.Get());
-        window->pending.emplace_back(seq,std::move(query));
+        if (window->fence) {
+            dx_check(window->context4->Signal(window->fence.Get(),seq));
+            if (decoded) *tracked=dx_track_window_draw(decoded,gpu,window->fence.Get(),seq);
+        } else {
+            gpu.context->End(query.Get());
+            window->pending.emplace_back(seq,std::move(query));
+        }
         return seq;
     } catch(const std::exception &e) {dx_error(error,size,e.what());return 0;}
+}
+extern "C" int vnt_gpu_window_wait(void *p,uint64_t sequence,uint32_t milliseconds,
+    uint64_t *completed,WindowWait *timing,char *error,size_t size) {
+    try {
+        auto window=static_cast<DxWindowPainter *>(p);
+        auto &gpu=*window->gpu;
+        if(!sequence || sequence>window->sequence) throw std::runtime_error("Invalid D3D11 window submission");
+        using Clock=std::chrono::steady_clock;
+        const auto elapsed=[](Clock::time_point start) {
+            return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();
+        };
+        const auto end=Clock::now()+std::chrono::milliseconds(milliseconds);
+        timing->fence=window->fence ? 1 : 0;
+        bool flushed=false;
+        for(;;) {
+            auto start=Clock::now();
+            {
+                DxLock lock(gpu.mutex);
+                timing->lock_us+=elapsed(start);
+                start=Clock::now();
+                if(gpu.lost()) throw std::runtime_error("D3D11 device lost");
+                window->retire();
+                ++timing->checks;
+                timing->check_us+=elapsed(start);
+                if(window->completed>=sequence) { *completed=window->completed; return 0; }
+                if(!flushed) {
+                    start=Clock::now();
+                    gpu.context->Flush();
+                    timing->flush_us=elapsed(start);
+                    flushed=true;
+                }
+            }
+            start=Clock::now();
+            if(start>=end)
+                throw std::runtime_error("D3D11 window completion timed out");
+            // Let decode and copy run while the GPU reaches the oldest draw.
+            // Recheck the completed value after every wake, including timeout.
+            if (window->fence) {
+                dx_check(window->fence->SetEventOnCompletion(sequence,window->ready));
+                const auto remaining=std::chrono::ceil<std::chrono::milliseconds>(end-start);
+                if (WaitForSingleObject(window->ready,DWORD(remaining.count()))==WAIT_FAILED)
+                    throw std::runtime_error("D3D11 window fence wait failed");
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            timing->sleep_us+=elapsed(start);
+        }
+    } catch(const std::exception &e) {dx_error(error,size,e.what());return -1;}
 }
 extern "C" void vnt_gpu_destroy(void *p) { delete static_cast<DxHandle *>(p); }
 extern "C" int vnt_gpu_lost(void *p,int invalidate) { auto gpu=*static_cast<DxHandle *>(p); DxLock lock(gpu->mutex); if(invalidate) gpu->invalidated=true; return gpu->lost(); }

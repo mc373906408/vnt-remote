@@ -1,11 +1,23 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DownloadEvent } from '@tauri-apps/plugin-updater';
 
 const check = vi.hoisted(() => vi.fn());
 const desktopUpdateHandoff = vi.hoisted(() => vi.fn<(preparing: boolean) => Promise<void>>());
+const desktopUpdateIdle = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 vi.mock('@tauri-apps/plugin-updater', () => ({ check }));
 vi.mock('./api', () => ({
-  api: { appEdition: vi.fn(async () => 'installed'), desktopUpdateHandoff },
+  api: {
+    appEdition: vi.fn(async () => 'installed'),
+    platformInfo: vi.fn(async () => ({
+      platform: 'windows',
+      fileClipboard: false,
+      physicalResolution: false,
+      screenRecording: false,
+      accessibility: false,
+    })),
+    desktopUpdateHandoff,
+    desktopUpdateIdle,
+  },
 }));
 
 function candidate() {
@@ -23,6 +35,88 @@ describe('application updater', () => {
     vi.resetModules();
     check.mockReset();
     desktopUpdateHandoff.mockReset().mockResolvedValue(undefined);
+    desktopUpdateIdle.mockReset().mockResolvedValue(true);
+  });
+
+  describe('automatic updates on installed Windows', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it('requires opt-in, waits for idle and stops polling on opt-out', async () => {
+      const { updater } = await import('./updater');
+      const stop = updater.startAutomaticUpdates();
+      expect(desktopUpdateIdle).not.toHaveBeenCalled();
+      desktopUpdateIdle.mockResolvedValueOnce(false);
+      check.mockResolvedValue(null);
+      updater.setAutomatic(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(localStorage.setItem).toHaveBeenCalledWith('vnt.automaticUpdates', '1');
+      expect(check).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(check).toHaveBeenCalledOnce();
+      updater.setAutomatic(false);
+      await vi.advanceTimersByTimeAsync(7 * 60 * 60_000);
+      expect(check).toHaveBeenCalledOnce();
+      stop();
+    });
+
+    it('cancels handoff if a session starts and reuses the verified download', async () => {
+      const update = candidate();
+      check.mockResolvedValue(update);
+      vi.stubGlobal('localStorage', { getItem: () => '1' });
+      const { updater } = await import('./updater');
+      desktopUpdateHandoff.mockImplementationOnce(async () => {
+        desktopUpdateIdle.mockResolvedValueOnce(false);
+      });
+      const stop = updater.startAutomaticUpdates();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(desktopUpdateHandoff.mock.calls).toEqual([[true], [false]]);
+      expect(update.install).not.toHaveBeenCalled();
+      expect(updater.state.phase).toBe('ready');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(check).toHaveBeenCalledOnce();
+      expect(update.download).toHaveBeenCalledOnce();
+      expect(update.install).toHaveBeenCalledOnce();
+      stop();
+    });
+
+    it('honors disabling the setting during a download', async () => {
+      const { updater } = await import('./updater');
+      const update = candidate();
+      check.mockResolvedValue(update);
+      update.download.mockImplementationOnce(async () => updater.setAutomatic(false));
+      const stop = updater.startAutomaticUpdates();
+      updater.setAutomatic(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(updater.state.phase).toBe('ready');
+      expect(desktopUpdateHandoff).not.toHaveBeenCalled();
+      expect(update.install).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it('never installs an unverified package and retries a fresh check later', async () => {
+      const { updater } = await import('./updater');
+      const update = candidate();
+      check.mockResolvedValue(update);
+      update.download.mockRejectedValueOnce(new Error('invalid signature'));
+      const stop = updater.startAutomaticUpdates();
+      updater.setAutomatic(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(updater.state.error).toContain('invalid signature');
+      expect(desktopUpdateHandoff).not.toHaveBeenCalled();
+      expect(update.install).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(update.install).toHaveBeenCalledOnce();
+      stop();
+    });
   });
 
   it('never checks for installer updates in the portable edition', async () => {
@@ -34,6 +128,28 @@ describe('application updater', () => {
     await updater.installUpdate();
     expect(check).not.toHaveBeenCalled();
     expect(updater.state.phase).toBe('idle');
+  });
+
+  it('checks and installs updates for the macOS app bundle', async () => {
+    const { api } = await import('./api');
+    vi.mocked(api.appEdition).mockResolvedValueOnce('portable');
+    const macOS = {
+      platform: 'macos' as const,
+      fileClipboard: false,
+      physicalResolution: false,
+      screenRecording: false,
+      accessibility: false,
+    };
+    vi.mocked(api.platformInfo).mockResolvedValueOnce(macOS).mockResolvedValueOnce(macOS);
+    const update = candidate();
+    check.mockResolvedValue(update);
+    const { updater } = await import('./updater');
+    await updater.checkForUpdates();
+    await updater.downloadUpdate();
+    await updater.installUpdate();
+    expect(check).toHaveBeenCalledOnce();
+    expect(update.install).toHaveBeenCalledOnce();
+    expect(desktopUpdateHandoff).not.toHaveBeenCalled();
   });
 
   it('keeps in-flight progress across consumers and prevents duplicate operations', async () => {

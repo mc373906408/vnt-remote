@@ -1,7 +1,5 @@
-//! 传输层（tokio）：
-//! - [`tcp`]: TCP 控制通道（认证/协商/输入/心跳），5 字节帧头 + protobuf
-//! - [`udp`]: UDP 视频通道（分片发送 + 重组接收 + 会话绑定）
-//! - [`quic`]: 同端口直连 QUIC，可靠控制/文件流与音视频 DATAGRAM
+//! QUIC streams carry control and files, DATAGRAM carries time-sensitive media.
+//! Local worker IPC reuses stream framing without joining the remote transport.
 
 pub mod auth;
 pub mod fec;
@@ -21,3 +19,39 @@ pub mod overlay;
 
 /// Direct QUIC, independent of the VNT overlay.
 pub mod quic;
+
+/// Both transports supply the same session lanes and a DATAGRAM endpoint.
+/// The latter owns path MTU, RTT/cwnd snapshots and follows connection replacement.
+pub struct QuicMedia {
+    pub channel: session::SessionChannel,
+    pub media: datagram::Datagram,
+    pub peer: std::net::SocketAddr,
+}
+
+impl QuicMedia {
+    pub async fn direct(
+        addresses: Vec<std::net::SocketAddr>,
+        password: &str,
+    ) -> Result<Self, String> {
+        let mut last_error = "地址解析失败".to_owned();
+        for peer in addresses {
+            let attempt = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                quic::connect(peer, password.to_owned()),
+            )
+            .await;
+            match attempt {
+                Ok(Ok((channel, media))) => {
+                    return Ok(Self {
+                        channel,
+                        media,
+                        peer,
+                    })
+                }
+                Ok(Err(error)) => last_error = format!("连接 {peer} 失败: {error}"),
+                Err(_) => last_error = format!("连接 {peer} 超时"),
+            }
+        }
+        Err(last_error)
+    }
+}

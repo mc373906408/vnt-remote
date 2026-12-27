@@ -186,7 +186,9 @@ fn qsv_rate_changes_keep_the_existing_hardware_decoder_and_gpu_import_alive() {
         let mut pixels = vec![128; 1920 * 1080 * 4];
         let mut frame = 0;
         let mut decoded = 0;
-        for kbps in [30000, 8000, 14000, 21000, 30000] {
+        for kbps in [
+            30000, 8000, 14000, 21000, 30000, 4000, 872, 1372, 2058, 2929, 4000,
+        ] {
             params.bitrate_kbps = kbps;
             assert!(!matches!(
                 encoder.reconfigure(&params, QualityTier::Speed).unwrap(),
@@ -213,8 +215,10 @@ fn qsv_rate_changes_keep_the_existing_hardware_decoder_and_gpu_import_alive() {
             gpu.probe_import(Arc::new(result)).unwrap();
             decoded += 1;
         }
-        assert_eq!(decoded, 150);
-        eprintln!("{codec:?}: {decoded} frames decoded and GPU-imported across four rate changes without a decoder replacement");
+        assert_eq!(decoded, frame);
+        eprintln!(
+            "{codec:?}: {decoded} frames decoded and GPU-imported without a decoder replacement"
+        );
     }
 }
 
@@ -298,6 +302,51 @@ fn qsv_low_delay_vbr_encodes_desktop_motion_within_peak_frame_budget() {
     // A driver may require a new sequence at a rate change.
     assert!(matches!(keyframes.as_slice(), [0, 330] | [0, 90, 330]));
     eprintln!("QSV VBR: decoded and imported {decoded} frames, keyframes {keyframes:?}, largest payload {largest} bytes");
+}
+
+#[test]
+#[ignore = "requires HEVC 4:4:4 hardware encode and D3D11VA decode"]
+fn hevc444_hardware_roundtrip_preserves_single_pixel_chroma() {
+    let gpu = Gpu::new().unwrap();
+    let width = 192;
+    let height = crate::HEVC_PROBE_HEIGHT;
+    let mut pixels = vec![0; (width * height * 4) as usize];
+    for (i, bgra) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        // Alternating red and blue reveal U/V reversal and 4:2:0 subsampling.
+        bgra[if i % 2 == 0 { 2 } else { 0 }] = 255;
+        bgra[3] = 255;
+    }
+    for hdr in [false, true] {
+        let mut encoder = vnt_codec::create_encoder(vnt_proto::Codec::Hevc, true).unwrap();
+        let mut params = vnt_codec::EncodeParams::new(width, height, 30, 8000);
+        params.full_chroma = true;
+        params.hdr = hdr;
+        encoder.configure(&params).unwrap();
+        let mut packets = Vec::new();
+        encoder.encode(&pixels, 0, &mut packets).unwrap();
+        assert!(encoder.is_hardware() && packets.len() == 1 && packets[0].keyframe);
+        let mut decoder = Decoder::new("hevc", width, height, true, &gpu).unwrap();
+        let mut frames = decoder.decode(&packets[0].data, 0).unwrap();
+        frames.extend(decoder.flush().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].info.matches_format(if hdr { 3 } else { 1 }));
+        let viewport = Viewport {
+            width,
+            height,
+            window_width: width,
+            window_height: height,
+            visible: true,
+            ..Default::default()
+        };
+        let rgba = gpu.validation_pixels(&frames[0], viewport).unwrap();
+        for x in 16..width - 16 {
+            let at = ((height / 2 * width + x) * 4) as usize;
+            let red = i16::from(rgba[at]);
+            let blue = i16::from(rgba[at + 2]);
+            let contrast = if x % 2 == 0 { red - blue } else { blue - red };
+            assert!(contrast > 50, "HDR={hdr}, x={x}, red={red}, blue={blue}");
+        }
+    }
 }
 
 #[test]
@@ -492,14 +541,32 @@ fn capture_vendor_encode_decode_present_and_color() {
         "capture-vendor-d3d11-{profile}-{run}-{}",
         std::process::id()
     );
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../.cache/uu-low-latency/{stem}.json"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
-    let raw_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../.cache/uu-low-latency/{stem}-frames.json"));
-    std::fs::write(raw_path, serde_json::to_vec(&raw_results).unwrap()).unwrap();
+    let directory = std::env::var_os("VNT_DIAGNOSTIC_OUTPUT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/uu-low-latency")
+        });
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join(format!("{stem}.json")),
+        serde_json::to_vec_pretty(&report).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join(format!("{stem}-frames.json")),
+        serde_json::to_vec(&raw_results).unwrap(),
+    )
+    .unwrap();
     eprintln!("CAPTURE_VENDOR_D3D11 {report}");
+    // Negotiation must offer the same hardware decoders that just presented
+    // the live streams, even on GPUs with a minimum coded picture size.
+    for (codec, data) in crate::PROBES {
+        if matches!(codec, "h264" | "hevc") {
+            crate::probe_codec(&gpu, codec, data, true).unwrap_or_else(|error| {
+                panic!("{codec} hardware probe rejected live decoder: {error}")
+            });
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -588,7 +655,8 @@ fn windows_present_resize_pause_and_release() {
             if hardware && crate::probe_codec(&gpu, codec, data, true).is_err() {
                 continue;
             }
-            let mut decoder = Decoder::new(codec, 192, 128, hardware, &gpu).unwrap();
+            let mut decoder =
+                Decoder::new(codec, 192, crate::probe_height(codec), hardware, &gpu).unwrap();
             for frame_number in 0..12 {
                 let frames = decoder.decode(data, frame_number * 16).unwrap();
                 let viewport = Viewport {
@@ -719,9 +787,19 @@ fn hardware_copy_pool_survives_blocked_display_and_repeated_close() {
             held.extend(decoder.decode(packet, i as u32 * 17).unwrap());
         }
         assert_eq!(held.len(), 4, "presentation pool must remain bounded");
+        assert_eq!(decoder.take_skipped_imports(), 28);
+        assert_eq!(decoder.take_skipped_imports(), 0);
+        // A region packet cannot be superseded. With all presentation leases
+        // pinned, its decoded picture still has to reach the compositor.
+        let required = decoder
+            .decode_for_canvas(packets[32], 32 * 17, true)
+            .unwrap();
+        assert_eq!(required.len(), 1);
+        assert_eq!(required[0].info.pts, 32 * 17);
         gpu.wait().unwrap();
+        drop(required);
         held.clear();
-        let frames = decoder.decode(packets[32], 32 * 17).unwrap();
+        let frames = decoder.decode(packets[33], 33 * 17).unwrap();
         assert_eq!(
             frames.len(),
             1,

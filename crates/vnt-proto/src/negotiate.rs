@@ -2,7 +2,7 @@
 //!
 //! 服务端上报运行时探测到的编码能力 [`EncoderCap`](crate::pb::EncoderCap)，
 //! 客户端上报经原生解码和 GPU 导入探测的可解码列表。
-//! 综合服务端硬件编码与客户端硬件解码能力，按固定的九档优先级选择。
+//! 桌面会话先匹配显式色度和 HDR，再按实际链路的编码顺序选择可用编码器。
 
 use crate::{pb, Codec};
 
@@ -79,6 +79,22 @@ pub fn negotiate_with_decoder_hardware(
         .cloned()
 }
 
+/// Resolve the order once at the network boundary. Per-screen workers only see
+/// a local IPC connection, so pass the result in Hello's ordered codec list.
+pub fn desktop_codecs(offered: &[i32], lan: bool) -> Vec<i32> {
+    use pb::Codec::{Av1, Hevc, H264};
+    let order = if lan {
+        [H264, Hevc, Av1]
+    } else {
+        [Hevc, H264, Av1]
+    };
+    order
+        .into_iter()
+        .map(|codec| codec as i32)
+        .filter(|codec| offered.is_empty() || offered.contains(codec))
+        .collect()
+}
+
 /// Chroma and dynamic range are independent requests; capabilities describe
 /// complete formats. HDR may fall back to 4:2:0 without changing the preference.
 #[allow(clippy::too_many_arguments)]
@@ -129,8 +145,14 @@ pub fn negotiate_format(
             return Some((cap.clone(), pb::VideoFormat::VideoYuv4448));
         }
     }
-    negotiate_with_decoder_hardware(server, codecs, hardware)
-        .map(|cap| (cap, pb::VideoFormat::VideoYuv4208))
+    let cap = if codecs.is_empty() {
+        negotiate_with_decoder_hardware(server, codecs, hardware)
+    } else {
+        codecs.iter().find_map(|codec| {
+            negotiate_with_decoder_hardware(server, std::slice::from_ref(codec), hardware)
+        })
+    }?;
+    Some((cap, pb::VideoFormat::VideoYuv4208))
 }
 
 pub fn format_reason(chroma: pb::ChromaSampling, hdr: bool, actual: pb::VideoFormat) -> String {
@@ -171,6 +193,43 @@ mod tests {
 
     fn all() -> [Codec; 3] {
         [Codec::Av1, Codec::Hevc, Codec::H264]
+    }
+
+    #[test]
+    fn desktop_path_respects_explicit_choices_capabilities_and_format() {
+        use Codec::{Av1, Hevc, H264};
+        let mut hevc = cap(Hevc, true);
+        hevc.hevc_hdr = true;
+        let caps = [cap(Av1, true), cap(H264, true), hevc, cap(H264, false)];
+        for (lan, offered, hdr, server, expected) in [
+            (true, all().to_vec(), false, &caps[..], H264),
+            (false, all().to_vec(), false, &caps[..], Hevc),
+            (true, vec![Hevc], false, &caps[..], Hevc),
+            (false, vec![H264], false, &caps[..], H264),
+            (true, vec![Av1], false, &caps[..], Av1),
+            (false, vec![], false, &caps[..2], H264),
+            (true, vec![], false, &caps[2..3], Hevc),
+            (true, all().to_vec(), true, &caps[..], Hevc),
+        ] {
+            let wire: Vec<_> = offered.iter().map(|c| c.to_proto() as i32).collect();
+            let ordered: Vec<_> = desktop_codecs(&wire, lan)
+                .into_iter()
+                .map(|c| Codec::from_proto(pb::Codec::try_from(c).unwrap()).unwrap())
+                .collect();
+            let (chosen, _) = negotiate_format(
+                server,
+                &ordered,
+                &all(),
+                pb::ChromaSampling::Chroma420,
+                hdr,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(chosen.codec, expected);
+            assert!(chosen.hardware);
+        }
     }
 
     #[test]

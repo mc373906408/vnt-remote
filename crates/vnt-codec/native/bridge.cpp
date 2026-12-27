@@ -18,7 +18,7 @@ struct Encoder {
     ComPtr<ID3D11VideoContext> video_context;
     ComPtr<ID3D11VideoProcessorEnumerator> enumeration;
     ComPtr<ID3D11VideoProcessor> processor;
-    ComPtr<ID3D11Texture2D> output,upload;
+    ComPtr<ID3D11Texture2D> output,upload,readback;
     ComPtr<ID3D11Device> shared_source_device;
     ComPtr<ID3D11Texture2D> shared_source,shared_input;
     ComPtr<IDXGIKeyedMutex> producer_mutex,consumer_mutex;
@@ -34,7 +34,7 @@ struct Encoder {
     DXGI_FORMAT source_format=DXGI_FORMAT_UNKNOWN;
     ColorTransform color;
     HdrPack hdr_pack;
-    bool packed_hdr444=false;
+    DXGI_FORMAT shader_format = DXGI_FORMAT_UNKNOWN;
 
     Encoder(ID3D11Device *source,const Params &p,int codec):params(p) {
         if(source){
@@ -57,9 +57,24 @@ struct Encoder {
         char key[160];std::snprintf(key,sizeof(key),"%04x:%04x:%08x:%08x:%lld:nv13-amf1.4.36-vpl2.15-r2",desc.VendorId,desc.DeviceId,
             unsigned(desc.AdapterLuid.HighPart),unsigned(desc.AdapterLuid.LowPart),driver.QuadPart);identity=key;
         if(p.hdr && codec!=2)throw std::runtime_error("HDR requires HEVC");
-        packed_hdr444=p.hdr && p.full_chroma && desc.VendorId==0x8086;
-        if(p.full_chroma && (codec!=2 || (desc.VendorId!=0x10de && !packed_hdr444)))throw std::runtime_error("HEVC 4:4:4 input unavailable on this backend");
-        if(desc.VendorId==0x8086){name="QSV / VPL D3D11";backend=qsv(device.Get(),p,codec);if(backend->variable_bitrate())name+=" (VBR)";}
+        if (p.full_chroma) {
+            if (codec != 2 || (desc.VendorId != 0x10de && !(p.hdr && desc.VendorId == 0x8086)))
+                throw std::runtime_error("HEVC 4:4:4 input unavailable on this backend");
+            // The NVIDIA video processor can reject AYUV output even when
+            // the same device accepts AYUV as a texture and NVENC input.
+            shader_format = DXGI_FORMAT_AYUV;
+            if (p.hdr) shader_format = desc.VendorId == 0x8086 ? DXGI_FORMAT_Y410 : DXGI_FORMAT_R16_UINT;
+        } else if (p.hdr) {
+            shader_format = DXGI_FORMAT_P010;
+        } else if (desc.VendorId == 0x8086) {
+            shader_format = DXGI_FORMAT_NV12;
+        }
+        if(desc.VendorId==0x8086){
+            name="QSV / VPL D3D11";
+            backend=qsv(device.Get(),p,codec);
+            if (backend->low_power()) name+=" (LowPower)";
+            if (backend->variable_bitrate()) name+=" (VBR)";
+        }
         else if(desc.VendorId==0x10de){name="NVENC D3D11";backend=nvenc(device.Get(),p,codec);}
         else if(desc.VendorId==0x1002){name="AMF D3D11";backend=amf_encoder(device.Get(),p,codec);}
         else throw std::runtime_error("Capture adapter has no native vendor encoder");
@@ -84,7 +99,7 @@ struct Encoder {
         ComPtr<ID3D11VideoProcessorOutputView> next_view;hr(video->CreateVideoProcessorOutputView(next_output.Get(),next_enum.Get(),&view,&next_view));
         enumeration=next_enum;processor=next;output=next_output;output_view=next_view;source_width=width;source_height=height;source_format=format;
     }
-    Packet encode(ID3D11Texture2D *input,const RECT &crop,uint64_t pts,bool key,HANDLE capture_handle=nullptr) {
+    void transform(ID3D11Texture2D *input,const RECT &crop,HANDLE capture_handle) {
         using Clock=std::chrono::steady_clock;
         auto started=Clock::now();
         auto micros=[](auto a,auto b){return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b-a).count());};
@@ -140,10 +155,18 @@ struct Encoder {
         {
             ContextLock guard(context.Get());
             input=color.convert(device.Get(),context.Get(),input,params.hdr!=0);
-            if(params.hdr){
-                output=hdr_pack.pack(device.Get(),context.Get(),input,crop,params.width,params.height,params.full_chroma!=0,packed_hdr444);
-                context->Flush();
-            } else {
+            // Keep the SDR video processor path for drivers without shader
+            // views of the requested format. Never substitute SDR for HDR.
+            if (shader_format != DXGI_FORMAT_UNKNOWN) {
+                try {
+                    output=hdr_pack.pack(device.Get(),context.Get(),input,crop,params.width,params.height,shader_format);
+                    context->Flush();
+                } catch (const std::exception &) {
+                    if (params.hdr) throw;
+                    shader_format = DXGI_FORMAT_UNKNOWN;
+                }
+            }
+            if (shader_format == DXGI_FORMAT_UNKNOWN) {
             D3D11_TEXTURE2D_DESC converted={};input->GetDesc(&converted);
             prepare(converted.Width,converted.Height,converted.Format);
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view={};view.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -165,12 +188,84 @@ struct Encoder {
         }
         // One in-flight surface. Each backend waits for its output (or closes
         // its session on failure) before this reusable texture can be written.
-        auto transformed=Clock::now();
+        stages={micros(started,transferred),micros(transferred,Clock::now()),0};
+    }
+    Packet submit(uint64_t pts,bool key) {
+        auto transformed=std::chrono::steady_clock::now();
         auto result=backend->encode(output.Get(),pts,key);
-        stages={micros(started,transferred),micros(transferred,transformed),micros(transformed,Clock::now())};
+        stages.codec_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-transformed).count();
         return result;
     }
+    void planes(uint8_t *dst,size_t capacity) {
+        auto p0=std::chrono::steady_clock::now();
+        ContextLock guard(context.Get());
+        D3D11_TEXTURE2D_DESC d{};
+        output->GetDesc(&d);
+        const size_t w=params.width,h=params.height,n=w*h,bytes=params.hdr?2:1;
+        if(capacity!=n*bytes*3/(params.full_chroma?1:2))
+            throw std::runtime_error("Invalid region plane length");
+        if(!readback) {
+            d.Usage=D3D11_USAGE_STAGING; d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            d.BindFlags=0;d.MiscFlags=0;
+            hr(device->CreateTexture2D(&d,nullptr,&readback));
+        }
+        context->CopyResource(readback.Get(),output.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        context->Flush();
+        HRESULT ready;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::microseconds(2300);
+        do {
+            ready=context->Map(readback.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped);
+            if (ready!=DXGI_ERROR_WAS_STILL_DRAWING) break;
+            SwitchToThread();
+        } while(std::chrono::steady_clock::now()<deadline);
+        if (ready==DXGI_ERROR_WAS_STILL_DRAWING) ready=context->Map(readback.Get(),0,D3D11_MAP_READ,0,&mapped);
+        hr(ready);
+        auto p1=std::chrono::steady_clock::now();
+        const auto row=[&](size_t y){return static_cast<const uint8_t *>(mapped.pData)+y*mapped.RowPitch;};
+        auto uv=dst+n*bytes;
+        if(!params.full_chroma) {
+            for(size_t y=0;y<h;++y) std::memcpy(dst+y*w*bytes,row(y),w*bytes);
+            for(size_t y=0;y<h/2;++y) std::memcpy(uv+y*w*bytes,row(d.Height+y),w*bytes);
+        } else {
+            for(size_t y=0;y<h;++y) {
+                for(size_t x=0;x<w;++x) {
+                    size_t i=y*w+x;
+                    if(d.Format==DXGI_FORMAT_AYUV) {
+                        auto p=row(y)+4*x;
+                        dst[i]=p[2];uv[2*i]=p[1];uv[2*i+1]=p[0];
+                    } else if(d.Format==DXGI_FORMAT_Y410) {
+                        auto p=reinterpret_cast<const uint32_t *>(row(y))[x];
+                        auto store=[](uint8_t *to,uint32_t v){uint16_t sample=uint16_t(v<<6);std::memcpy(to,&sample,2);};
+                        store(dst+2*i,p>>10);store(uv+4*i,p);store(uv+4*i+2,p>>20);
+                    } else {
+                        std::memcpy(dst+2*i,row(y)+2*x,2);
+                        std::memcpy(uv+4*i,row(h+y)+2*x,2);
+                        std::memcpy(uv+4*i+2,row(h*2+y)+2*x,2);
+                    }
+                }
+            }
+        }
+        context->Unmap(readback.Get(),0);
+        if(std::getenv("VNT_REGION_PROFILE"))std::fprintf(stderr,"STAGE %lld %lld %lld %lld\n",(long long)stages.transfer_us,(long long)stages.transform_us,(long long)std::chrono::duration_cast<std::chrono::microseconds>(p1-p0).count(),(long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-p1).count());
+    }
     Packet encode_cpu(const uint8_t *pixels,size_t length,uint64_t pts,bool key) {
+        if(params.atlas_qp) {
+            UINT pitch=params.width*(params.hdr?2:1);
+            if(length!=size_t(pitch)*params.height*3/2)throw std::runtime_error("Atlas pitch mismatch");
+            {
+                ContextLock guard(context.Get());
+                if(!output) {
+                    D3D11_TEXTURE2D_DESC d{};
+                    d.Width=params.width;d.Height=params.height;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+                    d.Format=params.hdr?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;
+                    d.BindFlags=D3D11_BIND_RENDER_TARGET;
+                    hr(device->CreateTexture2D(&d,nullptr,&output));
+                }
+                context->UpdateSubresource(output.Get(),0,nullptr,pixels,pitch,0);
+            }
+            return submit(pts,key);
+        }
         if(length<size_t(params.width)*params.height*4)throw std::runtime_error("BGRA input too short");
         {
             ContextLock guard(context.Get());
@@ -179,7 +274,8 @@ struct Encoder {
                 hr(device->CreateTexture2D(&desc,nullptr,&upload));}
             context->UpdateSubresource(upload.Get(),0,nullptr,pixels,params.width*4,0);
         }
-        return encode(upload.Get(),RECT{0,0,LONG(params.width),LONG(params.height)},pts,key);
+        transform(upload.Get(),RECT{0,0,LONG(params.width),LONG(params.height)},nullptr);
+        return submit(pts,key);
     }
 };
 thread_local std::string last_error;
@@ -206,14 +302,27 @@ unsigned vnt_encoder_adapter_count(){
 void vnt_encoder_destroy(void *encoder){delete static_cast<Encoder *>(encoder);}
 const char *vnt_encoder_name(void *encoder){return static_cast<Encoder *>(encoder)->name.c_str();}
 int vnt_encoder_is_vbr(void *encoder){return static_cast<Encoder *>(encoder)->backend->variable_bitrate();}
+int vnt_encoder_set_atlas_qp(void *encoder, uint32_t qp) {
+    auto e = static_cast<Encoder *>(encoder);
+    if (!e->params.atlas_qp || !e->backend->set_atlas_qp(qp)) return 0;
+    e->params.atlas_qp = qp;
+    return 1;
+}
 const char *vnt_encoder_identity(void *encoder){return static_cast<Encoder *>(encoder)->identity.c_str();}
 void vnt_encoder_stages(void *encoder,EncodeStages *stages){*stages=static_cast<Encoder *>(encoder)->stages;}
 void *vnt_encoder_device(void *encoder){return static_cast<Encoder *>(encoder)->device.Get();}
 void *vnt_texture_device(void *texture){ComPtr<ID3D11Device> device;static_cast<ID3D11Texture2D *>(texture)->GetDevice(&device);return device.Get();}
 int vnt_encoder_bitrate(void *encoder,uint32_t kbps,uint32_t peak_kbps){int applied=1;int status=checked([&]{auto e=static_cast<Encoder *>(encoder);if(e->backend->bitrate(kbps,peak_kbps)){e->params.kbps=kbps;e->params.peak_kbps=peak_kbps;applied=0;}});return status<0?status:applied;}
-int vnt_encoder_encode(void *encoder,void *texture,void *capture_handle,const uint32_t *crop,const uint8_t *pixels,size_t size,uint64_t pts,int key,const uint8_t **data,size_t *length,uint64_t *out_pts,int *out_key){
+int vnt_encoder_planes(void *encoder,void *texture,void *handle,const uint32_t *crop,uint8_t *dst,size_t capacity){
     return checked([&]{auto e=static_cast<Encoder *>(encoder);
-        e->packet=texture?e->encode(static_cast<ID3D11Texture2D *>(texture),RECT{LONG(crop[0]),LONG(crop[1]),LONG(crop[0]+crop[2]),LONG(crop[1]+crop[3])},pts,key!=0,capture_handle):e->encode_cpu(pixels,size,pts,key!=0);
+        e->transform(static_cast<ID3D11Texture2D *>(texture),RECT{LONG(crop[0]),LONG(crop[1]),LONG(crop[0]+crop[2]),LONG(crop[1]+crop[3])},handle);
+        e->planes(dst,capacity);
+    });
+}
+int vnt_encoder_encode(void *encoder,void *texture,void *capture_handle,const uint32_t *crop,const uint8_t *pixels,size_t size,uint64_t pts,int key,int prepared,const uint8_t **data,size_t *length,uint64_t *out_pts,int *out_key){
+    return checked([&]{auto e=static_cast<Encoder *>(encoder);
+        if(texture && !prepared)e->transform(static_cast<ID3D11Texture2D *>(texture),RECT{LONG(crop[0]),LONG(crop[1]),LONG(crop[0]+crop[2]),LONG(crop[1]+crop[3])},capture_handle);
+        e->packet=texture?e->submit(pts,key!=0):e->encode_cpu(pixels,size,pts,key!=0);
         *data=e->packet.bytes.data();*length=e->packet.bytes.size();*out_pts=e->packet.pts;*out_key=e->packet.key?1:0;
     });
 }

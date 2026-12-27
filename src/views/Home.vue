@@ -32,6 +32,7 @@ import {
   saveMouseModePref,
 } from '../services/prefs';
 import AppUpdater from '../components/AppUpdater.vue';
+import { updater } from '../services/updater';
 import ScreenRegions from '../components/ScreenRegions.vue';
 import ServerSettings from '../components/ServerSettings.vue';
 import ClipboardSave from '../components/ClipboardSave.vue';
@@ -44,7 +45,6 @@ import type {
   EncoderMode,
   MonitorInfo,
   ServerSessionInfo,
-  Transport,
 } from '../services/api';
 import {
   AUDIO_PLAYBACK_DISABLED,
@@ -207,7 +207,7 @@ function clearServerSelection() {
   selectedServerNodeId.value = '';
   selectedServerGroup.value = '';
   selectedDeviceId.value = '';
-  if (transport.value === 'vnt') transport.value = 'hybrid';
+  // The media route is selected automatically by the connection layer.
 }
 function saveAccessPassword() {
   cfg.passwordAction = cfg.password ? 'set' : 'clear';
@@ -262,8 +262,6 @@ const dragFullWindows = ref(loadDragFullWindowsPref());
 watch(showWallpaper, saveShowWallpaperPref);
 watch(dragFullWindows, saveDragFullWindowsPref);
 watch(resolutionMode, saveResolutionModePref);
-const transport = ref<Transport>('hybrid');
-const fecEnabled = ref(false);
 const videoTargets = loadVideoTargetsPref();
 const fps = ref(videoTargets.fps);
 const bitrateKbps = ref(videoTargets.bitrateKbps);
@@ -532,8 +530,6 @@ function startAdd() {
       name: '',
       addr: '',
       password: '',
-      transport: 'hybrid',
-      fecEnabled: false,
       protocol: 'auto',
       fps: fps.value,
       bitrateKbps: bitrateKbps.value,
@@ -567,9 +563,6 @@ function removeDevice(d: SavedDevice) {
   liveLabels.value = liveLabels.value.filter((l) => l.deviceId !== d.id);
   if (selectedDeviceId.value === d.id) selectedDeviceId.value = '';
 }
-function transportLabel(t: Transport): string {
-  return t === 'vnt' ? 'VNT 通道' : t === 'quic' ? 'QUIC' : t === 'tcp' ? '纯 TCP' : '混合';
-}
 function protocolShort(p: string): string {
   const map: Record<string, string> = {
     auto: '自动协商',
@@ -596,8 +589,6 @@ function applyDevice(d: SavedDevice) {
   selectedServerGroup.value = d.serverNetworkCode ?? '';
   addr.value = d.serverNodeId ? connectionIdLabel(d.addr) || d.addr : d.addr;
   password.value = d.password;
-  transport.value = d.transport;
-  fecEnabled.value = d.fecEnabled;
   protocol.value = d.protocol;
   encoderMode.value = d.encoderMode ?? 'auto';
   const advanced = d;
@@ -811,11 +802,9 @@ async function connect() {
       password: password.value,
       codecs,
       hardwareCodecs: await supportedHardwareCodecList(codecs),
-      transport: selectedServerNodeId.value ? 'vnt' : transport.value,
       serverConfigId: selectedServerConfigId.value || undefined,
       serverNodeId: selectedServerNodeId.value || undefined,
       serverNetworkCode: selectedServerGroup.value || undefined,
-      fecEnabled: (!!selectedServerNodeId.value || transport.value !== 'tcp') && fecEnabled.value,
       ...connectionAudio(audioPlaybackDevice.value),
       fps: fps.value,
       bitrateKbps: bitrateKbps.value,
@@ -917,6 +906,9 @@ onMounted(async () => {
   // 兜底：启动时若有设备但表单没填上（存储时序等异常），再应用一次默认设备
   if (!addr.value && devices.value.length) applyDevice(devices.value[0]);
   await Promise.all([refreshMonitors(), refreshStatus(), refreshAudioDevices(), refreshLink()]);
+  if (!disposed && edition.value === 'installed' && platform.value?.platform === 'windows') {
+    register(updater.startAutomaticUpdates());
+  }
   if (!disposed)
     linkTimer = setInterval(() => {
       void refreshLink();
@@ -1093,9 +1085,7 @@ onUnmounted(() => {
         </button>
         <div class="side-foot">
           <AppUpdater compact />
-          <div class="ver">
-            VNT Remote v{{ appVersion }} · {{ edition === 'portable' ? '免安装版' : '安装版' }}
-          </div>
+          <div class="ver">VNT Remote v{{ appVersion }}</div>
         </div>
       </aside>
 
@@ -1256,49 +1246,11 @@ onUnmounted(() => {
                 </div>
                 <div v-show="advOpen" class="adv-body">
                   <div class="seg-row">
-                    <span class="slb">通信协议</span>
-                    <span v-if="selectedServerNodeId" class="tag">VNT 通道</span>
-                    <div v-else class="seg" role="group" aria-label="通信协议">
-                      <button
-                        type="button"
-                        :class="{ on: transport === 'hybrid' }"
-                        @click="transport = 'hybrid'"
-                      >
-                        混合 TCP + UDP
-                      </button>
-                      <button
-                        type="button"
-                        :class="{ on: transport === 'tcp' }"
-                        @click="transport = 'tcp'"
-                      >
-                        纯 TCP
-                      </button>
-                      <button
-                        type="button"
-                        :class="{ on: transport === 'quic' }"
-                        @click="transport = 'quic'"
-                      >
-                        QUIC
-                      </button>
-                    </div>
-                  </div>
-                  <div class="seg-row">
-                    <span class="slb">自适应 FEC</span>
-                    <button
-                      type="button"
-                      class="sw"
-                      :class="{ on: fecEnabled }"
-                      role="switch"
-                      :aria-checked="fecEnabled"
-                      aria-label="自适应 FEC"
-                      :disabled="!selectedServerNodeId && transport === 'tcp'"
-                      @click="fecEnabled = !fecEnabled"
-                    ></button>
-                    <span class="codec-cap">{{
-                      !selectedServerNodeId && transport === 'tcp'
-                        ? '适用于混合模式、QUIC 和 VNT'
-                        : '丢包时稳定画面'
-                    }}</span>
+                    <span class="slb">数据通道</span>
+                    <span class="tag">QUIC · 自动选择直连 / VNT P2P / VNT 中继</span>
+                    <span class="codec-cap"
+                      >连接层根据目标类型选择路径，媒体始终使用同一套 DATAGRAM 恢复。</span
+                    >
                   </div>
                   <div class="seg-row">
                     <span class="slb">编码格式</span>
@@ -1585,7 +1537,7 @@ onUnmounted(() => {
                 </div>
 
                 <div v-if="platform?.platform === 'macos'" class="mac-permissions">
-                  <p>macOS 免安装版 · 支持文本、图片和文件剪贴板。</p>
+                  <p>macOS · 支持文本、图片和文件剪贴板。</p>
                   <div v-if="!platform.screenRecording">
                     屏幕录制权限未开启
                     <button
@@ -1861,15 +1813,7 @@ onUnmounted(() => {
                       <div class="t num">{{ session.peer }}</div>
                       <div class="s">
                         {{ session.codec.toUpperCase() }} ·
-                        {{
-                          session.transport === 'vnt'
-                            ? 'VNT 通道'
-                            : session.transport === 'quic'
-                              ? 'QUIC'
-                              : session.transport === 'tcp'
-                                ? '纯 TCP'
-                                : '混合模式'
-                        }}
+                        {{ session.transport === 'vnt' ? 'VNT QUIC（自动 P2P / 中继）' : '直连' }}
                       </div>
                     </div>
                     <span v-if="session.viewOnly" class="tag">观看</span>
@@ -1918,7 +1862,7 @@ onUnmounted(() => {
                   <span class="dev-time num">{{ fmtWhen(d.lastUsed) }}</span>
                 </div>
                 <div class="dev-tags">
-                  <span class="tag">{{ transportLabel(d.transport) }}</span>
+                  <span class="tag">{{ d.serverNodeId ? 'VNT' : '直连' }}</span>
                   <span class="tag">{{ protocolShort(d.protocol) }}</span>
                   <span class="tag num">{{ d.fps }} fps</span>
                   <span class="tag num">{{ d.bitrateKbps / 1000 }} Mbps</span>
@@ -2025,7 +1969,7 @@ onUnmounted(() => {
                   <div class="srow">
                     <div class="grow">
                       <div class="st">
-                        {{ edition === 'portable' ? '免安装版被控' : 'Windows 被控服务' }} ·
+                        {{ edition === 'portable' ? '本机被控' : 'Windows 被控服务' }} ·
                         {{ serviceLabel }}
                       </div>
                       <div class="sd">
@@ -2200,44 +2144,9 @@ onUnmounted(() => {
                   autocomplete="off"
               /></span>
             </label>
-            <label class="field">
-              <span class="lb">通信协议</span>
-              <span class="inp">
-                <span v-if="editing.draft.serverNodeId" class="tag"
-                  >VNT 通道 · {{ editing.draft.serverNetworkCode }} /
-                  {{ connectionIdLabel(editing.draft.addr) }}</span
-                >
-                <AppSelect
-                  v-else
-                  v-model="editing.draft.transport"
-                  aria-label="通信协议"
-                  :options="[
-                    { value: 'hybrid', label: '混合 TCP + UDP' },
-                    { value: 'tcp', label: '纯 TCP' },
-                    { value: 'quic', label: 'QUIC' },
-                  ]"
-                />
-              </span>
-            </label>
             <div class="field">
-              <span class="lb">自适应 FEC</span>
-              <div class="seg-row">
-                <button
-                  type="button"
-                  class="sw"
-                  :class="{ on: editing.draft.fecEnabled }"
-                  role="switch"
-                  :aria-checked="!!editing.draft.fecEnabled"
-                  aria-label="自适应 FEC"
-                  :disabled="editing.draft.transport === 'tcp'"
-                  @click="editing.draft.fecEnabled = !editing.draft.fecEnabled"
-                ></button>
-                <span class="codec-cap">{{
-                  editing.draft.transport === 'tcp'
-                    ? '适用于混合模式、QUIC 和 VNT'
-                    : '丢包时稳定画面'
-                }}</span>
-              </div>
+              <span class="lb">数据通道</span>
+              <span class="tag">QUIC · 自动选择直连 / VNT P2P / VNT 中继</span>
             </div>
             <label class="field">
               <span class="lb">编码格式</span>

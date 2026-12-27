@@ -63,6 +63,11 @@ pub async fn connect_quic(
     };
     let socket = crate::utils::socket::bind_udp(bind_addr, config.default_interface.as_ref())?;
     let socket = socket.into_std()?;
+    // The relay carries ordered records. Losing a burst in the OS queue
+    // blocks subsequent video and control packets until QUIC retransmits.
+    if let Err(error) = socket2::SockRef::from(&socket).set_recv_buffer_size(16 * 1024 * 1024) {
+        log::warn!("QUIC relay receive buffer: {error}");
+    }
     let mut endpoint = Endpoint::new(Default::default(), None, socket, Arc::new(TokioRuntime))
         .context("Failed to create QUIC endpoint")?;
 

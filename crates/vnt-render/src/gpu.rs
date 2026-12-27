@@ -135,12 +135,23 @@ unsafe extern "C" {
         size: usize,
     ) -> *mut c_void;
     fn vnt_gpu_window_painter_destroy(painter: *mut c_void);
+    fn vnt_gpu_window_wait(
+        painter: *mut c_void,
+        sequence: u64,
+        milliseconds: u32,
+        completed: *mut u64,
+        timing: *mut WindowWait,
+        error: *mut c_char,
+        size: usize,
+    ) -> i32;
     fn vnt_gpu_window_paint(
         painter: *mut c_void,
         target: *mut c_void,
         frame: *const FrameInfo,
         viewport: *const NativeViewport,
         cursor: *const NativeCursor,
+        decoded: *mut c_void,
+        tracked: *mut u32,
         completed: *mut u64,
         error: *mut c_char,
         size: usize,
@@ -306,8 +317,23 @@ pub struct WindowTarget {
     pub texture: *mut c_void,
 }
 
+/// CPU wall times for a blocking retirement, shared with d3d11.cpp.
+#[repr(C)]
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowWait {
+    pub total_us: u64,
+    lock_us: u64,
+    check_us: u64,
+    flush_us: u64,
+    sleep_us: u64,
+    release_us: u64,
+    checks: u32,
+    fence: u32,
+}
+
 /// Paints into the GPUI back buffer on its window thread. A decoder texture
-/// stays leased until the native completion query signals.
+/// stays leased until the GPU has completed the corresponding draw.
 #[cfg(windows)]
 pub struct WindowPainter {
     raw: NonNull<c_void>,
@@ -335,13 +361,17 @@ impl WindowPainter {
         frame: Arc<Frame>,
         cursor: &crate::cursor::Overlay,
         viewport: Viewport,
-    ) -> Result<()> {
-        if self.pending.len() >= 4 {
-            self.gpu.wait()?;
-            self.pending.clear();
-        }
+    ) -> Result<Option<WindowWait>> {
         let mut message = [0; 512];
         let mut completed = 0;
+        let mut tracked = 0;
+        // Canvas handles are not VideoFrame pointers. Only the native decoder
+        // pool can retire its own texture at the next import.
+        let decoded = if !frame.canvas && frame.info.hardware != 0 {
+            frame.handle.as_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
         let sequence = unsafe {
             vnt_gpu_window_paint(
                 self.raw.as_ptr(),
@@ -349,6 +379,8 @@ impl WindowPainter {
                 &frame.info,
                 &viewport.into(),
                 &cursor.into(),
+                decoded,
+                &mut tracked,
                 &mut completed,
                 message.as_mut_ptr(),
                 message.len(),
@@ -357,6 +389,45 @@ impl WindowPainter {
         if sequence == 0 {
             bail!(error(&message));
         }
+        self.release_completed(completed);
+        if tracked != 0 {
+            return Ok(None);
+        }
+        self.pending.push_back((sequence, frame));
+        // Leave headroom in the decoder pool for another imported frame.
+        if self.pending.len() < 3 {
+            return Ok(None);
+        }
+        self.wait_for_submission(self.pending[0].0).map(Some)
+    }
+
+    fn wait_for_submission(&mut self, sequence: u64) -> Result<WindowWait> {
+        let started = std::time::Instant::now();
+        let mut timing = WindowWait::default();
+        let mut message = [0; 512];
+        let mut completed = 0;
+        if unsafe {
+            vnt_gpu_window_wait(
+                self.raw.as_ptr(),
+                sequence,
+                5000,
+                &mut completed,
+                &mut timing,
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        } < 0
+        {
+            return Err(error(&message));
+        }
+        let release = std::time::Instant::now();
+        self.release_completed(completed);
+        timing.release_us = release.elapsed().as_micros() as u64;
+        timing.total_us = started.elapsed().as_micros() as u64;
+        Ok(timing)
+    }
+
+    fn release_completed(&mut self, completed: u64) {
         while self
             .pending
             .front()
@@ -364,8 +435,6 @@ impl WindowPainter {
         {
             self.pending.pop_front();
         }
-        self.pending.push_back((sequence, frame));
-        Ok(())
     }
 }
 
@@ -395,7 +464,7 @@ impl WindowPainter {
         frame: Arc<Frame>,
         cursor: &crate::cursor::Overlay,
         viewport: Viewport,
-    ) -> Result<()> {
+    ) -> Result<Option<WindowWait>> {
         use block2::RcBlock;
         use objc2::runtime::ProtocolObject;
         use objc2_metal::MTLCommandBuffer;
@@ -434,7 +503,7 @@ impl WindowPainter {
                 .cast::<ProtocolObject<dyn MTLCommandBuffer>>()
         };
         unsafe { command.addCompletedHandler(RcBlock::as_ptr(&block)) };
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -601,6 +670,124 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a native D3D11 adapter"]
+    fn window_painter_retires_decoder_copies_without_another_paint() {
+        use windows::{
+            core::Interface,
+            Win32::Graphics::{
+                Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                Direct3D11::*,
+                Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+            },
+        };
+
+        let mut native_device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut native_device),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let native_device = native_device.unwrap();
+        let gpu = unsafe { Gpu::from_d3d11(native_device.as_raw()) }.unwrap();
+        let mut decoder = crate::decoder::Decoder::new("h264", 192, 128, true, &gpu).unwrap();
+        let mut painter = WindowPainter::new(gpu.clone()).unwrap();
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 64,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut target_texture = None;
+        unsafe {
+            native_device
+                .CreateTexture2D(&target_desc, None, Some(&mut target_texture))
+                .unwrap();
+        }
+        let target_texture = target_texture.unwrap();
+        let mut target_view = None;
+        unsafe {
+            native_device
+                .CreateRenderTargetView(&target_texture, None, Some(&mut target_view))
+                .unwrap();
+        }
+        let target_view = target_view.unwrap();
+        let viewport = Viewport {
+            width: 64,
+            height: 64,
+            window_width: 64,
+            window_height: 64,
+            visible: true,
+            ..Viewport::default()
+        };
+        let mut copies = Vec::new();
+        for sequence in 1..=4 {
+            let mut frames = decoder.decode(crate::PROBES[0].1, sequence).unwrap();
+            assert_eq!(frames.len(), 1);
+            let frame = Arc::new(frames.remove(0));
+            copies.push(frame.info.textures[0]);
+            unsafe {
+                painter
+                    .paint(
+                        WindowTarget {
+                            render_target: target_view.as_raw(),
+                        },
+                        frame,
+                        &crate::cursor::Overlay::default(),
+                        viewport,
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(painter.pending.len() < 3, "oldest paint was not retired");
+        gpu.wait().unwrap();
+        let mut frames = decoder.decode(crate::PROBES[0].1, 5).unwrap();
+        assert_eq!(frames.len(), 1, "the decoder copy pool must be reusable");
+        assert!(copies.contains(&frames[0].info.textures[0]));
+        // On the fence path the window hands all four leases to the pool.
+        // Hold four fresh decodes without a new paint to catch a stale marker.
+        if painter.pending.is_empty() {
+            for sequence in 6..=8 {
+                frames.extend(decoder.decode(crate::PROBES[0].1, sequence).unwrap());
+            }
+            assert_eq!(frames.len(), 4);
+            assert!(decoder.decode(crate::PROBES[0].1, 9).unwrap().is_empty());
+            assert_eq!(decoder.take_skipped_imports(), 1);
+        }
+        unsafe {
+            painter
+                .paint(
+                    WindowTarget {
+                        render_target: target_view.as_raw(),
+                    },
+                    Arc::new(frames.remove(0)),
+                    &crate::cursor::Overlay::default(),
+                    viewport,
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "requires a native GPU and the native video SDK"]
     fn cursor_alpha_inversion_and_viewport_are_composited_after_video_conversion() {
@@ -702,7 +889,8 @@ mod tests {
             .filter(|hw| !hw || hardware_supported)
         {
             let mut decoder =
-                crate::decoder::Decoder::new("hevc", 192, 128, hardware, &gpu).unwrap();
+                crate::decoder::Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, hardware, &gpu)
+                    .unwrap();
             let mut frames = decoder
                 .decode(
                     if full {
@@ -729,9 +917,9 @@ mod tests {
                     &frame,
                     Viewport {
                         width: 192,
-                        height: 128,
+                        height: crate::HEVC_PROBE_HEIGHT,
                         window_width: 192,
-                        window_height: 128,
+                        window_height: crate::HEVC_PROBE_HEIGHT,
                         visible: true,
                         ..Default::default()
                     },
@@ -763,7 +951,7 @@ mod tests {
             }
             if full {
                 for x in 16..176 {
-                    let at = (112 * 192 + x) * 4;
+                    let at = ((crate::HEVC_PROBE_HEIGHT as usize - 16) * 192 + x) * 4;
                     let (r, b) = (pixels[at] as i16, pixels[at + 2] as i16);
                     assert!(
                         if x % 2 == 0 { r - b > 50 } else { b - r > 50 },
@@ -790,7 +978,8 @@ mod tests {
         let gpu = Gpu::new().unwrap();
         let pixels = |hardware| {
             let mut decoder =
-                crate::decoder::Decoder::new("hevc", 192, 128, hardware, &gpu).unwrap();
+                crate::decoder::Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, hardware, &gpu)
+                    .unwrap();
             let mut frames = decoder
                 .decode(include_bytes!("../fixtures/hevc444.bin"), 0)
                 .unwrap();
@@ -803,9 +992,9 @@ mod tests {
                     x: 0,
                     y: 0,
                     width: 192,
-                    height: 128,
+                    height: crate::HEVC_PROBE_HEIGHT,
                     window_width: 192,
-                    window_height: 128,
+                    window_height: crate::HEVC_PROBE_HEIGHT,
                     visible: true,
                 },
             )
@@ -844,8 +1033,14 @@ mod tests {
                 if hardware && crate::probe_codec(&gpu, codec, data, true).is_err() {
                     continue;
                 }
-                let mut decoder =
-                    crate::decoder::Decoder::new(codec, 192, 128, hardware, &gpu).unwrap();
+                let mut decoder = crate::decoder::Decoder::new(
+                    codec,
+                    192,
+                    crate::probe_height(codec),
+                    hardware,
+                    &gpu,
+                )
+                .unwrap();
                 let mut frames = decoder.decode(data, 0).unwrap();
                 frames.extend(decoder.flush().unwrap());
                 let mut frame = frames.remove(0);

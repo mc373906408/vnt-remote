@@ -260,7 +260,7 @@ fn start_connect(
     let work = request.clone();
     runtime().spawn(async move {
         let connect=async {
-            let mut params=work.params;let prepared=if params.transport==vnt_proto::Transport::Vnt {
+            let mut params=work.params;let prepared=if params.server_node_id.is_some() {
                 let target=LinkTarget{config_id:params.server_config_id.clone().ok_or("请选择 VNT 网络")?,network_code:params.server_network_code.clone(),node:params.server_node_id.clone().ok_or("请选择在线节点")?};
                 let link=links.select(&target).await.map_err(|e|format!("{e:#}"))?;
                 let prepared=vnt_net::overlay::prepare(link.peer(&target.node).await.map_err(|e|format!("{e:#}"))?).await.map_err(|e|e.to_string())?;

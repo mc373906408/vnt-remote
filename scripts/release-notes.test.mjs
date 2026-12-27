@@ -15,8 +15,13 @@ const desktop = {
   body: '版本说明',
   assets: [
     { name: 'vnt-remote-0.1.0-windows-x64-setup.exe' },
+    { name: 'vnt-remote-0.1.0-windows-x64-setup.exe.sig' },
     { name: 'vnt-remote-0.1.0-windows-x64-update.exe' },
     { name: 'VNT-windows-x64-portable.zip' },
+    { name: 'vnt-remote-0.1.0-macos-arm64.dmg' },
+    { name: 'vnt-remote-0.1.0-macos-arm64.app.tar.gz' },
+    { name: 'vnt-remote-0.1.0-macos-arm64.app.tar.gz.sig' },
+    { name: 'latest.json' },
     { name: 'VNT-macos-arm64-portable.app.zip' },
   ],
 };
@@ -46,7 +51,12 @@ describe('release download table', () => {
     expect(body).toContain('| Windows | x64 | 安装版 |');
     expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-windows-x64-setup.exe');
     expect(body).not.toContain('windows-x64-update.exe');
-    expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) |');
+    expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) | DMG 安装版 |');
+    expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-macos-arm64.dmg');
+    expect(body).not.toContain('portable');
+    expect(body).not.toContain('.sig');
+    expect(body).not.toContain('app.tar.gz');
+    expect(body).not.toContain('latest.json');
     for (const asset of android.assets) expect(body).toContain(androidBase + asset.name);
     expect(body).not.toContain('universal-release.apk');
     expect(body).not.toContain('debug.apk');
@@ -74,17 +84,18 @@ describe('release download table', () => {
     expect(appendDownloadTable({ ...desktop, body }, android, source)).toBe(body);
   });
 
-  it('adds a macOS DMG ahead of the portable ZIP when available', () => {
+  it('adds a macOS DMG when available', () => {
     const release = {
       ...desktop,
       body: appendDownloadTable(desktop, null, source),
-      assets: [...desktop.assets, { name: 'vnt-remote-0.1.0-macos-arm64.dmg' }],
+      assets: [
+        { name: 'vnt-remote-0.1.0-windows-x64-setup.exe' },
+        { name: 'vnt-remote-0.1.0-macos-arm64.dmg' },
+      ],
     };
     const body = appendDownloadTable(release, null, source);
     expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) | DMG 安装版 |');
-    expect(body.indexOf(desktopBase + 'vnt-remote-0.1.0-macos-arm64.dmg')).toBeLessThan(
-      body.indexOf(desktopBase + 'VNT-macos-arm64-portable.app.zip'),
-    );
+    expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-macos-arm64.dmg');
   });
 
   it('uses the configured release tag even when the draft exposes temporary asset URLs', () => {

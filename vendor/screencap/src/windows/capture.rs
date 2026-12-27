@@ -24,8 +24,23 @@ pub struct ScreenGrabber {
 }
 
 impl ScreenGrabber {
+    pub fn is_dxgi(&self) -> bool {
+        matches!(self.backend, CaptureBackend::Dxgi(_))
+    }
+
+    pub fn dxgi_refresh_hz(&self) -> Option<u32> {
+        match &self.backend {
+            CaptureBackend::Dxgi(grabber) => grabber.refresh_hz(),
+            _ => None,
+        }
+    }
+
     pub fn new_hdr(monitor: &Monitor) -> io::Result<Self> {
-        Ok(Self { backend: CaptureBackend::Graphics(graphics_capture::ScreenGrabber::with_hdr(monitor, true)?) })
+        Ok(Self {
+            backend: CaptureBackend::Graphics(graphics_capture::ScreenGrabber::with_hdr(
+                monitor, true,
+            )?),
+        })
     }
     pub fn cursor_embedded(&self) -> bool {
         match &self.backend {
@@ -35,9 +50,16 @@ impl ScreenGrabber {
     }
     /// GPU-capable backends return an immutable texture; GDI requests CPU fallback.
     pub fn next_native_frame(&mut self) -> io::Result<Option<std::sync::Arc<super::NativeFrame>>> {
+        self.next_native_frame_wait(0)
+    }
+    /// Allow DXGI to rendezvous with a desktop update just after the capture tick.
+    pub fn next_native_frame_wait(
+        &mut self,
+        timeout_ms: u32,
+    ) -> io::Result<Option<std::sync::Arc<super::NativeFrame>>> {
         match &mut self.backend {
             CaptureBackend::Graphics(g) => g.next_native_frame().map(Some),
-            CaptureBackend::Dxgi(g) => g.next_native_frame().map(Some),
+            CaptureBackend::Dxgi(g) => g.next_native_frame(timeout_ms).map(Some),
             CaptureBackend::Gdi(_) => Ok(None),
         }
     }

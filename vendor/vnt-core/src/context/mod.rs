@@ -358,12 +358,6 @@ impl NetworkRoute {
     pub fn new(network: SharedNetworkAddr) -> Self {
         Self { network }
     }
-
-    /// 检查 IP 是否属于当前应用网络。
-    pub fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        self.network.get().is_some()
-            && crate::connection_id::ConnectionId::from_encoded(u32::from(*ip)).is_ok()
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
