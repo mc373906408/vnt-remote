@@ -4,6 +4,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VNT_VIDEO_SDK");
     println!("cargo:rerun-if-changed=native");
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "linux" {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("native/linux.cpp")
+            .compile("vnt_linux_decoder");
+        for lib in ["avcodec", "avutil", "swscale"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+        return;
+    }
     if !matches!(target.as_str(), "windows" | "macos") {
         return;
     }
@@ -73,7 +84,7 @@ fn main() {
             sdk.join("bin").display()
         );
     }
-    // Cargo and tauri dev binaries need the same app-local DLLs as release ZIPs.
+    // Developer builds load the same app-local DLLs as the installer.
     if target == "windows" {
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let profile = out_dir

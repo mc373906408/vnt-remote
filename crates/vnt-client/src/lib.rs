@@ -494,6 +494,13 @@ impl InputArg {
     }
 }
 
+fn path_probe_interval() -> tokio::time::Interval {
+    let mut probes = tokio::time::interval(Duration::from_millis(50));
+    // Replaying missed ticks after suspension queues two stale probes per tick.
+    probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    probes
+}
+
 /// 连接并建立会话，返回句柄与前端需要的会话信息。
 ///
 /// `clipboard` 是进程内剪贴板同步服务：本会话注册后，本机剪贴板变化
@@ -982,7 +989,7 @@ pub async fn connect_with(
         tasks.push(tokio::spawn(async move {
             // Keep a 50 ms path sample for pacing/FEC feedback. QUIC's own RTT
             // remains authoritative; this probe captures application delay too.
-            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            let mut interval = path_probe_interval();
             loop {
                 tokio::select! {
                     biased;
@@ -1455,6 +1462,20 @@ pub async fn send_input_events(
         send_input(tx, event).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn path_probes_skip_suspended_time_without_flooding_control() {
+    use futures_util::FutureExt;
+
+    let mut probes = path_probe_interval();
+    probes.tick().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    probes.tick().await;
+    assert!(probes.tick().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(probes.tick().now_or_never().is_some());
 }
 
 #[cfg(test)]

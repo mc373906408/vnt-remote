@@ -2,13 +2,16 @@
 //! 使用 Quality 码控和平均目标码率，允许各帧输出大小随内容变化。
 
 use crate::color;
-use crate::{EncodeError, EncodeParams, EncodedPacket, VideoEncoder};
+use crate::{
+    EncodeError, EncodeParams, EncodedPacket, QualityTier, ReconfigureResult, VideoEncoder,
+};
 
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode,
 };
 use openh264::formats::YUVSlices;
 use openh264::OpenH264API;
+use openh264_sys2::{SBitrateInfo, ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL};
 
 pub struct OpenH264Encoder {
     encoder: Option<Encoder>,
@@ -16,6 +19,7 @@ pub struct OpenH264Encoder {
     /// I420 转换目标（复用）：由 BGRA 直接转换
     i420: Vec<u8>,
     force_idr: bool,
+    initialized: bool,
 }
 
 impl OpenH264Encoder {
@@ -25,6 +29,7 @@ impl OpenH264Encoder {
             params: None,
             i420: Vec::new(),
             force_idr: false,
+            initialized: false,
         })
     }
 
@@ -55,13 +60,53 @@ impl VideoEncoder for OpenH264Encoder {
         "openh264"
     }
 
+    fn reconfigure(
+        &mut self,
+        p: &EncodeParams,
+        _quality: QualityTier,
+    ) -> Result<ReconfigureResult, EncodeError> {
+        p.validate()?;
+        if let (Some(old), Some(encoder)) = (self.params, &mut self.encoder) {
+            let mut updated = old;
+            updated.bitrate_kbps = p.bitrate_kbps;
+            updated.peak_bitrate_kbps = p.peak_bitrate_kbps;
+            if updated == *p {
+                if old.bitrate_kbps == p.bitrate_kbps {
+                    self.params = Some(*p);
+                    return Ok(ReconfigureResult::Unchanged);
+                }
+                // The Rust wrapper initializes the native context on the first encode.
+                if self.initialized {
+                    let mut rate = SBitrateInfo {
+                        iLayer: SPATIAL_LAYER_ALL,
+                        iBitrate: (p.bitrate_kbps * 1000) as i32,
+                    };
+                    // SAFETY: SetOption consumes the exact bitrate structure synchronously
+                    // on the encoder thread and keeps no pointer to it.
+                    let status = unsafe {
+                        encoder.raw_api().set_option(
+                            ENCODER_OPTION_BITRATE,
+                            std::ptr::from_mut(&mut rate).cast(),
+                        )
+                    };
+                    if status == 0 {
+                        self.params = Some(*p);
+                        return Ok(ReconfigureResult::Applied);
+                    }
+                }
+            }
+        }
+        self.configure(p)?;
+        Ok(ReconfigureResult::Rebuilt {
+            quality_applied: false,
+        })
+    }
+
     fn configure(&mut self, p: &EncodeParams) -> Result<(), EncodeError> {
         if p.full_chroma || p.hdr {
             return Err(EncodeError::Unsupported);
         }
         p.validate()?;
-        // 当前封装用重建应用参数变化。OpenH264 底层 SetOption 支持运行时
-        // 调参，此处尚未接入；不能只修改 params 而不更新实际编码器。
         let rebuild = self
             .params
             .map(|old| {
@@ -74,6 +119,7 @@ impl VideoEncoder for OpenH264Encoder {
             .unwrap_or(true);
         if rebuild || self.encoder.is_none() {
             self.encoder = Some(Self::build(p)?);
+            self.initialized = false;
             log::info!(
                 "openh264 使用 Quality 码控，平均目标 {} kbps",
                 p.bitrate_kbps
@@ -123,6 +169,7 @@ impl VideoEncoder for OpenH264Encoder {
         let packet = enc
             .encode(&yuv)
             .map_err(|e| EncodeError::Encode(format!("openh264 encode: {e}")))?;
+        self.initialized = true;
         let keyframe = matches!(packet.frame_type(), FrameType::IDR | FrameType::I);
         let data = packet.to_vec();
         if data.is_empty() {
@@ -168,6 +215,25 @@ mod tests {
             .encode(&vec![80; 64 * 48 * 4], 0, &mut output)
             .unwrap();
         assert!(output.iter().any(|p| !p.data.is_empty()));
+    }
+
+    #[test]
+    fn live_bitrate_adjustment_keeps_the_reference_chain() {
+        let mut encoder = OpenH264Encoder::new().unwrap();
+        let mut params = EncodeParams::new(320, 180, 60, 30000);
+        encoder.configure(&params).unwrap();
+        let bgra = vec![80; 320 * 180 * 4];
+        let mut output = Vec::new();
+        encoder.encode(&bgra, 0, &mut output).unwrap();
+        assert!(output[0].keyframe);
+        params.bitrate_kbps = 22929;
+        assert_eq!(
+            encoder.reconfigure(&params, QualityTier::Speed).unwrap(),
+            ReconfigureResult::Applied
+        );
+        output.clear();
+        encoder.encode(&bgra, 17, &mut output).unwrap();
+        assert!(!output[0].keyframe);
     }
 
     #[test]

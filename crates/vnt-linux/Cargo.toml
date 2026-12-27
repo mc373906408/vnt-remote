@@ -1,0 +1,19 @@
+[package]
+name="vnt-linux"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vnt-proto.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard"] }
+libc = "0.2"
+anyhow.workspace = true
+arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

@@ -52,6 +52,6 @@ export function stageVideoRuntime(
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve('scripts/stage-video-runtime.mjs')) {
-  const destination = resolve('src-tauri/native-runtime');
+  const destination = resolve(process.argv[2] || 'desktop/native-runtime');
   stageVideoRuntime(destination);
 }

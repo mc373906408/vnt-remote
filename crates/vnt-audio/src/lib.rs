@@ -1,9 +1,12 @@
 //! Low latency system audio. Native COM objects and codec states stay on their owner threads.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod format;
 pub mod jitter;
 pub mod opus;
 mod playback;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod win;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "macos")]
@@ -21,11 +24,11 @@ pub struct PlaybackDevice {
 
 /// Only active render endpoints are selectable; never enumerates microphones.
 pub fn list_playback_devices() -> Result<Vec<PlaybackDevice>, String> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         win::list_playback_devices()
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Ok(Vec::new())
     }
@@ -205,7 +208,7 @@ fn capture_run(
         }
         return Ok(());
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         let mut capture = win::Capture::open()?;
         let mut resampler = format::Resampler::new(capture.rate(), 48000);
@@ -228,7 +231,7 @@ fn capture_run(
         }
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err("system audio requires Windows".into())
     }

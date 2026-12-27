@@ -1,9 +1,8 @@
-import { Buffer } from 'node:buffer';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertGenericUpdaterBinary, stageInnoPayload } from './package-inno.mjs';
+import { stageInnoPayload } from './package-inno.mjs';
 
 const temporaryDirectories = [];
 
@@ -15,15 +14,15 @@ function makeRepositoryFixture() {
     mkdirSync(join(fullPath, '..'), { recursive: true });
     writeFileSync(fullPath, contents);
   };
-  write('target/release/vnt-remote.exe', `MZ${'__TAURI_BUNDLE_TYPE_VAR_UNK'}PE`);
-  write('src-tauri/binaries/vnt-service-x86_64-pc-windows-msvc.exe', 'service');
-  write('src-tauri/native-runtime/avcodec-61.dll', 'codec');
-  write('src-tauri/native-runtime/avutil-59.dll', 'util');
-  write('src-tauri/native-runtime/vnt-x264-worker.exe', 'x264 worker');
-  write('src-tauri/native-runtime/licenses/x264-worker/COPYING', 'x264 worker license');
-  write('src-tauri/native-runtime/licenses/VPL.txt', 'VPL license');
-  write('src-tauri/native-runtime/licenses/x265-COPYING.txt', 'x265 license');
-  write('src-tauri/licenses/openh264-LICENSE.txt', 'OpenH264 license');
+  write('target/release/vnt-remote.exe', 'native app');
+  write('target/release/vnt-service.exe', 'service');
+  write('desktop/native-runtime/avcodec-61.dll', 'codec');
+  write('desktop/native-runtime/avutil-59.dll', 'util');
+  write('desktop/native-runtime/vnt-x264-worker.exe', 'x264 worker');
+  write('desktop/native-runtime/licenses/x264-worker/COPYING', 'x264 worker license');
+  write('desktop/native-runtime/licenses/VPL.txt', 'VPL license');
+  write('desktop/native-runtime/licenses/x265-COPYING.txt', 'x265 license');
+  write('desktop/licenses/openh264-LICENSE.txt', 'OpenH264 license');
   write('vendor/vnt-core/LICENSE', 'vnt license');
   write('crates/vnt-regions/LICENSE', 'uulan license');
   write('vendor/opus/COPYING', 'opus license');
@@ -39,20 +38,15 @@ afterEach(() => {
 
 describe('Inno Setup packaging', () => {
   it('skips the Inno wizard and system reboot only for updater launches', () => {
-    const config = JSON.parse(readFileSync(resolve('src-tauri/tauri.conf.json'), 'utf8'));
-    const windows = config.plugins.updater.windows;
-    // Tauri's passive mode sends the NSIS /P flag. Inno needs /SILENT as well.
-    expect(windows.installMode).toBe('passive');
-    expect(windows.installerArgs).toEqual(
-      expect.arrayContaining(['/SP-', '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART']),
-    );
-    const script = readFileSync(resolve('src-tauri/installer/vnt-remote.iss'), 'utf8');
+    const updater = readFileSync(resolve('desktop/src/updates.rs'), 'utf8');
+    expect(updater).toContain('/UPDATE /R /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART');
+    const script = readFileSync(resolve('desktop/installer/vnt-remote.iss'), 'utf8');
     expect(script).toContain("HasCommandLineParam('/R')");
     expect(script).toContain('Check: ShouldRestartAfterUpdate');
   });
 
   it('lets Inno Setup request elevation without relaunching the same installer', () => {
-    const script = readFileSync(resolve('src-tauri/installer/vnt-remote.iss'), 'utf8');
+    const script = readFileSync(resolve('desktop/installer/vnt-remote.iss'), 'utf8');
 
     expect(script).toMatch(/^PrivilegesRequired=admin$/m);
     expect(script).not.toContain("ExpandConstant('{srcexe}')");
@@ -62,12 +56,11 @@ describe('Inno Setup packaging', () => {
     const root = makeRepositoryFixture();
     const result = stageInnoPayload({
       root,
-      target: 'x86_64-pc-windows-msvc',
       version: '0.2.0-beta.1',
     });
 
     expect(readFileSync(join(result.stageDirectory, 'vnt-remote.exe'), 'utf8')).toContain(
-      '__TAURI_BUNDLE_TYPE_VAR_UNK',
+      'native app',
     );
     expect(readFileSync(join(result.stageDirectory, 'vnt-service.exe'), 'utf8')).toBe('service');
     expect(readFileSync(join(result.stageDirectory, 'avcodec-61.dll'), 'utf8')).toBe('codec');
@@ -92,16 +85,5 @@ describe('Inno Setup packaging', () => {
     );
     expect(result.installerPath).toContain('vnt-remote-0.2.0-beta.1-windows-x64-setup.exe');
     expect(result).not.toHaveProperty('updaterPath');
-  });
-
-  it('requires exactly one generic Tauri bundle marker', () => {
-    expect(() => assertGenericUpdaterBinary(Buffer.from('no marker'))).toThrow(
-      'Expected one generic Tauri updater marker',
-    );
-    expect(() =>
-      assertGenericUpdaterBinary(
-        Buffer.from('__TAURI_BUNDLE_TYPE_VAR_UNK __TAURI_BUNDLE_TYPE_VAR_UNK'),
-      ),
-    ).toThrow('Expected one generic Tauri updater marker');
   });
 });

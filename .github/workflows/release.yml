@@ -57,8 +57,8 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      VNT_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      VNT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -103,16 +103,17 @@ jobs:
           }
       - name: Build Inno Setup installer
         run: npm run build:installed
+      - run: python scripts/package-sdk.py
       - name: Sign and upload Windows installer
         shell: pwsh
         run: |
-          $version = node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)"
           $installPackages = @(Get-ChildItem -LiteralPath target/release/bundle/inno -Filter '*-windows-x64-setup.exe')
           if ($installPackages.Count -ne 1) { throw 'Expected one Inno Setup installer' }
-          npm run tauri -- signer sign --app-version $version $installPackages[0].FullName
+          cargo run --locked --manifest-path tools/update-signer/Cargo.toml -- $installPackages[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path "$($installPackages[0].FullName).sig")) { throw 'Tauri updater signature was not created' }
-          gh release upload $env:RELEASE_TAG $installPackages[0].FullName "$($installPackages[0].FullName).sig" --repo $env:RELEASE_REPOSITORY --clobber
+          if (!(Test-Path "$($installPackages[0].FullName).sig")) { throw 'Minisign updater signature was not created' }
+          $sdk = Get-Item target/release/bundle/sdk/*-windows-x64-sdk.zip
+          gh release upload $env:RELEASE_TAG $sdk.FullName $installPackages[0].FullName "$($installPackages[0].FullName).sig" --repo $env:RELEASE_REPOSITORY --clobber
 
   macos:
     needs: prepare
@@ -122,8 +123,8 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      VNT_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      VNT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -143,17 +144,44 @@ jobs:
       - name: Validate release version
         run: node scripts/prepare-release.mjs
       - run: npm run build:macos-dmg
+      - run: python3 scripts/package-sdk.py
       - name: Upload macOS DMG and updater archive
         run: |
           archives=(target/release/bundle/updater/*-macos-arm64.app.tar.gz)
           if [[ ${#archives[@]} -ne 1 ]]; then echo 'Expected one macOS updater archive' >&2; exit 1; fi
           gh release upload "$RELEASE_TAG" \
+            target/release/bundle/sdk/*-macos-arm64-sdk.tar.gz \
             target/release/bundle/dmg/*-macos-arm64.dmg \
             "${archives[0]}" "${archives[0]}.sig" \
             --repo "$RELEASE_REPOSITORY" --clobber
 
+  linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_REPOSITORY: ${{ vars.RELEASE_REPOSITORY || 'vnt-dev/vnt-remote' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake libclang-dev protobuf-compiler dpkg-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libsecret-1-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxtst-dev libx11-dev \
+            libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - run: bash scripts/package-linux.sh
+      - name: Upload Ubuntu installer and SDK
+        run: |
+          gh release upload "$RELEASE_TAG" target/release/bundle/deb/*-linux-x64.deb \
+            target/release/bundle/sdk/*-linux-x64-sdk.tar.gz --repo "$RELEASE_REPOSITORY" --clobber
+
   release-notes:
-    needs: [windows, macos]
+    needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}

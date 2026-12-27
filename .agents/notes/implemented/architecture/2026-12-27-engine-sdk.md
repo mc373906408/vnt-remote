@@ -1,0 +1,45 @@
+# Agent Note: 桌面核心与 C 动态库共享会话和画面
+
+Status: implemented
+
+## Problem
+
+主控会话已有媒体出口，但连接管理、解码队列、设备探测和控制反馈仍依赖应用。其他软件需要内嵌画面或直接消费像素，逐帧转 BGRA 会增加带宽和颜色转换开销。
+
+## Decision
+
+桌面与动态库复用 vnt-engine。C 调用者按会话取最新完整 YUV 画面，读完显式释放。屏幕、流代次、颜色、步长及独立光标与画面一起管理。原生绑定在宿主绘制线程进行。应用层持有 CPUI 和 GPUI，Linux 的屏幕和键鼠共享受桌面会话授权约束。
+
+ABI 1 的结构和返回码以 [C 头文件](../../../../sdk/include/vnt_remote.h) 为准。AUTO_YUV 保留 NV12 和 I420。十位 4:2:0 统一为高十位有效的 P010，4:4:4 统一为 I444 或低十位有效的 I44410。半平面和打包格式按可见范围解包。区域流只交付完成合成的画布。宿主按有符号步长读取各平面，主动调用 vnt_frame_read 时按可见行紧密复制。BGRA 由宿主显式选择。独立光标的修订号不产生新的画面租约。
+
+每个会话最多持有三张帧和一个在途任务。已有三张租约时返回 VNT_BUSY。没有新画面或回读未完成时返回 VNT_AGAIN。切屏时先收回在途任务的结果，按流、代次和 epoch 拦截过期结果。旧租约在原会话释放，持有租约时断开返回 VNT_BUSY。硬解回读保留独立存储，[Linux 实现](2026-12-27-linux-desktop.md)在同一画面上共享一次回读。软件解码直接持有像素缓冲区。
+
+SDK 回读线程从本会话的空闲列表取出一块主存。Windows 和 macOS 的直接 YUV 下载、需要重排的公开平面和各平台的 BGRA 输出都可复用这块内存。打包的硬件纹理另有临时下载区，解包期间源和目标独立。每次成功交付生成新编号。只有按原会话释放该编号后，内存才能回到空闲列表。工作线程和宿主分别持有互斥的槽，合计最多三槽。
+
+VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和像素准备耗时。统计区间用快照差值，单次取帧后读取 lastCaptureStartUs 可去重。窗口提交单独进入 renderer 的流水线统计。[示例与测量口径](../../../../sdk/README.md)
+
+## 关联笔记审计
+
+[远控窗口](../../implemented/architecture/2026-12-10-gpui-remote-windows.md)、[画布](../../implemented/architecture/2026-12-23-uulan-region-video.md)、[色度和 HDR](../../implemented/architecture/2026-12-08-independent-chroma-hdr.md)及[安卓](../../implemented/feature/2026-12-27-android-full-frame-quic.md)分别持有展示、参考、格式和移动端协商约束。[更新](../../implemented/process/2026-12-22-signed-in-app-updates.md)和[本机控制面](../../implemented/feature/2026-12-21-agent-control-plane.md)涉及桌面迁移。其余命中为驱动、打包或历史测试。现有提案没有重复的公共 ABI 决策。
+
+## Alternatives considered
+
+只绑定窗口能保持最短展示路径，但宿主无法自行合成。固定 BGRA 简化 GUI 绘制，却让视频软件多做一次转换。导出 GPU 纹理可减少回读，跨设备同步和所有权契约需要后续版本独立定义。
+
+## Testing
+
+在双路 Xeon Silver 4314 和 RTX 4070 上解包 Linux x64 SDK。Xvfb 源桌面经 NVENC、QUIC 回环和 NVDEC 交付 NV12。预热 4 秒，每轮稳态至少 60 秒。每张帧按源采集时间去重，调用 `vnt_frame_read` 显式复制一次再释放。准备时间取相邻 `totalPreparationUs` 的差，主控进程 CPU 以一个逻辑核为 100%。
+
+| 分辨率与编码 | 独立帧 | fps | 准备 P95 ms | 复制 P95 ms | 主控 CPU | 可见像素 MiB/s | 整机内存读 / 写 MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1080p H.264 | 3600 | 59.999 | 0.767 | 0.714 | 12.69% | 177.98 | 3200.74 / 1907.38 |
+| 1080p HEVC | 3600 | 60.000 | 0.783 | 0.748 | 13.34% | 177.98 | 3155.35 / 2008.25 |
+| 3840×2160 HEVC | 2767 | 46.115 | 1.420 | 2.474 | 21.22% | 547.17 | 13204.34 / 8276.13 |
+
+`perf stat -a` 汇总两个插槽的 12 组 `uncore_imc` 读写 CAS 计数，包含源桌面绘制、采集、编解码、主控复制和其他进程。测量前后各取 10 秒基线，整机读 / 写分别为 542.27 / 254.43 和 512.52 / 234.94 MiB/s。显存带宽需单独测量。原始计数见本地 `target/verify030-resume/bw-0.3.0.json`，前一次取帧测试见 `target/verify030-resume/rtx4070-lease.json`。
+
+在解压后的 SDK 运行 CMake 示例和 [X11 集成用例](../../../../sdk/linux_integration.cpp)，覆盖三租约上限、跨会话误释放、双会话、复制、颜色、窗口重建、重连和输入复位。vnt-render 的 output 测试覆盖奇数边长、负步长、裁剪与十位排列。Linux 的集成结果不覆盖 Windows 和 Mac 的高色度、HDR 与区域画布实机验收。窗口沿用[实机帧率验收](../testing/2026-12-24-1080p59-acceptance-floor.md)。
+
+## Consequences
+
+慢消费者只跳过该出口的旧帧。宿主承担轮询和显式释放责任。高分辨率时，GPU 回读和额外的显式复制各自占用带宽。复用槽省去逐帧分配，代价是降低分辨率后仍可能保留高分辨率时的容量，断开会话时回收。窗口与取帧共享解码结果，两个出口的统计各自反映对应的交付环节。

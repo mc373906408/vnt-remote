@@ -5,20 +5,10 @@ use std::{
     collections::VecDeque,
     ffi::{c_char, c_void, CStr},
     ptr::NonNull,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Viewport {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-    pub window_width: u32,
-    pub window_height: u32,
-    pub visible: bool,
-}
+pub use crate::presentation::{Devices, Viewport};
 #[repr(C)]
 struct NativeViewport {
     x: u32,
@@ -272,12 +262,13 @@ impl Gpu {
         frame: &Frame,
         viewport: Viewport,
         cursor: &crate::cursor::Overlay,
+        mut pixels: Vec<u8>,
     ) -> Result<Vec<u8>> {
         let byte_len = (viewport.window_width as usize)
             .checked_mul(viewport.window_height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| anyhow::anyhow!("Frame preview dimensions overflow"))?;
-        let mut pixels = vec![0; byte_len];
+        pixels.resize(byte_len, 0);
         let mut message = [0; 512];
         if unsafe {
             vnt_gpu_validation_pixels(
@@ -303,7 +294,7 @@ impl Gpu {
         viewport: Viewport,
         cursor: &crate::cursor::Overlay,
     ) -> Result<Vec<u8>> {
-        self.readback_rgba8(frame, viewport, cursor)
+        self.readback_rgba8(frame, viewport, cursor, Vec::new())
     }
 }
 
@@ -521,22 +512,6 @@ impl Drop for WindowPainter {
         unsafe {
             vnt_gpu_window_painter_destroy(self.raw.as_ptr());
         }
-    }
-}
-pub struct Devices(Mutex<Arc<Gpu>>);
-impl Devices {
-    pub fn new(gpu: Arc<Gpu>) -> Self {
-        Self(Mutex::new(gpu))
-    }
-    pub fn current(&self) -> Arc<Gpu> {
-        self.0.lock().unwrap().clone()
-    }
-    pub fn recover(&self) -> Result<Arc<Gpu>> {
-        let mut gpu = self.0.lock().unwrap();
-        if gpu.is_lost() {
-            *gpu = Gpu::new()?;
-        }
-        Ok(gpu.clone())
     }
 }
 pub struct Display {

@@ -9,20 +9,23 @@ pub mod image;
 mod listener;
 #[cfg(windows)]
 pub mod native;
-#[cfg(target_os = "macos")]
-#[path = "macos/native.rs"]
+#[cfg(unix)]
+#[path = "unix/native.rs"]
 pub mod native;
 #[cfg(windows)]
 mod snapshot;
 #[cfg(windows)]
 pub mod source;
-#[cfg(target_os = "macos")]
-#[path = "macos/source.rs"]
+#[cfg(unix)]
+#[path = "unix/source.rs"]
 pub mod source;
 #[cfg(windows)]
 pub mod win;
 #[cfg(target_os = "macos")]
 #[path = "macos/win.rs"]
+pub mod win;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
 pub mod win;
 
 use std::path::PathBuf;

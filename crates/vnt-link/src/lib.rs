@@ -625,21 +625,32 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn subscription_failures_reach_status_and_stop_cancels_retry() {
-        // A syntactically valid subscription pointing at an unusable local port.
-        let subscription = concat!(
-            "vnt2://join/2/",
-            "eyJ2IjoyLCJzZXJ2ZXIiOiJ0Y3A6Ly8xMjcuMC4wLjE6MCIsImNlcnRfbW9kZSI6ImZpbmdlcjpiMjI1Y2YyOGU5MjFlM2RkMzBmNDQ1MGEwZDdmZDRjMzk5M2E1ZWExZGEzN2I5OTRiYjY3NWY3YjljZDk2MjJmIiwiam9pbl9pZCI6InRlc3QiLCJjcmVkZW50aWFsX2tleSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEifQ"
-        );
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use vnt_core::managed_config::SUBSCRIPTION_PREFIX;
+
+        // Some systems silently drop connections to port zero. Close an accepted
+        // loopback socket instead so the first attempt fails before the retry.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("tcp://{}", server.local_addr().unwrap());
+        let payload = serde_json::json!({
+            "v": 2,
+            "server": address,
+            "cert_mode": format!("finger:{}", "ab".repeat(32)),
+            "join_id": "test",
+            "credential_key": URL_SAFE_NO_PAD.encode([0u8; 32]),
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let link = Arc::new(ServerLink::default());
         link.configure(LinkConfig {
             enabled: true,
             mode: "subscription".into(),
-            subscription: subscription.into(),
+            subscription: format!("{SUBSCRIPTION_PREFIX}{encoded}"),
             ..Default::default()
         })
         .await
         .unwrap();
         let status = tokio::time::timeout(Duration::from_secs(5), async {
+            drop(server.accept().await.unwrap());
             loop {
                 let status = link.snapshot().await;
                 if status.error.is_some() {
@@ -652,7 +663,7 @@ mod tests {
         .expect("subscription failure must become visible before the next retry");
         assert_eq!(status.phase, "reconnecting");
         let error = status.error.unwrap();
-        assert!(error.contains("tcp://127.0.0.1:0"), "{error}");
+        assert!(error.contains(&address), "{error}");
         assert!(error.contains("正在重试"), "{error}");
         assert!(
             !error.contains("AAAAAAAA"),

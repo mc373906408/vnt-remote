@@ -1,4 +1,4 @@
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 use crate::{format::Resampler, jitter::JitterBuffer};
 use crate::{jitter::MAX_BUFFER_FRAMES, Worker};
 use std::collections::VecDeque;
@@ -136,7 +136,7 @@ fn render_run(
     stop: &AtomicBool,
     device_id: Option<&str>,
 ) -> Result<(), String> {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         let mut render = crate::win::Render::open_on_device(device_id)?;
         let mut player = Player::new(input.clone(), render.rate())?;
@@ -159,14 +159,14 @@ fn render_run(
         input.lock().unwrap().local_ready = false;
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (input, stop, device_id);
         Err("native playback requires Windows".into())
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 pub(crate) struct Player {
     input: Arc<Mutex<Input>>,
     revision: u64,
@@ -175,11 +175,11 @@ pub(crate) struct Player {
     rate: u32,
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn clock_ratio(queued: usize, target: usize) -> f64 {
     (1.0 + (queued as f64 - target as f64) * 0.001).clamp(0.995, 1.005)
 }
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 impl Player {
     fn new(input: Arc<Mutex<Input>>, rate: u32) -> Result<Self, String> {
         Ok(Self {
@@ -276,7 +276,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "requires actual Windows default audio devices; renders silence only"]
     fn default_device_capture_and_silent_render_probe() {

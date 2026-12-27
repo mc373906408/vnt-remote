@@ -630,7 +630,7 @@ pub struct Keyboard(*mut c_void);
 // Native event delivery is marshalled to the main queue; reads are serialized by one worker.
 unsafe impl Send for Keyboard {}
 impl Keyboard {
-    /// `window` must be a live NSWindow obtained from Tauri. The native object retains it.
+    /// `window` must be a live NSWindow. The native object retains it.
     ///
     /// # Safety
     /// The address must point to an NSWindow in this process.

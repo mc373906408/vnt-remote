@@ -89,6 +89,11 @@ pub fn require_region<'a>(
     region.resolve(monitors).map_err(CaptureError::Create)
 }
 
+#[cfg(target_os = "linux")]
+pub fn monitor_orientation(_: &str) -> u32 {
+    0
+}
+
 #[cfg(target_os = "macos")]
 pub fn monitor_orientation(name: &str) -> u32 {
     crate::macos::Monitor::all()

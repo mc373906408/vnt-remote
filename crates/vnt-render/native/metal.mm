@@ -321,3 +321,30 @@ extern "C" int vnt_gpu_validation_pixels(void *raw,const VntFrameInfo *frame,con
         [texture getBytes:out bytesPerRow:v->window_width*4 fromRegion:MTLRegionMake2D(0,0,v->window_width,v->window_height) mipmapLevel:0];return 0;
     }catch(const std::exception &e){metal_error(error,size,e.what());return -1;}}
 }
+
+extern "C" int vnt_download_planes(void *device, const VntFrameInfo *frame,
+                                    uint8_t *out, size_t pitch, size_t capacity) {
+    @autoreleasepool {
+        auto gpu = *static_cast<MetalHandle *>(device);
+        auto staging = [gpu->device newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        if (!staging) return -1;
+        auto cmd = [gpu->queue commandBuffer];
+        auto blit = [cmd blitCommandEncoder];
+        if (!blit) return -1;
+        size_t offset = 0;
+        for (unsigned i = 0; i < (frame->format >= 10 ? 1u : 2u); ++i) {
+            id<MTLTexture> tex = (__bridge id<MTLTexture>)frame->textures[i];
+            if (!tex || tex.height > (capacity - offset) / pitch) return -1;
+            [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                      sourceSize:MTLSizeMake(tex.width,tex.height,1) toBuffer:staging destinationOffset:offset
+                      destinationBytesPerRow:pitch destinationBytesPerImage:pitch * tex.height];
+            offset += pitch * tex.height;
+        }
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return -1;
+        std::memcpy(out, staging.contents, offset);
+        return 0;
+    }
+}

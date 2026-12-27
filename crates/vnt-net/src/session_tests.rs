@@ -321,7 +321,7 @@ async fn next(channel: &mut SessionChannel, predicate: impl Fn(&Msg) -> bool) ->
 }
 async fn next_inner(
     channel: &mut SessionChannel,
-    predicate: impl Fn(&Msg) -> bool,
+    mut predicate: impl FnMut(&Msg) -> bool,
     client: bool,
 ) -> Msg {
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -419,25 +419,23 @@ async fn pair(h: &mut Harness, tcp: bool) -> (SessionChannel, SessionChannel) {
         unreachable!()
     };
     assert_eq!(w.session_token.len(), 32);
-    next(
-        &mut client,
-        |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available),
-    )
-    .await;
-    next_server(
-        &mut server,
-        |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available),
-    )
-    .await;
-    if tcp {
-        next(
-            &mut client,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==2 && s.available),
-        )
-        .await;
-        next_server(
-            &mut server,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==2 && s.available),
+    // Independent sockets can finish binding in either order on each peer.
+    for (channel, is_client) in [(&mut client, true), (&mut server, false)] {
+        let mut files_ready = false;
+        let mut media_ready = !tcp;
+        next_inner(
+            channel,
+            |msg| {
+                if let Msg::TransportState(state) = msg {
+                    match state.kind as usize {
+                        FILES => files_ready = state.available,
+                        MEDIA if tcp => media_ready = state.available,
+                        _ => {}
+                    }
+                }
+                files_ready && media_ready
+            },
+            is_client,
         )
         .await;
     }
@@ -715,7 +713,11 @@ async fn expired_or_wrong_role_binding_does_not_disrupt_the_existing_session() {
 #[tokio::test]
 async fn saturated_file_receive_queue_does_not_block_control_or_media() {
     let mut h = harness().await;
-    let (mut client, server) = pair(&mut h, true).await;
+    let (client, server) = pair(&mut h, true).await;
+    let (reader, _client_writer) = client.into_split();
+    let [mut control, incoming_files, mut media] = reader
+        .into_message_lanes()
+        .unwrap_or_else(|_| panic!("expected a managed session"));
     let (_input, mut output) = server.into_split();
     let mut files = output.fork().unwrap();
     let flood = tokio::spawn(async move {
@@ -732,7 +734,13 @@ async fn saturated_file_receive_queue_does_not_block_control_or_media() {
                 .unwrap();
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while incoming_files.receiver.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("file receive queue did not fill");
     output
         .send(&Msg::Pong(pb::Pong { timestamp_ms: 17 }))
         .await
@@ -746,13 +754,19 @@ async fn saturated_file_receive_queue_does_not_block_control_or_media() {
         }))
         .await
         .unwrap();
-    // Do not read the file lane while waiting for control and media.
-    next(
-        &mut client,
-        |m| matches!(m,Msg::Pong(p) if p.timestamp_ms==17),
-    )
-    .await;
-    next(&mut client, |m| matches!(m, Msg::VideoFrame(_))).await;
+    // Each socket can arrive first. A combined recv would also drain the file queue.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let msg = control.recv().await.expect("control lane closed");
+            if matches!(msg, Msg::Pong(p) if p.timestamp_ms == 17) {
+                break;
+            }
+        }
+        assert!(matches!(media.recv().await, Some(Msg::VideoFrame(f)) if f.pts_ms == 1));
+    })
+    .await
+    .expect("control or media stalled behind files");
+    assert_eq!(incoming_files.receiver.capacity(), 0);
     flood.abort();
 }
 

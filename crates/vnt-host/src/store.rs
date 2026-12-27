@@ -6,7 +6,8 @@ use std::{io::Write, os::unix::fs::PermissionsExt, path::Path};
 struct Stored {
     #[serde(flatten)]
     config: AppConfig,
-    #[serde(rename = "passwordKeychain")]
+    #[cfg_attr(target_os = "macos", serde(rename = "passwordKeychain"))]
+    #[cfg_attr(target_os = "linux", serde(rename = "passwordSecretService"))]
     account: String,
 }
 pub fn load_from(path: &Path) -> anyhow::Result<AppConfig> {
@@ -101,7 +102,32 @@ pub fn save_at(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
+/// Opaque account references for per-user desktop destinations.
+pub fn save_device_passwords(account: &str, passwords: &str) -> Result<(), String> {
+    secret(&serde_json::json!({"account": account, "password": passwords})).map(|_| ())
+}
+
+pub fn device_passwords(account: &str) -> Result<String, String> {
+    let value = secret(&serde_json::json!({"account": account}))?;
+    value["password"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "无法读取设备密码".into())
+}
+
+pub fn remove_device_passwords(account: &str) -> Result<(), String> {
+    secret(&serde_json::json!({"account": account, "delete": true})).map(|_| ())
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn secret(value: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let account = value["account"]
+        .as_str()
+        .ok_or("缺少 Secret Service 账户")?;
+    let password = vnt_linux::secret(account, value["password"].as_str(), value["delete"] == true)?;
+    Ok(serde_json::json!({"password":password}))
+}
+#[cfg(all(not(test), target_os = "macos"))]
 fn secret(value: &serde_json::Value) -> Result<serde_json::Value, String> {
     vnt_macos::json(8, value)
 }
@@ -171,7 +197,12 @@ mod tests {
         save_at(&path, &cfg).unwrap();
         let data = std::fs::read_to_string(&path).unwrap();
         assert!(!data.contains("secret-password"));
-        assert!(data.contains("passwordKeychain"));
+        let json: serde_json::Value = serde_json::from_str(&data).unwrap();
+        #[cfg(target_os = "macos")]
+        let field = "passwordKeychain";
+        #[cfg(target_os = "linux")]
+        let field = "passwordSecretService";
+        assert!(json[field].as_str().is_some_and(|id| !id.is_empty()));
         assert_eq!(load_from(&path).unwrap().password, "secret-password");
         let mut saved: Stored = serde_json::from_str(&data).unwrap();
         saved.account = "missing".into();

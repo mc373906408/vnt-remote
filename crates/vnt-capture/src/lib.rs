@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 mod region;
 pub use region::*;
 
-#[cfg(all(windows, test))]
-use screencap::Region;
 #[cfg(windows)]
 use screencap::{CaptureType, Monitor, PixelFormat, ScreenGrabber};
 #[cfg(target_os = "macos")]
@@ -25,8 +23,8 @@ mod macos;
 use macos::{Monitor, ScreenGrabber};
 #[cfg(target_os = "macos")]
 use screencap::PixelFormat;
-#[cfg(all(target_os = "macos", test))]
-use screencap::Region;
+#[cfg(target_os = "linux")]
+use vnt_linux::{Monitor, ScreenGrabber};
 
 #[cfg(windows)]
 pub use screencap::NativeFrame;
@@ -149,11 +147,11 @@ impl CaptureBuffer {
 fn monitor_handle(m: &Monitor) -> usize {
     m.h_monitor().0 as usize
 }
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn monitor_handle(m: &Monitor) -> usize {
     m.index() as usize
 }
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn open_grabber_for(monitor: &Monitor, _secure: bool) -> Result<ScreenGrabber, CaptureError> {
     ScreenGrabber::new(monitor).map_err(|e| CaptureError::Create(e.to_string()))
 }
@@ -280,6 +278,15 @@ fn enumerate_monitors(probe_capture: bool) -> Result<Vec<MonitorInfo>, CaptureEr
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
                                 Err(e) => Err(CaptureError::Grab(e.to_string())),
                             }
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mut grabber = open_grabber(m)?;
+                            let mut pixels = vec![0; w as usize * h as usize * 4];
+                            grabber
+                                .read(&mut pixels)
+                                .map(|_| ())
+                                .map_err(|e| CaptureError::Grab(e.to_string()))
                         }
                         #[cfg(windows)]
                         Ok(())
@@ -852,6 +859,16 @@ fn capture_loop(
         } else {
             grabber.next_frame_region_format(&mut buf, None, PixelFormat::BGRA)
         };
+        #[cfg(target_os = "linux")]
+        let grabbed = {
+            // Damage-driven sources can remain quiet across a new subscription or IDR.
+            if tx.0.snapshot_requested.swap(false, Ordering::AcqRel) {
+                grabber.request_snapshot();
+            }
+            grabber.read(&mut buf)
+        };
+        #[cfg(target_os = "linux")]
+        let captured_at = t_frame_start;
         let (len, w, h) = match grabbed {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -998,6 +1015,7 @@ fn spawn_capture_synthetic(
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use screencap::Region;
 
     #[test]
     fn capture_regions_reject_coordinate_overflow_and_out_of_bounds_edges() {

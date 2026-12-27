@@ -58,6 +58,8 @@ pub(crate) struct Publication {
     wake: Option<crate::pacing::Event>,
     subscribers: Mutex<HashMap<u64, Subscriber>>,
     generation: AtomicU64,
+    #[cfg(target_os = "linux")]
+    pub snapshot_requested: AtomicBool,
     changed: Condvar,
     stopped: AtomicBool,
     pub(crate) target_fps: Arc<AtomicU32>,
@@ -74,6 +76,8 @@ impl Publication {
             wake: crate::pacing::Event::new(),
             subscribers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            snapshot_requested: AtomicBool::new(false),
             changed: Condvar::new(),
             stopped: AtomicBool::new(false),
             target_fps: Arc::new(AtomicU32::new(1)),

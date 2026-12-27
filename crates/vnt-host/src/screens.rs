@@ -375,6 +375,22 @@ async fn next_event(workers: &mut [Worker], next: &mut usize) -> (usize, Option<
     .await
 }
 
+// Protocol 5 carries input execution feedback in a DesktopState with no
+// desktop identity. Forward it to the viewer without invalidating the rest
+// of an in-flight input batch or reopening a paused screen.
+fn changes_screen_route(message: &Msg) -> bool {
+    match message {
+        Msg::StreamReset(_) => true,
+        Msg::DesktopState(status) => {
+            !status.ready
+                || !status.desktop.is_empty()
+                || status.generation != 0
+                || status.min_pts_ms != 0
+        }
+        _ => false,
+    }
+}
+
 fn state(workers: &[Worker], active: u32, revision: u64) -> Msg {
     Msg::ScreensState(pb::ScreensState {
         revision,
@@ -878,7 +894,20 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}
                     }
                     if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
-                    if let Msg::DesktopState(status)=&msg {w.target.info.available=status.ready;w.target.info.reason=status.reason.clone();if status.ready{w.unavailable_since=None;}else{w.unavailable_since.get_or_insert(tokio::time::Instant::now());}revision+=1;}
+                    let route_changed = changes_screen_route(&msg);
+                    if let Msg::DesktopState(status) = &msg {
+                        if route_changed {
+                            w.target.info.available = status.ready;
+                            w.target.info.reason.clone_from(&status.reason);
+                            if status.ready {
+                                w.unavailable_since = None;
+                            } else {
+                                w.unavailable_since.get_or_insert(tokio::time::Instant::now());
+                            }
+                        } else if !w.target.info.available {
+                            continue;
+                        }
+                    }
                     let wrapped=screen::wrap(w.target.info.stream_id,w.target.info.generation,msg.clone());
                     if let Msg::VideoFrame(frame) = &msg {
                         if !w.target.info.available || frame.dependencies.as_ref().is_some_and(|d| d.epoch != w.target.info.epoch) {
@@ -892,7 +921,10 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         }
                     } else {
                         writer.send_owned(wrapped).await.map_err(|e|e.to_string())?;
-                        if matches!(msg,Msg::DesktopState(_)|Msg::StreamReset(_)) {revision+=1;writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;}
+                        if route_changed {
+                            revision += 1;
+                            writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;
+                        }
                     }
                 } else if let Msg::SessionEnd(end)=msg {
                     w.stop_backend();w.target.info.available=false;w.target.info.reason=end.reason;w.retry=tokio::time::Instant::now()+Duration::from_secs(1);revision+=1;
@@ -1008,6 +1040,26 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
             "peer",
         )));
+    }
+
+    #[test]
+    fn input_feedback_preserves_the_in_flight_route_until_a_real_desktop_change() {
+        let mut status = pb::DesktopState {
+            ready: true,
+            ..Default::default()
+        };
+        assert!(!changes_screen_route(&Msg::DesktopState(status.clone())));
+        status.reason = "input unavailable".into();
+        assert!(!changes_screen_route(&Msg::DesktopState(status.clone())));
+        status.ready = false;
+        assert!(changes_screen_route(&Msg::DesktopState(status.clone())));
+        status.ready = true;
+        status.generation = 3;
+        assert!(changes_screen_route(&Msg::DesktopState(status.clone())));
+        status.generation = 0;
+        status.desktop = "Default".into();
+        assert!(changes_screen_route(&Msg::DesktopState(status)));
+        assert!(changes_screen_route(&Msg::StreamReset(Default::default())));
     }
 
     fn test_worker() -> Worker {

@@ -1,10 +1,12 @@
 node_modules
 dist
 target
-src-tauri/gen
+desktop/gen
 .zcode
 package-lock.json
 Cargo.lock
 vendor
 .cache
-src-tauri/native-runtime
+desktop/native-runtime
+tools/update-signer/target
+.vitest

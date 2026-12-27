@@ -188,6 +188,7 @@ pub struct RegionEncoder {
     previous: Option<Picture>,
     pending: VecDeque<Pending>,
     scratch: Picture,
+    #[cfg(any(windows, target_os = "macos"))]
     packed: Vec<u8>,
 }
 fn invalid(message: &str) -> EncodeError {
@@ -221,6 +222,7 @@ impl RegionEncoder {
             previous: None,
             pending: VecDeque::new(),
             scratch: Picture::default(),
+            #[cfg(any(windows, target_os = "macos"))]
             packed: Vec::new(),
         })
     }

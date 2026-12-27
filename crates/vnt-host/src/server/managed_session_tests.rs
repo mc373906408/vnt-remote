@@ -566,6 +566,23 @@ fn service_target_cache_uses_region_snapshots_and_shares_the_raw_producer() {
     assert_eq!(second.cfg.region.as_ref().unwrap().width, 640);
 }
 
+// Reliable control can overtake pre-pause QUIC datagrams. Check both sides
+// of the timestamp boundary, just as the renderer filters retired epochs.
+fn is_resumed_keyframe(frame: pb::VideoFrame, expected_epoch: u64, floor: u32) -> bool {
+    let epoch = frame
+        .dependencies
+        .expect("missing video dependencies")
+        .epoch;
+    if epoch < expected_epoch {
+        assert!(frame.pts_ms < floor, "old encoder sent a new desktop frame");
+        return false;
+    }
+    assert_eq!(epoch, expected_epoch);
+    assert!(frame.keyframe);
+    assert!(frame.pts_ms >= floor);
+    true
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_pause() {
     let directory = tempfile::tempdir().unwrap();
@@ -619,17 +636,19 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     async fn frame(client: &mut TestPeer, expected: (u32, u32)) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut floor = None;
-            let mut reset = false;
+            let mut reset_epoch = None;
             loop {
                 match client.next().await.unwrap().unwrap() {
                     ControlMessage::DesktopState(s) if s.ready => floor = Some(s.min_pts_ms),
                     ControlMessage::StreamReset(s) => {
                         assert_eq!((s.width, s.height), expected);
-                        reset = true;
+                        reset_epoch = Some(s.epoch);
                     }
-                    ControlMessage::VideoFrame(f) if f.keyframe && reset => {
-                        assert!(f.pts_ms >= floor.expect("missing desktop ready"));
-                        break;
+                    ControlMessage::VideoFrame(f) => {
+                        let epoch = reset_epoch.expect("missing StreamReset");
+                        if is_resumed_keyframe(f, epoch, floor.expect("missing desktop ready")) {
+                            break;
+                        }
                     }
                     ControlMessage::SessionEnd(e) => panic!("{}", e.reason),
                     _ => {}
@@ -1010,20 +1029,9 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
                 ControlMessage::VideoFrame(frame) => {
                     let floor = floor.expect("resume missing desktop ready");
                     let expected = reset_epoch.expect("resume missing StreamReset");
-                    let epoch = frame
-                        .dependencies
-                        .expect("missing video dependencies")
-                        .epoch;
-                    // Reliable control can overtake pre-pause QUIC datagrams.
-                    // The renderer discards retired epochs before decoding.
-                    if epoch < expected {
-                        assert!(frame.pts_ms < floor, "old encoder sent a new desktop frame");
-                        continue;
+                    if is_resumed_keyframe(frame, expected, floor) {
+                        break;
                     }
-                    assert_eq!(epoch, expected);
-                    assert!(frame.keyframe);
-                    assert!(frame.pts_ms >= floor);
-                    break;
                 }
                 ControlMessage::SessionEnd(end) => panic!("resume ended: {}", end.reason),
                 _ => {}

@@ -247,6 +247,7 @@ impl Stream {
                 if notify { event(serde_json::json!({"type":"videoFormatDowngrade","streamId":cfg.stream_id,"generation":cfg.generation,"epoch":cfg.epoch,"reason":reason})); }
             };
             let mut decoder: Option<Decoder> = None;
+            #[cfg(not(target_os="linux"))]
             let mut canvas = crate::regions::RegionCanvas::default();
             let mut use_hardware = hardware;
             let mut hardware_failures = 0;
@@ -298,12 +299,17 @@ impl Stream {
                         }
                         DecoderReset::Reopen => decoder = None,
                     }
-                    canvas = Default::default();
+                    #[cfg(not(target_os="linux"))]
+                    {canvas = Default::default();}
                     arrivals.clear();
                 }
                 let Some(packet) = packet else { continue; };
                 let current_gpu=devices.current();
-                if !Arc::ptr_eq(&current_gpu,&gpu) {decoder=None;canvas=Default::default();arrivals.clear();gpu=current_gpu;}
+                if !Arc::ptr_eq(&current_gpu,&gpu) {
+                    decoder=None;
+                    #[cfg(not(target_os="linux"))]
+                    {canvas=Default::default();}
+                    arrivals.clear();gpu=current_gpu;}
                 if decoder.is_none() {
                     let opened = Decoder::new(&cfg.codec, cfg.width, cfg.height, use_hardware, &gpu);
                     match opened {
@@ -321,8 +327,11 @@ impl Stream {
                     }
                     let mut s = status.lock().unwrap();
                     s.hardware_decode = use_hardware;
-                    s.decoder_name = if use_hardware { if cfg!(windows) { "D3D11VA" } else { "VideoToolbox" } }
-                        else if cfg.codec == "av1" { "dav1d" } else { "FFmpeg software" }.into();
+                    #[cfg(target_os="linux")]
+                    {s.decoder_name=decoder.as_ref().unwrap().backend().into();}
+                    #[cfg(not(target_os="linux"))]
+                    {s.decoder_name = if use_hardware { if cfg!(windows) { "D3D11VA" } else { "VideoToolbox" } }
+                        else if cfg.codec == "av1" { "dav1d" } else { "FFmpeg software" }.into();}
                 }
                 let started = Instant::now();
                 arrivals.push_back((packet.pts,packet.received,packet.trace.clone(),vnt_proto::transport::now_us()));
@@ -330,11 +339,14 @@ impl Stream {
                 let region=packet.trace.region_base.is_some();
                 let decoder_ref=decoder.as_mut().unwrap();
                 let result=if region {
+                    #[cfg(target_os="linux")]
+                    {Err(anyhow::anyhow!("Linux 仅协商完整视频帧"))}
+                    #[cfg(not(target_os="linux"))]
                     canvas.apply(&cfg,&gpu,decoder_ref,&packet.trace,&packet.data,packet.pts).map(|f|vec![f])
                 } else {
                     let canvas_base = cfg.video_capabilities & vnt_proto::VIDEO_CAP_REGIONS != 0;
                     decoder_ref.decode_for_canvas(&packet.data, packet.pts, canvas_base)
-                        .map(|frames| frames.into_iter().map(Arc::new).collect())
+                        .map(|frames| frames.into_iter().map(Arc::new).collect::<Vec<_>>())
                 };
                 let skipped = decoder_ref.take_skipped_imports();
                 if skipped > 0 {
@@ -359,6 +371,7 @@ impl Stream {
                             s.last_decoded_at_us = Some(vnt_proto::transport::now_us());
                             let (_,received,trace,decode_started_us)=arrivals.iter().position(|(pts,..)|*pts as i64==frame.info.pts)
                                 .and_then(|index|arrivals.remove(index)).unwrap_or((packet.pts,packet.received,Default::default(),0));
+                            #[cfg(not(target_os="linux"))]
                             if !region && cfg.video_capabilities & vnt_proto::VIDEO_CAP_REGIONS != 0 {
                                 canvas.replace(frame.clone(),&trace,packet.keyframe);
                             }
@@ -408,8 +421,8 @@ impl Stream {
 }
 
 pub struct WindowFrame {
-    frame: Arc<Frame>,
-    cursor: crate::cursor::Overlay,
+    pub(crate) frame: Arc<Frame>,
+    pub(crate) cursor: crate::cursor::Overlay,
     submission: Option<Arc<PictureSubmission>>,
     trace: crate::telemetry::DecodedTrace,
     stats: Arc<Mutex<Stats>>,
@@ -468,8 +481,21 @@ impl WindowFrame {
     ) -> Result<()> {
         let acquired = Instant::now();
         let acquired_us = vnt_proto::transport::now_us();
+        #[cfg(target_os = "linux")]
+        let window_wait = painter.paint(target, self.frame.clone(), &self.cursor, viewport)?;
+        #[cfg(not(target_os = "linux"))]
         let window_wait =
             unsafe { painter.paint(target, self.frame.clone(), &self.cursor, viewport)? };
+        self.record_paint(acquired, acquired_us, window_wait);
+        Ok(())
+    }
+
+    pub(crate) fn record_paint(
+        &self,
+        acquired: Instant,
+        acquired_us: u64,
+        window_wait: Option<crate::gpu::WindowWait>,
+    ) {
         if self
             .submission
             .as_deref()
@@ -499,11 +525,10 @@ impl WindowFrame {
                 window_wait,
             );
         }
-        Ok(())
     }
 }
 pub struct Session {
-    devices: Arc<Devices>,
+    pub(crate) devices: Arc<Devices>,
     streams: Arc<Mutex<HashMap<u32, Stream>>>,
     wake: Arc<Wake>,
     metadata: Mutex<HashMap<String, serde_json::Value>>,
@@ -619,10 +644,12 @@ impl Session {
             window_height: height,
             visible: true,
         };
-        let rgba8 = self
-            .devices
-            .current()
-            .readback_rgba8(&frame.frame, viewport, &frame.cursor)?;
+        let rgba8 = self.devices.current().readback_rgba8(
+            &frame.frame,
+            viewport,
+            &frame.cursor,
+            Vec::new(),
+        )?;
         Ok(Some(FramePreview {
             width,
             height,

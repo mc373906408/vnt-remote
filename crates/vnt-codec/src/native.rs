@@ -1238,12 +1238,10 @@ mod tests {
                     encoder.encode(&pixels, pts, &mut output).unwrap();
                     assert_eq!(output.len(), 1);
                     assert_eq!(output[0].pts_ms, pts);
-                    if codec == vnt_proto::Codec::H264 {
-                        assert!(
-                            !output[0].data.ends_with(&[0, 0, 0]),
-                            "QSV padded frame {frame} at {kbps} kbps"
-                        );
-                    }
+                    assert!(
+                        !output[0].data.ends_with(&[0, 0, 0]),
+                        "QSV {codec:?} padded frame {frame} at {kbps} kbps"
+                    );
                     let dependency = tracker.frame(&output[0].data, output[0].keyframe);
                     assert!(!dependency.unknown);
                     if i == 0 && require_idr {

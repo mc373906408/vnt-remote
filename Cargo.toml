@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "src-tauri", "vendor/vnt-core"]
-exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
+members = ["crates/*", "desktop", "vendor/vnt-core"]
+exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_platform_linux", "vendor/gpui_renderer_wgpu", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -81,6 +81,8 @@ opt-level = 3
 # 上游提交：254fcffaf3229c80f1a50cfa82f4ec0ddf9d9fe4。
 [patch.crates-io]
 screencap = { path = "vendor/screencap" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
 gpui_platform_macos = { path = "vendor/gpui_platform_macos" }

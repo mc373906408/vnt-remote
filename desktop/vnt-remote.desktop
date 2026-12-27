@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VNT Remote
+Comment=View and control remote desktops
+Comment[zh_CN]=查看和控制远程桌面
+Exec=vnt-remote
+Icon=vnt-remote
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=com.vnt.remote

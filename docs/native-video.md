@@ -1,6 +1,6 @@
 # 原生视频构建与验证
 
-Windows x64 使用 Rust MSVC、D3D11VA 和 D3D11，macOS 14+ arm64 使用 Xcode clang、VideoToolbox 和 Metal。两端共用 GPUI 远控窗口和 Rust GPU 接口。视频与控件绘制到同一窗口表面。FFmpeg 解码库由应用进程内加载。架构和验证范围见[低延迟实现](low-latency.md)。
+Windows x64 使用 Rust MSVC、D3D11VA 和 D3D11，macOS 14+ arm64 使用 Xcode clang、VideoToolbox 和 Metal，Ubuntu 24.04 x86_64 使用 FFmpeg 和 wgpu。三端共用 GPUI 远控窗口和 Rust 核心。视频与控件绘制到同一窗口表面。架构和验证范围见[低延迟实现](low-latency.md)。
 
 ## 构建
 
@@ -15,7 +15,9 @@ npm run build
 cargo check -p vnt-remote
 ```
 
-Windows x64 安装包使用 `npm run build:installed` 构建。macOS arm64 DMG 使用 `npm run build:macos-dmg` 构建。
+Windows x64 安装包使用 `npm run build:installed` 构建。macOS arm64 DMG 使用 `npm run build:macos-dmg` 构建。两端运行 `python scripts/package-sdk.py` 打包同次 Release 构建的 SDK，并使用 CMake 校验示例。
+
+Ubuntu 24.04 使用发行版的 FFmpeg 与 PipeWire 开发库。安装依赖见 [Linux 构建任务](../.github/workflows/check.yml)，运行 `bash scripts/package-linux.sh` 生成 `target/release/bundle/deb/` 的 DEB 和 `target/release/bundle/sdk/` 的 SDK。SDK 中的 CMake 选项 `VNT_TEST_X11=ON` 在隔离 Xvfb 环境验证连接、窗口、键鼠与取帧。
 
 源归档版本与 SHA-256 固定在 `scripts/build-video-deps.py`，源码、工具和 SDK 位于 `.cache/native-video`。`VNT_VIDEO_SDK` 可覆盖 SDK 路径，`--force` 重新配置 FFmpeg。复现时使用独立缓存和相同 MSVC/SDK 或 Xcode 版本；固定源码不保证不同系统工具链输出逐字节一致。
 

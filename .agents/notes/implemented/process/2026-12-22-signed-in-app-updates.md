@@ -8,13 +8,15 @@ Windows 应用内更新和 macOS 应用更新都需要客户端可验证的签�
 
 ## Decision
 
-Windows 发布只构建一个 `*-windows-x64-setup.exe`。Tauri updater 传入 `/UPDATE` 和 `/R`，另用 `windows.installerArgs` 传入 Inno Setup 识别的 `/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
+Windows 发布只构建一个 `*-windows-x64-setup.exe`。[桌面更新模块](../../../desktop/src/updates.rs) 校验版本、平台和签名，传入 `/UPDATE /R /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
 
 Windows 安装版按用户偏好 `vnt.automaticUpdates` 决定是否在空闲时更新，默认关闭。主窗口初始化或用户打开开关时启动一次，随后每六小时检查稳定版。主控端正在连接、已有主控窗口、被控会话活跃或服务状态异常时，等待一分钟再检查。检查或下载失败后等三十分钟。验签成功后再检查一次，交给 Windows 服务准备升级后复核会话和开关。此时发现会话或用户关闭开关，就撤销交接并保留本次已验签的下载。启动安装失败可手动重试，避免每分钟弹出管理员确认。
 
 macOS Release 同时发布用户下载的 DMG 和 updater 使用的 `*-macos-arm64.app.tar.gz`。归档包含完成运行库暂存和代码签名的 `.app`，Tauri updater 私钥为归档签名，清单平台标识为 `darwin-aarch64`。设置页在 Windows 安装版和 macOS 中都提供检查、下载与安装流程，Mac 安装步骤替换当前应用包。
 
-Release job 等 Windows 与 macOS 载荷都上传后，用两个签名生成 `latest.json`。下载表只列 Windows setup、macOS DMG 和 Android APK，updater 载荷与签名不作为安装类型展示。
+Release job 等三个桌面平台的载荷都上传后，用 Windows 和 macOS 的签名生成 `latest.json`。下载表列 Windows setup、macOS DMG、Ubuntu DEB、三端 SDK 和可用的 Android APK。Linux 通过系统包管理器更新。
+
+客户端切换到原生界面的约束见 [CPUI 桌面与 GPUI 窗口](../architecture/2026-12-27-native-desktop.md)。
 
 ## 关联笔记审计
 
@@ -49,4 +51,4 @@ Windows 只有一个安装程序文件，手动安装和应用内更新共用同
 
 ## Verification
 
-updater manifest 单元测试覆盖 Windows setup 和 macOS app archive 两个平台、标签与仓库校验以及签名必填。应用更新单测覆盖 Windows 安装版、macOS app bundle、下载进度、签名失败和安装 handoff。Inno Setup 使用同一个脚本编译单一 setup 文件，实际编译需由 Windows Checks 执行。macOS 发布构建在配置 Tauri signing secrets 时生成并签名 `.app.tar.gz`，本机无发布私钥时只验证 DMG 打包。
+updater manifest 单元测试覆盖 Windows setup 和 macOS app archive 两个平台、标签与仓库校验以及签名必填。桌面单测检查稳定版本选择和平台匹配。Inno Setup 使用同一个脚本编译单一 setup 文件。用旧版安装验证签名交接、服务状态和重启。macOS 发布构建在配置签名凭据时生成并签名 `.app.tar.gz`。

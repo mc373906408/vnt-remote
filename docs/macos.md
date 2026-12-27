@@ -6,9 +6,9 @@
 
 - **DMG 安装版**。打开 `vnt-remote-<version>-macos-arm64.dmg`，将 `vnt-remote.app` 拖入映像内的「应用程序（Applications）」快捷方式，再从应用程序目录打开。
 
-当前使用 ad-hoc 本地签名，未经过 Apple Developer ID 签名或公证。Gatekeeper 可能阻止来自浏览器的下载；确认发布来源后，按系统提供的「仍要打开」流程操作。如果系统没有提供允许入口，不要关闭系统全局安全保护。正式分发可通过 Tauri 的 `APPLE_SIGNING_IDENTITY` 和公证环境变量配置正式证书；本地构建不需要这些凭据。
+构建脚本使用 ad-hoc 签名。Gatekeeper 可能阻止来自浏览器的下载。确认发布来源后，按系统提供的「仍要打开」流程操作。
 
-关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。设置页可检查、下载并安装更新，Tauri updater 会验证签名后替换当前 `.app`。Release 同时提供用于自动更新的签名 `.app.tar.gz` 和用于手动安装的 DMG。
+关闭主窗口会驻留菜单栏托盘，当前远程会话继续运行。通过托盘菜单或 Dock 图标恢复主窗口。选择「退出」或使用应用退出菜单将断开连接并停止本机被控。设置页验签并确认会话空闲后替换当前 `.app`。Release 提供用于自动更新的签名 `.app.tar.gz`，以及用于手动安装的 DMG。
 
 ## 首次授权
 
@@ -50,7 +50,7 @@ Mac 主控可合成 Windows 被控端发送的独立光标；Mac 被控端当前
 
 macOS 被控由当前用户进程提供，不提供开机服务或登录界面访问。按当前配置策略，运行中不检查锁屏状态；画面是否可用由 ScreenCaptureKit 的实际输出决定，采集报错按既有流程暂停并重建。受 DRM 保护的画面或声音可能无法采集。
 
-配置位于 Tauri 应用数据目录下的 `portable/config.json`，密码存放在 Keychain 的 `com.vnt.remote.host` 服务项中，JSON 仅保存引用。Keychain 无法访问或配置损坏会返回错误，不回退为明文保存。日志位于相同应用数据目录的 `logs/`。
+配置位于 `~/Library/Application Support/com.vnt.remote/portable/config.json`，密码存放在 Keychain 的 `com.vnt.remote.host` 服务项中，JSON 保存引用。Keychain 无法访问或配置损坏时返回错误。日志位于相同应用数据目录的 `logs/`。
 
 ## 本地构建
 
@@ -66,8 +66,6 @@ npm run build:macos-dmg
 `dev:macos` 构建并打开 `target/debug/bundle/macos/vnt-remote.app`，包含应用标识、权限说明和本地签名，用于测试系统权限；每次修改后重新运行即可。启动前退出旧实例。仅构建不启动可使用 `npm run dev:macos -- --build-only`。
 
 日常重新打开已构建的应用使用 `npm run start:macos`；此命令不会重新构建或签名。
-
-`npm run tauri dev` 仍可用于界面热更新，但它直接运行 `target/debug/vnt-remote`，没有完整的 `.app` 身份；系统可能无法将屏幕录制权限关联到 vnt-remote，权限测试请使用上述应用包。
 
 DMG 产物位于 `target/release/bundle/dmg/`。构建脚本暂存运行库和许可证，签名并校验 `.app`，再使用 `hdiutil` 生成带「应用程序（Applications）」快捷方式的 DMG。
 

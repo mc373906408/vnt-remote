@@ -1,6 +1,6 @@
 # 原生低延迟实现与验收
 
-设备管理使用 Tauri/Vue，Windows 和 macOS 的远控会话使用 GPUI。桌面和 Android 共用协议，两端须一起升级，握手拒绝不兼容版本。桌面 `dragFullWindows` 默认为 false。
+设备管理使用 CPUI，远控窗口使用 GPUI。桌面与 C SDK 共用 `vnt-engine` 会话和视频链路。桌面与 Android 共用协议 5，握手拒绝不兼容的协议版本。桌面 `dragFullWindows` 默认为 false。
 
 ## 媒体链路
 
@@ -11,6 +11,8 @@ Windows 采集优先 DXGI，WGC/GDI 按能力兜底。BGRA 纹理通过四槽池
 Windows 使用 FFmpeg D3D11VA、GPUI 的 D3D11 设备和受保护上下文。独立四槽展示池隔离解码参考纹理。同设备的硬解展示纹理由解码池按 D3D11 fence 完成值回收，池满时跳过展示候选并维护压缩参考链。解码积压超过 8 帧或 100 ms 时优先保留可解码的最新关键帧及后继。仍缺参考时，解码线程清理旧参考后请求一次关键帧。窗口化、最大化和全屏均使用同一条 HWND flip-model 路径。[展示租约和恢复时序](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)
 
 macOS 使用 ScreenCaptureKit、VideoToolbox 和 Metal，与 Windows 共用 GPUI 窗口和 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧。GPUI 取得 drawable 后选取最新帧，在同一命令缓冲内绘制视频和界面。键鼠和窗口生命周期在 AppKit 主线程处理，后台释放网络和解码任务。早期 Metal 链路的测试见 [2026-12-06 本机验证](macos-validation-20261206.md)。Android 使用原生媒体路径。
+
+Linux 在 X11 使用 XRandR 与 XCB，在 Wayland 使用 Portal 和 PipeWire。采集可读取线性 DMA-BUF 和共享内存。FFmpeg 尝试 VA-API 或 NVIDIA 硬件编解码，软件 H.264 编码使用 OpenH264。wgpu 在远控窗口对 NV12 或 I420 做着色器转换。当前 Linux 硬解输出经 FFmpeg 下载至系统内存，再上传 YUV 平面绘制。
 
 ## 网络、画质与输入
 

@@ -104,7 +104,12 @@ impl Portable {
             let desktop = self.normal_desktop();
             // Desktop access is global; capture readiness is per monitor.
             if let Some(clipboard) = &clipboard {
-                clipboard.set_enabled(desktop);
+                #[cfg(target_os = "linux")]
+                let enabled =
+                    desktop && (!vnt_linux::wayland() || vnt_linux::portal::permissions().1);
+                #[cfg(not(target_os = "linux"))]
+                let enabled = desktop;
+                clipboard.set_enabled(enabled);
             }
             self.desktop.store(desktop, Ordering::Release);
             if !desktop {
@@ -128,7 +133,7 @@ pub(super) fn normal_desktop() -> bool {
     #[cfg(windows)]
     return crate::windows::native::desktop_name()
         .is_ok_and(|name| name.eq_ignore_ascii_case("default"));
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     // macOS permissions are checked at app startup, not on the media or input
     // path. SCK errors drive capture readiness; no runtime lock-state polling.
     true

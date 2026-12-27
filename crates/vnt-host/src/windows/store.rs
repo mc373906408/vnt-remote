@@ -125,6 +125,19 @@ struct Stored {
     server_secrets: Vec<u8>,
 }
 fn crypt(bytes: &[u8], protect: bool) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, protect, CRYPTPROTECT_LOCAL_MACHINE)
+}
+
+/// Saved destinations belong to the interactive user, independently of the service.
+pub fn protect_user(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, true, 0)
+}
+
+pub fn unprotect_user(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, false, 0)
+}
+
+fn crypt_with_scope(bytes: &[u8], protect: bool, scope: u32) -> anyhow::Result<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB {
             cbData: bytes.len() as u32,
@@ -138,7 +151,7 @@ fn crypt(bytes: &[u8], protect: bool) -> anyhow::Result<Vec<u8>> {
                 None,
                 None,
                 None,
-                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                scope | CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out,
             )?;
         } else {

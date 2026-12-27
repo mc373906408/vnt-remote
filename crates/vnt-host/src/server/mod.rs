@@ -68,6 +68,8 @@ pub struct SessionInfo {
 }
 
 pub struct ServerHandle {
+    #[cfg(target_os = "linux")]
+    grant: Option<vnt_linux::portal::Grant>,
     overlay_context: ServerContext,
     pub port: u16,
     active: SessionRegistry,
@@ -82,12 +84,22 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    pub fn is_running(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.grant.as_ref().is_some_and(|grant| !grant.active()) {
+            return false;
+        }
+        !*self.stop_tx.borrow()
+    }
     pub fn accept_overlay(
         &self,
         channel: vnt_net::session::SessionChannel,
         peer: SocketAddr,
         media: Arc<UdpSocket>,
     ) {
+        if !self.is_running() {
+            return;
+        }
         let mut context = self.overlay_context.clone();
         context.udp = Some(media);
         let task = tokio::spawn(async move {
@@ -312,6 +324,38 @@ async fn start_with_source(
     {
         return Err("帧率或码率超出支持范围".into());
     }
+    #[cfg(target_os = "linux")]
+    let (cfg, grant) = if !cfg.synthetic && source.is_none() {
+        let mut cfg = cfg;
+        let grant = if vnt_linux::wayland() {
+            let grant = vnt_linux::portal::authorize(
+                !cfg.view_only,
+                !cfg.view_only && cfg.clipboard.is_enabled(),
+            )
+            .await
+            .map_err(|e| format!("Wayland 授权失败：{e:#}"))?;
+            cfg.view_only |= !grant.control();
+            if !grant.clipboard() {
+                cfg.clipboard.set_enabled(false);
+            }
+            Some(grant)
+        } else {
+            None
+        };
+        let screens = tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if !screens
+            .iter()
+            .any(|screen| screen.index == cfg.monitor_index)
+        {
+            return Err("未授权所选屏幕".into());
+        }
+        (cfg, grant)
+    } else {
+        (cfg, None)
+    };
     // Establish the process clock before capturing a frame. Otherwise the first
     // encode can initialize it after capture and produce an invalid zero stamp.
     let _ = vnt_proto::transport::now_us();
@@ -384,6 +428,26 @@ async fn start_with_source(
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(grant) = &grant {
+        let mut revoked = grant.revoked();
+        let stop = stop_tx.clone();
+        let screen = capture.clone();
+        let sound = audio.clone();
+        let events = sink.clone();
+        let clip = clipboard.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = revoked.wait_for(|closed| *closed).await;
+            stop.send_replace(true);
+            screen.cancel();
+            sound.stop();
+            clip.set_enabled(false);
+            events.emit_json(
+                "server://sessionEnded",
+                "{\"reason\":\"portalClosed\"}".into(),
+            );
+        }));
+    }
     let overlay_context = ServerContext {
         worker: false,
         snapshot: None,
@@ -406,7 +470,13 @@ async fn start_with_source(
         let sessions = sessions.clone();
         let admission = admission.clone();
         tasks.push(tokio::spawn(async move {
-            while let Some(accepted) = listener.accept().await {
+            let mut stopping = context.stop_rx.clone();
+            while !*stopping.borrow() {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = stopping.changed() => break,
+                    value = listener.accept() => match value {Some(v)=>v,None=>break},
+                };
                 let Ok(permit) = admission.clone().try_acquire_owned() else {
                     let mut channel = accepted.channel;
                     let _ = channel
@@ -433,6 +503,8 @@ async fn start_with_source(
         }));
     }
     Ok(ServerHandle {
+        #[cfg(target_os = "linux")]
+        grant,
         overlay_context,
         port,
         active: session_slot,
@@ -493,6 +565,20 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
                     return Ok(());
                 }
             }
+        };
+        #[cfg(target_os = "linux")]
+        let saved = if !context.cfg.synthetic && vnt_linux::wayland() {
+            // Portal node IDs are ephemeral. The current grant is the complete selection.
+            let mut selected = saved;
+            selected.selected_targets = monitors
+                .iter()
+                .map(|m| crate::config::CaptureTarget::Monitor {
+                    name: m.name.clone(),
+                })
+                .collect();
+            selected
+        } else {
+            saved
         };
         let targets = match crate::screens::targets(&saved, &monitors) {
             Ok(targets) => targets,
@@ -747,6 +833,16 @@ async fn handle_channel<
                     .await;
                 return Err(format!("读取被控配置失败: {error}"));
             }
+        };
+        #[cfg(target_os = "linux")]
+        let saved = if !cfg.synthetic && vnt_linux::wayland() {
+            let mut authorized = saved;
+            let (control, clipboard) = vnt_linux::portal::permissions();
+            authorized.allow_control &= control;
+            authorized.clipboard &= clipboard;
+            authorized
+        } else {
+            saved
         };
         saved_config = Some(saved.clone());
         cfg.region = match if snapshot.is_none() {
@@ -1594,6 +1690,8 @@ async fn handle_channel<
         };
         #[cfg(target_os = "macos")]
         let result = vnt_input::MacInputInjector::for_display(monitor.index);
+        #[cfg(target_os = "linux")]
+        let result = vnt_input::LinuxInputInjector::for_display(&monitor.name);
         match result {
             Ok(injector) => Arc::new(injector),
             Err(error) => {
@@ -2308,6 +2406,7 @@ fn pipeline_loop(
     subscription.set_full_chroma(full_chroma);
     subscription.set_hdr(hdr);
     let require_hdr_capture = !capture.is_synthetic();
+    #[cfg(any(windows, target_os = "macos"))]
     let mut hdr_wait_since: Option<Instant> = None;
     let mut runtime_format_reason = String::new();
     if !capture_session.attach(subscription.cancel_handle()) {
@@ -2375,6 +2474,10 @@ fn pipeline_loop(
     let mut region_encoder: Option<vnt_codec::RegionEncoder> = None;
     let mut region_cursor = true;
     let mut last_region_pts = None::<u64>;
+    #[cfg(target_os = "linux")]
+    let damage_driven = vnt_linux::wayland();
+    #[cfg(target_os = "linux")]
+    let mut sent_picture = false;
     let session_clock = Instant::now();
     let mut desktop_generation = 0;
     macro_rules! announce_config {
@@ -2638,9 +2741,22 @@ fn pipeline_loop(
             .and_then(|r| r.refine_delay(vnt_proto::transport::now_us()));
         let wait =
             refine_delay.or_else(|| (!output_permits.is_empty()).then_some(Duration::from_secs(5)));
+        #[cfg(target_os = "linux")]
+        let wait = if damage_driven {
+            Some(
+                wait.unwrap_or(Duration::MAX)
+                    .min(Duration::from_millis(120)),
+            )
+        } else {
+            wait
+        };
         let mut source_frame = match subscription.recv_event(true, wait) {
             vnt_capture::CaptureEvent::Frame(frame) => frame,
             vnt_capture::CaptureEvent::Wake => {
+                #[cfg(target_os = "linux")]
+                if damage_driven && (!sent_picture || keyframe_gate.due(Instant::now())) {
+                    subscription.request_snapshot();
+                }
                 if refine_delay.is_none()
                     || keyframe_gate.due(Instant::now())
                     || portable.as_ref().is_some_and(|p| {
@@ -2953,25 +3069,21 @@ fn pipeline_loop(
                         congestion.on_unchanged_frame(now);
                         held_quality_refresh = congestion.held_quality_refresh_due(now);
                     }
-                    if held_quality_refresh {
-                        *held = video::StillSource::new(content, embedded, now);
-                    } else if held.idle(now)
+                    if !held_quality_refresh
+                        && held.idle(now)
                         && congestion.held_budget_probe_due(now, transport_budget_age)
                     {
                         // A normal predicted frame is sufficient to obtain a new
                         // transport ACK. Forcing an IDR here blurs a settled screen.
                         congestion.attempted_held_budget_probe(now);
-                    } else if region_encoder.is_some()
-                        || !congestion.can_refine_still(now)
-                        || !held.take_refinement(now)
+                    } else if !held_quality_refresh
+                        && (region_encoder.is_some()
+                            || !congestion.can_refine_still(now)
+                            || !held.take_refinement(now))
                     {
                         continue;
                     }
-                } else {
-                    still_source = Some(video::StillSource::new(content, embedded, now));
                 }
-            } else {
-                still_source = None;
             }
         }
         if dims_changed {
@@ -3248,7 +3360,10 @@ fn pipeline_loop(
         output_permits.insert(pts_ms, (permit, Instant::now()));
         let encode_result = (|| -> Result<bool, vnt_codec::EncodeError> {
             let force = keyframe_gate.due(now) || source_frame.cursor_embedded != region_cursor;
+            #[cfg(any(windows, target_os = "macos"))]
             let mut planned = false;
+            #[cfg(target_os = "linux")]
+            let planned = false;
             if let Some(regions) = &mut region_encoder {
                 regions.set_rate(cur_fps, cur_bitrate);
             }
@@ -3378,7 +3493,39 @@ fn pipeline_loop(
         encode_failures = 0;
         #[cfg(windows)]
         {
+            // Advance the baseline only after submission. A paced-out or failed
+            // capture still needs its first transmission on the next tick.
+            if let Some(native) = source_frame.native.as_ref().filter(|_| cursor_composition) {
+                let content = native.content_id();
+                let embedded = source_frame.cursor_embedded;
+                let packet = packets.iter().find(|p| p.pts_ms == pts_ms);
+                if dims_changed || held_quality_refresh || packet.is_some_and(|p| p.keyframe) {
+                    still_source = Some(video::StillSource::new(content, embedded, now));
+                } else if fresh_capture || embedded != region_cursor {
+                    let bounds = native
+                        .damage
+                        .filter(|d| Some(d.previous_id) == last_submitted_texture)
+                        .map(|d| d.bounds);
+                    let minor = packet.is_some_and(|p| {
+                        video::minor_change(bounds, frame.crop, p.data.len(), cur_bitrate, fps)
+                    });
+                    if let Some(held) = still_source
+                        .as_mut()
+                        .filter(|_| minor && embedded == region_cursor)
+                    {
+                        held.minor_update(content, now);
+                    } else {
+                        still_source = Some(video::StillSource::new(content, embedded, now));
+                    }
+                }
+            } else {
+                still_source = None;
+            }
             last_submitted_texture = texture;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            sent_picture = true;
         }
         if fresh_capture {
             stats_inputs += 1;

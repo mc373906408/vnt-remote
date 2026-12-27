@@ -22,7 +22,9 @@ pub mod mf;
 #[cfg(windows)]
 pub mod native;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod openh264_enc;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
@@ -262,6 +264,25 @@ pub trait VideoEncoder: Send {
 /// `hardware == true` 的条目即可，协商自然落到软件兜底。
 pub fn probe_caps() -> Vec<EncoderCap> {
     let mut caps = Vec::new();
+    #[cfg(target_os = "linux")]
+    for (codec, hardware) in [
+        (vnt_proto::Codec::H264, true),
+        (vnt_proto::Codec::Hevc, true),
+        (vnt_proto::Codec::H264, false),
+    ] {
+        if let Ok(mut encoder) = create_encoder(codec, hardware) {
+            if sample_support(encoder.as_mut()) && encoder.is_hardware() == hardware {
+                caps.push(EncoderCap {
+                    codec,
+                    hardware,
+                    name: encoder.name().to_owned(),
+                    hevc_hdr: false,
+                    hevc_hdr444: false,
+                    hevc444: false,
+                });
+            }
+        }
+    }
     #[cfg(windows)]
     {
         caps.extend(native::probe_caps());
@@ -359,7 +380,12 @@ pub fn probe_caps() -> Vec<EncoderCap> {
 }
 
 fn sample_support(encoder: &mut dyn VideoEncoder) -> bool {
-    let p = EncodeParams::new(160, 96, 30, 500);
+    let p = EncodeParams::new(
+        160,
+        if cfg!(target_os = "linux") { 160 } else { 96 },
+        30,
+        500,
+    );
     if encoder.configure(&p).is_err() {
         return false;
     }
@@ -429,7 +455,11 @@ pub fn create_encoder_for_mode(
             Err(EncodeError::Unsupported)
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::create(codec, mode)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (codec, mode);
         Err(EncodeError::Unsupported)

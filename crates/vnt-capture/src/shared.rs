@@ -216,6 +216,13 @@ pub enum CaptureEvent {
 }
 
 impl CaptureSubscription {
+    #[cfg(target_os = "linux")]
+    pub fn request_snapshot(&self) {
+        self.cancel
+            .source()
+            .snapshot_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     pub fn set_hdr(&self, enabled: bool) {
         self.cancel.set_hdr(enabled);
     }

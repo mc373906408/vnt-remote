@@ -16,6 +16,10 @@ export function appendDownloadTable(
   const platforms = [
     ['Windows', 'x64', '安装版', /-windows-x64-setup\.exe$/i],
     ['macOS 14+', 'Apple Silicon (arm64)', 'DMG 安装版', /-macos-arm64\.dmg$/i, true],
+    ['Ubuntu 24.04', 'x64', 'DEB 安装版', /-linux-x64\.deb$/i, true],
+    ['Windows', 'x64', 'C SDK', /-windows-x64-sdk\.zip$/i, true],
+    ['macOS 14+', 'Apple Silicon (arm64)', 'C SDK', /-macos-arm64-sdk\.tar\.gz$/i, true],
+    ['Ubuntu 24.04', 'x64', 'C SDK', /-linux-x64-sdk\.tar\.gz$/i, true],
   ];
   const rows = [];
   for (const [system, arch, edition, pattern, optional] of platforms) {

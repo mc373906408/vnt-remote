@@ -14,6 +14,8 @@ native_quic_region_delivery 在 VNT_DIAGNOSTIC_ACCEPT=1080p 下要求 1920×1080
 
 ## Verification
 
+2026-12-28，Linux 虚拟桌面经 QUIC 直连 Windows 隐藏窗口，RTX 4070 NVENC 编码、D3D11VA 解码。两次 1080p 稳态各测 60 秒。按采集时间去重并校正时钟偏移，H.264 提交 3583 张，59.717 fps，最高 RTT 2 ms，P95/P99 为 11.827/19.389 ms，停顿 1 次。HEVC 提交 3591 张，59.850 fps，最高 RTT 0 ms，P95/P99 为 11.119/17.397 ms，停顿 0 次。两组流水线最近 600 个样本的 P95/P99 分别为 9.240/10.281 ms 和 10.993/14.938 ms，逐帧记录无丢弃。统计与逐帧记录位于本地 `target/verify030-resume/lin-win-*-60-*`。两组数据覆盖提交返回，物理显示延迟仍需单独测量。
+
 原生窗口预热 3 秒，随后在 60 秒内对成功 Present 的非零 `capture_start_us` 去重。每次测试同时校验独立画面的采集至 Present 返回耗时、流水线 `captureToSubmit` 两组分位，各需至少 100 个样本，P95 ≤ 50 ms、P99 ≤ 80 ms。
 
 2026-12-24 的 Release 双机测试使用 `windows_stream_probe` 和 `windows_live_stream` 的 `native_quic_region_delivery`，`VNT_DIAGNOSTIC_SECONDS=63`、`VNT_DIAGNOSTIC_ACCEPT=1080p`。10.17.0.74 的物理屏与 DWM 均为 60 Hz，本机 10.17.0.73 接收全屏滚动文字。自动协商选择 H.264、QSV LowPower 与 D3D11VA，预算 30 Mbps，实际视频载荷 5.074 Mbps，最高 RTT 5 ms。3,554 次提交对应 3,554 张独立画面，59.233 fps。全窗采集至 Present 返回 P50/P95/P99 为 13.625/19.643/32.150 ms，流水线采集至提交 600 个样本为 13.433/19.711/54.970 ms。测试退出码为 0。

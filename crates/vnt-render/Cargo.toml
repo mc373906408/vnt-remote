@@ -15,6 +15,11 @@ vnt-proto = { path = "../vnt-proto" }
 vnt-regions = { path = "../vnt-regions" }
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "31.0.1", default-features = false, features = ["std","wgsl","vulkan","gles"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+
 [build-dependencies]
 cc = "1"
 

@@ -435,8 +435,12 @@ async fn quic_hello_cannot_be_sent_over_tcp_or_change_its_physical_protocol() {
             .await
             .is_err()
     );
-    let tcp = tokio::net::TcpListener::bind(h.address).await.unwrap();
-    let socket = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let tcp = tokio::net::TcpListener::bind((h.address.ip(), 0))
+        .await
+        .unwrap();
+    let socket = tokio::net::TcpStream::connect(tcp.local_addr().unwrap())
+        .await
+        .unwrap();
     let (stream, peer) = tcp.accept().await.unwrap();
     let mut client = crate::tcp::ControlChannel::new(socket);
     client

@@ -591,3 +591,51 @@ extern "C" int vnt_gpu_validation_pixels(void *p,const VntFrameInfo *info,const 
         gpu->context->Unmap(staging.Get(),0);return 0;
     } catch(const std::exception &e) {dx_error(error,size,e.what());return -1;}
 }
+
+// Read the immutable presentation copy, never a surface from the decoder DPB.
+extern "C" int vnt_download_planes(void *device, const VntFrameInfo *frame,
+                                    uint8_t *out, size_t pitch, size_t capacity) {
+    try {
+        auto gpu = *static_cast<DxHandle *>(device);
+        auto texture = static_cast<ID3D11Texture2D *>(frame->textures[0]);
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        const bool planar = frame->format == 1 || frame->format == 2;
+        const size_t rows = desc.Height + (planar ? desc.Height / 2 : 0);
+        const size_t bytes = size_t(desc.Width) * (planar ? frame->format : frame->format == 11 ? 8 : 4);
+        if (pitch < bytes || rows > capacity / pitch) return -1;
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        dx_check(gpu->device->CreateTexture2D(&desc, nullptr, &staging));
+        auto copied = dx_query(*gpu, D3D11_QUERY_EVENT);
+        {
+            DxLock lock(gpu->mutex);
+            gpu->context->CopyResource(staging.Get(), texture);
+            gpu->context->End(copied.Get());
+            gpu->context->Flush();
+        }
+        // Let the decoder submit other work while waiting for the copy.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        for (;;) {
+            {
+                DxLock lock(gpu->mutex);
+                if (gpu->lost()) return -1;
+                if (dx_complete(*gpu, copied.Get())) {
+                    dx_check(gpu->context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+                    break;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return -1;
+            std::this_thread::yield();
+        }
+        for (size_t row = 0; row < rows; ++row)
+            std::memcpy(out + row * pitch, static_cast<uint8_t *>(mapped.pData) + row * mapped.RowPitch, bytes);
+        DxLock lock(gpu->mutex);
+        gpu->context->Unmap(staging.Get(), 0);
+        return 0;
+    } catch (...) { return -1; }
+}

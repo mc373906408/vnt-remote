@@ -16,13 +16,14 @@ impl CursorImageObserver {
         region: Option<crate::ScreenRegion>,
         publish: impl Fn(pb::CursorUpdate) -> bool + Send + 'static,
     ) -> Option<Self> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let stop = Arc::new(AtomicBool::new(false));
             let done = stop.clone();
             std::thread::Builder::new()
                 .name("cursor-shape".into())
                 .spawn(move || {
+                    #[cfg(windows)]
                     unsafe {
                         windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
                             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -78,7 +79,7 @@ impl CursorImageObserver {
                 .ok()?;
             Some(Self(stop))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (name, region, publish);
             None
@@ -91,7 +92,7 @@ impl CursorImageObserver {
 pub fn embed_cursor(
     frame: &crate::CapturedFrame,
 ) -> Result<Option<crate::CapturedFrame>, crate::CaptureError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         if frame.cursor_embedded {
             return Ok(None);
@@ -132,6 +133,7 @@ pub fn embed_cursor(
             }
         }
         Ok(Some(crate::CapturedFrame {
+            #[cfg(windows)]
             native: None,
             cursor_embedded: true,
             source_monitor: frame.source_monitor.clone(),
@@ -144,13 +146,17 @@ pub fn embed_cursor(
             pts_ms: frame.pts_ms,
         }))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = frame;
         Ok(None)
     }
 }
 
+#[cfg(target_os = "linux")]
+fn sample(name: &str, _: Option<&crate::ScreenRegion>) -> Option<pb::CursorUpdate> {
+    vnt_linux::cursor(name).map(|(_, update)| update)
+}
 #[cfg(windows)]
 fn sample(name: &str, region: Option<&crate::ScreenRegion>) -> Option<pb::CursorUpdate> {
     use windows::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
