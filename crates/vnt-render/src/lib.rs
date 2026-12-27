@@ -4,6 +4,7 @@ mod decoder;
 pub mod gpu;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod hdr_test;
+mod regions;
 pub mod session;
 mod telemetry;
 pub use gpu::Viewport;
@@ -19,8 +20,20 @@ const PROBES: [(&str, &[u8]); 3] = [
     ("av1", include_bytes!("../fixtures/av1.bin")),
 ];
 
+// NVDEC needs at least 144x144 for HEVC. Use the same 32-aligned height for
+// all HEVC profiles so the probe tests the format rather than a size limit.
+const HEVC_PROBE_HEIGHT: u32 = 160;
+
+fn probe_height(codec: &str) -> u32 {
+    match codec {
+        "hevc" => HEVC_PROBE_HEIGHT,
+        _ => 128,
+    }
+}
+
 fn probe_codec(gpu: &gpu::Gpu, codec: &str, data: &[u8], hardware: bool) -> anyhow::Result<()> {
-    let mut decoder = decoder::Decoder::new(codec, 192, 128, hardware, gpu)?;
+    let height = probe_height(codec);
+    let mut decoder = decoder::Decoder::new(codec, 192, height, hardware, gpu)?;
     let mut frames = decoder.decode(data, 0)?;
     frames.extend(decoder.flush()?);
     let frame = frames
@@ -32,7 +45,7 @@ fn probe_codec(gpu: &gpu::Gpu, codec: &str, data: &[u8], hardware: bool) -> anyh
         "Unexpected decoder fallback"
     );
     anyhow::ensure!(
-        (frame.info.width, frame.info.height) == (192, 128),
+        (frame.info.width, frame.info.height) == (192, height),
         "Invalid probe frame dimensions"
     );
     gpu.probe_import(std::sync::Arc::new(frame))?;
@@ -40,7 +53,7 @@ fn probe_codec(gpu: &gpu::Gpu, codec: &str, data: &[u8], hardware: bool) -> anyh
 }
 
 pub fn probe_hevc444(gpu: &gpu::Gpu) -> anyhow::Result<()> {
-    let mut decoder = decoder::Decoder::new("hevc", 192, 128, true, gpu)?;
+    let mut decoder = decoder::Decoder::new("hevc", 192, HEVC_PROBE_HEIGHT, true, gpu)?;
     let mut frames = decoder.decode(include_bytes!("../fixtures/hevc444.bin"), 0)?;
     frames.extend(decoder.flush()?);
     let frame = frames
@@ -52,7 +65,7 @@ pub fn probe_hevc444(gpu: &gpu::Gpu) -> anyhow::Result<()> {
         "HEVC 4:4:4 hardware format was not preserved"
     );
     anyhow::ensure!(
-        (frame.info.width, frame.info.height) == (192, 128),
+        (frame.info.width, frame.info.height) == (192, HEVC_PROBE_HEIGHT),
         "Invalid HEVC 4:4:4 dimensions"
     );
     gpu.probe_import(std::sync::Arc::new(frame))?;
@@ -67,7 +80,7 @@ pub fn probe_hevc_hdr444(gpu: &gpu::Gpu) -> anyhow::Result<()> {
     probe_hdr(gpu, true)
 }
 fn probe_hdr(gpu: &gpu::Gpu, full_chroma: bool) -> anyhow::Result<()> {
-    let mut decoder = decoder::Decoder::new("hevc", 192, 128, true, gpu)?;
+    let mut decoder = decoder::Decoder::new("hevc", 192, HEVC_PROBE_HEIGHT, true, gpu)?;
     let mut frames = decoder.decode(
         if full_chroma {
             include_bytes!("../fixtures/hevc-hdr444.bin").as_slice()
@@ -83,7 +96,7 @@ fn probe_hdr(gpu: &gpu::Gpu, full_chroma: bool) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("No HDR output"))?;
     anyhow::ensure!(
         frame.info.matches_format(if full_chroma { 3 } else { 2 })
-            && (frame.info.width, frame.info.height) == (192, 128),
+            && (frame.info.width, frame.info.height) == (192, HEVC_PROBE_HEIGHT),
         "HDR hardware format or color information was not preserved"
     );
     gpu.probe_import(std::sync::Arc::new(frame))

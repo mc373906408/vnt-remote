@@ -45,7 +45,10 @@ impl ApplicationEndpoint {
         transport.keep_alive_interval(Some(Duration::from_secs(3)));
         transport.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        // send_datagram_wait preserves old data during congestion. Match the
+        // direct desktop path so pressure reaches capture before seconds of
+        // stale video accumulate behind a slow relay.
+        transport.datagram_send_buffer_size(64 * 1024);
         transport
             .initial_mtu(1280)
             .min_mtu(1280)

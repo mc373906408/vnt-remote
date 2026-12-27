@@ -287,6 +287,7 @@ pub fn run() {
             platform::platform_info,
             platform::request_platform_permission,
             commands::desktop_update_handoff,
+            commands::desktop_update_idle,
             commands::open_release_page,
             commands::get_config,
             commands::set_config,

@@ -107,6 +107,9 @@ impl ClockEstimator {
 /// Receiver-owned values. Never deserialize these from an untrusted peer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameTrace {
+    pub epoch: u64,
+    pub frame_id: u64,
+    pub region_base: Option<u64>,
     pub cursor_embedded: bool,
     pub host: Option<pb::FrameTiming>,
     pub first_received_us: u64,

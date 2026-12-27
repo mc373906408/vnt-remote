@@ -18,7 +18,7 @@ use anyhow::bail;
 use rustp2p_core::endpoint::TunnelWriteHalf;
 use rustp2p_core::route_table::RouteKey;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 const GOSSIP_TTL: u8 = 15;
 
 #[derive(Clone, Copy)]
@@ -136,6 +136,21 @@ fn validate_punch_payload(payload: &[u8], network_code: &str) -> anyhow::Result<
     Ok(())
 }
 
+fn learn_punch_route(
+    routes: &RouteTable,
+    net: &NetworkAddr,
+    source: Ipv4Addr,
+    route_key: RouteKey,
+    payload: &[u8],
+    network_code: &str,
+) -> anyhow::Result<bool> {
+    // Only the packet source encodes a connection ID. A real socket address
+    // can have the same numeric value as an ID, even on a public network.
+    anyhow::ensure!(valid_punch_source(net, source), "invalid punch source");
+    validate_punch_payload(payload, network_code)?;
+    Ok(routes.add_owner_route(source, route_key))
+}
+
 fn build_punch_response(
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
@@ -234,9 +249,6 @@ impl P2pInboundHandler {
             punch_info_getter: config.punch_info_getter,
             peer_map: config.peer_map,
         }
-    }
-    fn network_contains(&self, ip: &Ipv4Addr) -> bool {
-        self.network_route.network_contains(ip)
     }
     pub async fn next_handle(
         &self,
@@ -549,37 +561,35 @@ impl P2pInboundHandler {
                 }
                 self.puncher.punch_uncheck(ctx.src_ip, peer_info)?;
             }
-            MsgType::PunchReq => {
+            MsgType::PunchReq | MsgType::PunchRes => {
                 if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
-                    log::debug!("ignore configured turn target PunchReq from {}", ctx.src_ip);
-                    return Ok(());
-                }
-                if !valid_punch_source(net, ctx.src_ip) {
                     log::debug!(
-                        "ignore invalid PunchReq from {} via {route_key:?}",
+                        "ignore configured turn target {:?} from {}",
+                        ctx.msg_type,
                         ctx.src_ip
                     );
                     return Ok(());
                 }
-                if let IpAddr::V4(ip) = route_key.peer_addr().ip()
-                    && self.network_contains(&ip)
-                {
-                    log::info!("===========loop PunchReq {route_key:?} {:?}", ctx.src_ip);
-                    return Ok(());
+                let network_code = self.identity.network_code();
+                let first = learn_punch_route(
+                    &self.route_table,
+                    net,
+                    ctx.src_ip,
+                    route_key,
+                    net_packet.payload(),
+                    &network_code,
+                )?;
+                if first {
+                    self.punch_backoff.reset(ctx.src_ip);
                 }
                 log::info!(
-                    "PunchReq 打洞成功 {}->{},route={route_key:?}",
+                    "{:?} 打洞成功 {}->{},route={route_key:?}",
+                    ctx.msg_type,
                     ctx.src_ip,
                     ctx.dest_ip
                 );
-                let network_code = self.identity.network_code();
-                if let Err(error) = validate_punch_payload(net_packet.payload(), &network_code) {
-                    log::warn!("reject PunchReq from {}: {error}", ctx.src_ip);
+                if ctx.msg_type == MsgType::PunchRes {
                     return Ok(());
-                }
-                let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
                 }
                 let mut packet = build_punch_response(
                     net.ip,
@@ -590,39 +600,6 @@ impl P2pInboundHandler {
 
                 self.packet_crypto.encrypt_in_place(&mut packet)?;
                 tunnel.send(packet.into_bytes().into_buffer()).await?;
-            }
-            MsgType::PunchRes => {
-                if !allow_punch(&self.policy.load().turn, &ctx.src_ip) {
-                    log::debug!("ignore configured turn target PunchRes from {}", ctx.src_ip);
-                    return Ok(());
-                }
-                if !valid_punch_source(net, ctx.src_ip) {
-                    log::debug!(
-                        "ignore invalid PunchRes from {} via {route_key:?}",
-                        ctx.src_ip
-                    );
-                    return Ok(());
-                }
-                if let IpAddr::V4(ip) = route_key.peer_addr().ip()
-                    && self.network_contains(&ip)
-                {
-                    log::info!("===========loop PunchRes {route_key:?} {:?}", ctx.src_ip);
-                    return Ok(());
-                }
-                log::info!(
-                    "PunchRes 打洞成功 {}->{},route={route_key:?}",
-                    ctx.src_ip,
-                    ctx.dest_ip
-                );
-                let network_code = self.identity.network_code();
-                if let Err(error) = validate_punch_payload(net_packet.payload(), &network_code) {
-                    log::warn!("reject PunchRes from {}: {error}", ctx.src_ip);
-                    return Ok(());
-                }
-                let first = self.route_table.add_owner_route(ctx.src_ip, route_key);
-                if first {
-                    self.punch_backoff.reset(ctx.src_ip);
-                }
             }
             MsgType::DirectConnectReq => {
                 if !valid_punch_source(net, ctx.src_ip) {
@@ -834,6 +811,28 @@ mod tests {
         for length in [0, 7, 8, 17] {
             assert!(validate_punch_payload(&vec![0; length], "mesh").is_err());
         }
+    }
+
+    #[test]
+    fn punch_route_distinguishes_socket_ipv4_from_connection_id() {
+        let net = network();
+        let routes = RouteTable::new();
+        let peer = Ipv4Addr::from(1001);
+        let key = RouteKey::new(
+            Protocol::UDP,
+            "0.0.0.0:2000".parse().unwrap(),
+            "112.0.0.1:3000".parse().unwrap(),
+        );
+        let hash = network_code_hash("mesh");
+        assert!(learn_punch_route(&routes, &net, net.ip, key, &hash, "mesh").is_err());
+        assert!(learn_punch_route(&routes, &net, peer, key, &hash, "other").is_err());
+        assert!(!routes.exists(&net.ip));
+        assert!(!routes.exists(&peer));
+
+        assert!(learn_punch_route(&routes, &net, peer, key, &hash, "mesh").unwrap());
+        let route = routes.get_route_by_id(&peer).unwrap();
+        assert!(route.is_direct());
+        assert_eq!(route.route_key(), key);
     }
 
     #[test]

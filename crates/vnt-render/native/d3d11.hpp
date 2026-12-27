@@ -32,6 +32,8 @@ struct DxDevice {
 };
 using DxHandle = std::shared_ptr<DxDevice>;
 using DxLock = std::lock_guard<std::recursive_mutex>;
+// Called with the immediate context locked and a live decoder frame lease.
+bool dx_track_window_draw(void *decoded, DxDevice &device, ID3D11Fence *fence, uint64_t sequence);
 inline ComPtr<ID3D11Query> dx_query(DxDevice &gpu, D3D11_QUERY type) {
     ComPtr<ID3D11Query> result;
     D3D11_QUERY_DESC desc = {type, 0};

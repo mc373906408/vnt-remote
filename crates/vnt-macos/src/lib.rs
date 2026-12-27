@@ -55,7 +55,15 @@ unsafe extern "C" {
         bitrate: u32,
         gop: u32,
         quality: u32,
+        atlas_qp: u32,
     ) -> *mut c_void;
+    fn vnt_encoder_prepare(
+        encoder: *mut c_void,
+        source: *mut c_void,
+        crop: *const u32,
+        bytes: *mut u8,
+        capacity: usize,
+    ) -> bool;
     fn vnt_encoder_error() -> *const c_char;
     fn vnt_encoder_close(encoder: *mut c_void);
     fn vnt_encoder_caps(encoder: *mut c_void) -> u32;
@@ -344,7 +352,7 @@ pub struct EncodeStages {
     pub codec_us: u64,
     pub output_delay_us: u64,
 }
-pub struct Encoder(*mut c_void, u32, u32);
+pub struct Encoder(*mut c_void, u32, u32, usize);
 // The owning pipeline accesses the session serially; callbacks retain independent native state.
 unsafe impl Send for Encoder {}
 impl Encoder {
@@ -391,6 +399,35 @@ impl Encoder {
         gop: u32,
         quality: u32,
     ) -> Result<Self, String> {
+        Self::configured_picture(
+            hevc,
+            full_chroma,
+            hdr,
+            width,
+            height,
+            fps,
+            bitrate,
+            gop,
+            quality,
+            0,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn configured_picture(
+        hevc: bool,
+        full_chroma: bool,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        gop: u32,
+        quality: u32,
+        atlas_qp: u8,
+    ) -> Result<Self, String> {
+        if atlas_qp != 0 && full_chroma {
+            return Err("图集输入需要双平面格式".into());
+        }
         let p = unsafe {
             vnt_encoder_open(
                 hevc,
@@ -402,6 +439,7 @@ impl Encoder {
                 bitrate,
                 gop,
                 quality,
+                atlas_qp.into(),
             )
         };
         if p.is_null() {
@@ -410,7 +448,31 @@ impl Encoder {
                 unsafe { CStr::from_ptr(vnt_encoder_error()) }.to_string_lossy()
             ))
         } else {
-            Ok(Self(p, width, height))
+            let n = width as usize * height as usize;
+            let size = if atlas_qp == 0 {
+                4 * n
+            } else if hdr {
+                3 * n
+            } else {
+                3 * n / 2
+            };
+            Ok(Self(p, width, height, size))
+        }
+    }
+    pub fn region_pixels(
+        &mut self,
+        frame: &NativeFrame,
+        crop: [u32; 4],
+        pixels: &mut [u8],
+    ) -> bool {
+        unsafe {
+            vnt_encoder_prepare(
+                self.0,
+                frame.raw.as_ptr(),
+                crop.as_ptr(),
+                pixels.as_mut_ptr(),
+                pixels.len(),
+            )
         }
     }
     pub fn capabilities(&self) -> u32 {
@@ -459,7 +521,7 @@ impl Encoder {
         pts: u64,
         key: bool,
     ) -> Result<(), String> {
-        if native.is_none() && pixels.len() != self.1 as usize * self.2 as usize * 4 {
+        if native.is_none() && pixels.len() != self.3 {
             return Err("BGRA 帧大小不匹配".into());
         }
         let result = unsafe {
@@ -509,7 +571,7 @@ impl Encoder {
         key: bool,
         out: &mut [u8],
     ) -> Result<(usize, bool, EncodeStages), String> {
-        if native.is_none() && pixels.len() != self.1 as usize * self.2 as usize * 4 {
+        if native.is_none() && pixels.len() != self.3 {
             return Err("BGRA 帧大小不匹配".into());
         }
         let mut is_key = false;

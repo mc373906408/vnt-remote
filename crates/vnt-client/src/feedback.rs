@@ -50,6 +50,7 @@ pub(super) struct ReceiveWindow {
     frames: u32,
     bytes: u64,
     last_lost: u32,
+    last_skipped: Option<(u64, u64)>,
     last_frame: Option<Instant>,
 }
 
@@ -61,6 +62,7 @@ impl ReceiveWindow {
             frames: 0,
             bytes: 0,
             last_lost: lost,
+            last_skipped: None,
             last_frame: None,
         }
     }
@@ -69,6 +71,19 @@ impl ReceiveWindow {
         self.frames = self.frames.saturating_add(1);
         self.bytes = self.bytes.saturating_add(bytes as u64);
         self.last_frame = Some(now);
+    }
+
+    /// A complete frame blocked by a missing reference reached the receiver.
+    /// Count it once for link loss, without advancing the decodable frame clock.
+    pub fn observe_skipped(&mut self, frames: u64, bytes: u64) {
+        if let Some((previous_frames, previous_bytes)) = self.last_skipped.replace((frames, bytes))
+        {
+            let delta = frames.saturating_sub(previous_frames).min(u32::MAX as u64);
+            self.frames = self.frames.saturating_add(delta as u32);
+            self.bytes = self
+                .bytes
+                .saturating_add(bytes.saturating_sub(previous_bytes));
+        }
     }
 
     /// A new video generation resets counters, while the live worker still
@@ -131,6 +146,30 @@ mod tests {
         assert_eq!(next.lost_frames, 0);
         assert_eq!(next.received_frames, 1);
         assert_eq!(next.received_bytes, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_references_do_not_shrink_the_link_sample_or_hide_a_display_gap() {
+        let start = Instant::now();
+        let mut window = ReceiveWindow::new(start, 0);
+        window.observe_skipped(4, 400);
+        window.received(start, 100);
+        window.observe_skipped(11, 1100);
+        window.observe_skipped(11, 1100);
+        let next = start + Duration::from_secs(1);
+        let report = window.report(next, 2, Some(10)).unwrap();
+        assert_eq!(report.received_frames, 8);
+        assert_eq!(report.received_bytes, 800);
+        assert_eq!(report.lost_frames, 2);
+        assert_eq!(report.frame_gap_ms, Some(1000));
+        window.reset_generation(next, 2);
+        window.observe_skipped(14, 1400);
+        let report = window
+            .report(next + Duration::from_secs(1), 2, None)
+            .unwrap();
+        assert_eq!(report.received_frames, 0);
+        assert_eq!(report.received_bytes, 0);
+        assert_eq!(report.frame_gap_ms, None);
     }
 
     #[tokio::test(start_paused = true)]

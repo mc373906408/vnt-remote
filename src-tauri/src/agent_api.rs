@@ -465,9 +465,7 @@ async fn dispatch_method(
             let mut connect = normalize_connect_params(value)?;
             connect.clipboard_enabled = false;
             connect.audio_enabled = false;
-            if connect.transport == vnt_proto::Transport::Vnt
-                && (connect.server_config_id.is_none() || connect.server_node_id.is_none())
-            {
+            if connect.server_config_id.is_some() != connect.server_node_id.is_some() {
                 return Err(AgentError::new(
                     "INVALID_PARAMS",
                     "VNT sessions require serverConfigId and serverNodeId",
@@ -1270,13 +1268,11 @@ fn normalize_connect_params(value: Value) -> Result<ConnectParams, AgentError> {
         "colorDepth": 24,
         "showWallpaper": true,
         "dragFullWindows": false,
-        "fecEnabled": false,
         "resolutionMode": "none",
         "targetWidth": 0,
         "targetHeight": 0,
         "audioEnabled": false,
         "audioDeviceId": null,
-        "transport": "hybrid",
         "password": "",
         "codecs": ["h264"],
         "hardwareCodecs": [],

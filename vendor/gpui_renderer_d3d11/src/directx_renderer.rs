@@ -316,14 +316,14 @@ impl D3D11Renderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
-        let sync_interval = crate::BACKGROUND_PAINTERS
-            .with_borrow(|painters| u32::from(painters.contains_key(&(self.hwnd.0 as usize))));
+        // Video is already driven by decoded-frame notifications. Waiting for
+        // vblank here also blocks the UI thread and delays the next frame.
         let result = unsafe {
             self.resources
                 .as_ref()
                 .expect("resources missing")
                 .swap_chain
-                .Present(sync_interval, DXGI_PRESENT(0))
+                .Present(0, DXGI_PRESENT(0))
         };
         result.ok().context("Presenting swap chain failed")
     }

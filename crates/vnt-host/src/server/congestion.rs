@@ -9,8 +9,7 @@
 //!
 //! 其他组件：
 //! - [`KeyframeGate`]：所有关键帧请求（发送队列打满、客户端
-//!   `RequestKeyframe`）统一走一个闸门，至多每 [`KEYFRAME_MIN_INTERVAL`]
-//!   满足一次；等待节流窗口时仍继续编码发送，由需要恢复的接收端等待 IDR。
+//!   `RequestKeyframe`）共用一秒两次的预算。等待时继续发送普通画面。
 
 mod adaptive;
 pub use adaptive::{FeedbackInbox, FeedbackSample, SendCongestion};
@@ -18,13 +17,10 @@ pub use adaptive::{FeedbackInbox, FeedbackSample, SendCongestion};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// 关键帧最小间隔。拥塞下 IDR 至多每秒两个：再密就会反过来加重拥塞
-/// （原始逻辑每个丢包都触发一个，持续拥塞时等于每帧都发 IDR）。
-/// 正常视频持续发送，重复的刷新请求不能让健康接收端也冻结。
-pub const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
+use vnt_proto::recovery::IdrPacer;
 
 /// 客户端重复请求关键帧、且 IDR 已欠这么久，才算"接收端受害"证据。
-/// 取节流间隔（1s）+ 500ms 余量：正常调度下 IDR 不该欠这么久。
+/// 即使上次提前重试用尽了一秒的预算，仍留出 500 ms 的调度余量。
 const RECEIVER_DISTRESS_AFTER: Duration = Duration::from_millis(1500);
 
 /// 关键帧闸门：跨线程共享（会话 reader 与管线线程）。
@@ -42,8 +38,11 @@ struct GateState {
     urgent: bool,
     /// `wanted` 由 false 转 true 的时刻（判断接收端是否等太久）。
     wanted_since: Option<Instant>,
-    /// 上次关键帧实际发出的时刻（节流时钟）。
-    last_emitted: Option<Instant>,
+    receiver_request: bool,
+    last_was_response: bool,
+    /// 首帧和编码器自行产生的 IDR 也需要留出发送间隔，但不占普通恢复配额。
+    last_automatic: Option<Instant>,
+    responses: IdrPacer,
 }
 
 impl KeyframeGate {
@@ -62,7 +61,16 @@ impl KeyframeGate {
     /// 返回 true 表示这是"IDR 已欠很久仍未发出"的重复请求——接收端长
     /// 时间解不了码，属于拥塞/丢包证据，调用方可据此降码率。
     pub fn request(&self, now: Instant) -> bool {
+        self.schedule(now, false)
+    }
+
+    pub fn request_from_receiver(&self, now: Instant) -> bool {
+        self.schedule(now, true)
+    }
+
+    fn schedule(&self, now: Instant, from_receiver: bool) -> bool {
         let mut state = self.state.lock().unwrap();
+        state.receiver_request |= from_receiver;
         let distress = state.wanted
             && state
                 .wanted_since
@@ -91,20 +99,38 @@ impl KeyframeGate {
     /// 现在是否允许发关键帧（节流窗口已过，或紧急需求）。
     pub fn due(&self, now: Instant) -> bool {
         let state = self.state.lock().unwrap();
-        state.wanted
-            && (state.urgent
-                || state
-                    .last_emitted
-                    .is_none_or(|t| now.duration_since(t) >= KEYFRAME_MIN_INTERVAL))
+        if state.urgent || !state.wanted {
+            return state.urgent;
+        }
+        if let Some(last) = state.last_automatic {
+            let spacing = if state.receiver_request {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(500)
+            };
+            if now.saturating_duration_since(last) < spacing {
+                return false;
+            }
+        }
+        let retry = state.receiver_request && state.last_was_response;
+        state.responses.due(now, retry)
     }
 
     /// 关键帧已实际入队：清除需求、重置节流时钟。
     pub fn mark_emitted(&self, now: Instant) {
         let mut state = self.state.lock().unwrap();
+        if state.wanted && !state.urgent {
+            state.responses.record(now);
+            state.last_was_response = state.receiver_request;
+            state.last_automatic = None;
+        } else {
+            state.last_automatic = Some(now);
+            state.last_was_response = false;
+        }
+        state.receiver_request = false;
         state.wanted = false;
         state.urgent = false;
         state.wanted_since = None;
-        state.last_emitted = Some(now);
     }
 }
 
@@ -117,6 +143,7 @@ impl Default for KeyframeGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
     fn t0() -> Instant {
         Instant::now()
@@ -141,6 +168,51 @@ mod tests {
         assert!(!gate.due(start + Duration::from_millis(100)));
         // 窗口过后放行
         assert!(gate.due(start + KEYFRAME_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn startup_and_bitrate_reset_leave_room_to_recover_a_lost_reference() {
+        let gate = KeyframeGate::new();
+        let start = t0();
+        gate.mark_emitted(start);
+        let reset = start + Duration::from_millis(80);
+        gate.mark_emitted(reset);
+        gate.request_from_receiver(reset + Duration::from_millis(40));
+        assert!(!gate.due(reset + Duration::from_millis(149)));
+        let first = reset + Duration::from_millis(150);
+        assert!(gate.due(first));
+        gate.mark_emitted(first);
+        let retry = first + Duration::from_millis(150);
+        gate.request_from_receiver(retry);
+        assert!(gate.due(retry));
+        gate.mark_emitted(retry);
+
+        // An urgent reconfiguration cannot replenish the two response slots.
+        gate.request_urgent();
+        gate.mark_emitted(retry + Duration::from_millis(30));
+        gate.request_from_receiver(retry + Duration::from_millis(200));
+        assert!(!gate.due(first + Duration::from_millis(999)));
+        assert!(gate.due(first + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn recovery_retry_uses_the_second_slot_without_enabling_an_idr_storm() {
+        let gate = KeyframeGate::new();
+        let start = t0();
+        gate.mark_emitted(start);
+        let first = start + Duration::from_secs(2);
+        gate.request_from_receiver(first);
+        assert!(gate.due(first));
+        gate.mark_emitted(first);
+        gate.request(first + Duration::from_millis(10));
+        assert!(!gate.due(first + Duration::from_millis(150)));
+        let retry = first + Duration::from_millis(151);
+        gate.request_from_receiver(retry);
+        assert!(gate.due(retry));
+        gate.mark_emitted(retry);
+        gate.request_from_receiver(first + Duration::from_millis(300));
+        assert!(!gate.due(first + Duration::from_millis(999)));
+        assert!(gate.due(first + Duration::from_secs(1)));
     }
 
     #[test]

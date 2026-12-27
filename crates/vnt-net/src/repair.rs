@@ -50,6 +50,8 @@ mod tests {
             pts_ms: 0,
         };
         let d = pb::VideoDependencies {
+            region: false,
+            base_frame_id: 0,
             cursor_embedded: false,
             timing: None,
             epoch: 2,

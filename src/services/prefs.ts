@@ -1,6 +1,6 @@
 import { validResolution, SCREEN_RESOLUTION } from './resolution';
 
-export const TARGET_FPS_OPTIONS: readonly number[] = [30, 60, 90, 144];
+export const TARGET_FPS_OPTIONS: readonly number[] = [30, 60, 90, 120, 144];
 export const VIDEO_TARGETS_PREF_KEY = 'vnt.videoTargets';
 
 interface VideoTargets {
@@ -114,6 +114,12 @@ export function loadDragFullWindowsPref(): boolean {
 }
 export function saveDragFullWindowsPref(on: boolean) {
   saveBooleanPref('vnt.dragFullWindows', on);
+}
+export function loadAutomaticUpdatesPref(): boolean {
+  return loadBooleanPref('vnt.automaticUpdates', false);
+}
+export function saveAutomaticUpdatesPref(on: boolean) {
+  saveBooleanPref('vnt.automaticUpdates', on);
 }
 function loadBooleanPref(key: string, fallback: boolean): boolean {
   try {

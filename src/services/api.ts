@@ -8,7 +8,7 @@ import {
   type ColorDepth,
 } from './prefs';
 
-export type Transport = 'hybrid' | 'tcp' | 'quic' | 'vnt';
+export type Transport = 'quic' | 'vnt';
 export type ResolutionMode = 'none' | 'scale' | 'change';
 export type EncoderMode = 'auto' | 'hardware' | 'software';
 
@@ -167,13 +167,11 @@ export interface ConnectionParams {
   colorDepth?: ColorDepth;
   showWallpaper?: boolean;
   dragFullWindows?: boolean;
-  fecEnabled?: boolean;
   resolutionMode: ResolutionMode;
   targetWidth: number;
   targetHeight: number;
   audioEnabled: boolean;
   audioDeviceId: string | null;
-  transport: Transport;
   host: string;
   port: number;
   password: string;
@@ -211,6 +209,7 @@ export const api = {
   computerName: () => invoke<string>('computer_name'),
   desktopUpdateHandoff: (preparing: boolean) =>
     invoke<void>('desktop_update_handoff', { preparing }),
+  desktopUpdateIdle: () => invoke<boolean>('desktop_update_idle'),
   openReleasePage: () => invoke<void>('open_release_page'),
   getConfig: () => invoke<AppConfig>('get_config'),
   setConfig: (config: AppConfig) => invoke<void>('set_config', { config }),

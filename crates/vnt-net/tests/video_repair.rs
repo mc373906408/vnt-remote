@@ -28,6 +28,8 @@ fn frame(id: u64, references: Vec<u64>) -> pb::VideoFrame {
         pts_ms: id as u32 * 16,
         data: vec![id as u8; if id == 1 { 120_000 } else { 9000 }],
         dependencies: Some(pb::VideoDependencies {
+            region: false,
+            base_frame_id: 0,
             cursor_embedded: false,
             timing: None,
             epoch: 1,

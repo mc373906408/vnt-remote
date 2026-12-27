@@ -1,7 +1,7 @@
 import { parseAddr } from './address';
 import { connectionIdLabel } from './linkProfiles';
 import { validResolution } from './resolution';
-import type { EncoderMode, ResolutionMode, Transport } from './api';
+import type { EncoderMode, ResolutionMode } from './api';
 import { TARGET_FPS_OPTIONS, validTargetBitrateKbps, type ColorDepth } from './prefs';
 
 export interface DeviceAdvanced {
@@ -23,11 +23,9 @@ export interface SavedDevice extends DeviceAdvanced {
   name: string;
   addr: string;
   password: string;
-  transport: Transport;
   serverConfigId?: string;
   serverNodeId?: string;
   serverNetworkCode?: string;
-  fecEnabled: boolean;
   protocol: string; // auto | h264 | hevc | av1
   fps: number;
   bitrateKbps: number;
@@ -37,7 +35,7 @@ export interface SavedDevice extends DeviceAdvanced {
 /** Read the complete device-list format. */
 export function parseDevices(raw: string | null): SavedDevice[] {
   if (raw === null) return [];
-  const value = JSON.parse(raw);
+  const value: { formatVersion?: unknown; devices?: unknown } | null = JSON.parse(raw);
   if (
     !value ||
     value.formatVersion !== 1 ||
@@ -45,9 +43,15 @@ export function parseDevices(raw: string | null): SavedDevice[] {
     !value.devices.every(validDevice)
   )
     throw new Error('设备列表格式无效');
+  // Device identity survives an upgrade. Obsolete network choices must not
+  // be forwarded to a connection or written back on the next save.
+  for (const device of value.devices) {
+    delete device.transport;
+    delete device.fecEnabled;
+  }
   return value.devices;
 }
-function validDevice(d: unknown): d is SavedDevice {
+function validDevice(d: unknown): d is SavedDevice & { transport?: unknown; fecEnabled?: unknown } {
   if (!d || typeof d !== 'object') return false;
   const value = d as Record<string, unknown>;
   return (
@@ -55,7 +59,6 @@ function validDevice(d: unknown): d is SavedDevice {
     !!value.id &&
     typeof value.addr === 'string' &&
     !!(value.serverNodeId ? connectionIdLabel(value.addr) : parseAddr(value.addr)) &&
-    ['hybrid', 'tcp', 'quic', 'vnt'].includes(String(value.transport)) &&
     ['auto', 'h264', 'hevc', 'av1'].includes(String(value.protocol)) &&
     (value.encoderMode === undefined ||
       value.encoderMode === 'auto' ||
@@ -68,7 +71,7 @@ function validDevice(d: unknown): d is SavedDevice {
     (value.hdr === undefined || typeof value.hdr === 'boolean') &&
     (value.mouseMode === undefined || ['absolute', 'relative'].includes(String(value.mouseMode))) &&
     (value.targetResolution === undefined || validResolution(value.targetResolution)) &&
-    ['fecEnabled', 'showWallpaper', 'dragFullWindows', 'hwDecode', 'clipboardSync'].every(
+    ['showWallpaper', 'dragFullWindows', 'hwDecode', 'clipboardSync'].every(
       (key) => typeof value[key] === 'boolean',
     ) &&
     (value.audioPlaybackDevice === null || typeof value.audioPlaybackDevice === 'string') &&

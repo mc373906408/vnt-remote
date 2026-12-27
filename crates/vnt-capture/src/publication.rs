@@ -28,6 +28,8 @@ struct Subscriber {
     next_due_us: Option<u64>,
     full_chroma: bool,
     hdr: bool,
+    #[cfg(windows)]
+    stage_bgra: bool,
 }
 
 impl Subscriber {
@@ -61,6 +63,8 @@ pub(crate) struct Publication {
     pub(crate) target_fps: Arc<AtomicU32>,
     pub(crate) full_chroma: AtomicBool,
     pub(crate) hdr: AtomicBool,
+    #[cfg(windows)]
+    stage_bgra: AtomicBool,
 }
 
 impl Publication {
@@ -75,6 +79,8 @@ impl Publication {
             target_fps: Arc::new(AtomicU32::new(1)),
             full_chroma: AtomicBool::new(false),
             hdr: AtomicBool::new(false),
+            #[cfg(windows)]
+            stage_bgra: AtomicBool::new(false),
         })
     }
 
@@ -113,6 +119,8 @@ impl Publication {
                 next_due_us: None,
                 full_chroma: false,
                 hdr: false,
+                #[cfg(windows)]
+                stage_bgra: false,
             },
         );
         self.update_rate(&subscribers);
@@ -124,6 +132,11 @@ impl Publication {
     }
 
     fn update_rate(&self, subscribers: &HashMap<u64, Subscriber>) {
+        #[cfg(windows)]
+        self.stage_bgra.store(
+            subscribers.values().any(|s| s.stage_bgra),
+            Ordering::Release,
+        );
         self.hdr
             .store(subscribers.values().any(|s| s.hdr), Ordering::Release);
         self.full_chroma.store(
@@ -153,6 +166,21 @@ impl Publication {
     }
 
     pub(crate) fn publish(&self, frame: Arc<CapturedFrame>) -> bool {
+        #[cfg(windows)]
+        if self.stage_bgra.load(Ordering::Acquire) {
+            if let Some(native) = frame.native.as_ref() {
+                // A failed optional prefetch leaves the GPU path available.
+                let started = std::time::Instant::now();
+                let _ = native.stage_bgra();
+                if std::env::var_os("VNT_REGION_PROFILE").is_some() {
+                    eprintln!(
+                        "STAGE {} {}",
+                        started.elapsed().as_micros(),
+                        native.content_id()
+                    );
+                }
+            }
+        }
         let mut retired = Vec::new();
         {
             let mut subscribers = self.subscribers.lock().unwrap();
@@ -342,6 +370,7 @@ impl CaptureCancelHandle {
         timeout: Option<Duration>,
     ) -> crate::CaptureEvent {
         let mut state = self.mailbox.state.lock().unwrap();
+        let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
         loop {
             if state.cancelled {
                 return crate::CaptureEvent::Closed;
@@ -358,10 +387,15 @@ impl CaptureCancelHandle {
             if state.closed {
                 return crate::CaptureEvent::Closed;
             }
-            if let Some(timeout) = timeout {
-                let (next, _) = self.mailbox.ready.wait_timeout(state, timeout).unwrap();
-                drop(next);
-                return crate::CaptureEvent::Wake;
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return crate::CaptureEvent::Wake;
+                }
+                // A capture can beat the refinement timer. Recheck the mailbox
+                // before reporting a timeout so fresh motion wins that race.
+                state = self.mailbox.ready.wait_timeout(state, remaining).unwrap().0;
+                continue;
             }
             state = self.mailbox.ready.wait(state).unwrap();
         }
@@ -383,6 +417,14 @@ impl CaptureCancelHandle {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub fn set_stage_bgra(&self, enabled: bool) {
+        let mut subscribers = self.source.subscribers.lock().unwrap();
+        if let Some(subscriber) = subscribers.get_mut(&self.id) {
+            subscriber.stage_bgra = enabled;
+        }
+        self.source.update_rate(&subscribers);
+    }
     pub fn set_hdr(&self, enabled: bool) {
         let mut subscribers = self.source.subscribers.lock().unwrap();
         if let Some(subscriber) = subscribers.get_mut(&self.id) {
@@ -443,6 +485,25 @@ mod tests {
         assert!(matches!(
             subscriber.recv_event(true, None),
             crate::CaptureEvent::Closed
+        ));
+    }
+
+    #[test]
+    fn capture_arriving_before_refinement_deadline_wins() {
+        let source = Publication::new();
+        let subscriber = source.subscribe(0, 60).unwrap();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            source.publish(frame(17));
+        });
+        assert!(matches!(
+            subscriber.recv_event(true, Some(Duration::from_secs(2))),
+            crate::CaptureEvent::Frame(f) if f.pts_ms == 17
+        ));
+        producer.join().unwrap();
+        assert!(matches!(
+            subscriber.recv_event(true, Some(Duration::ZERO)),
+            crate::CaptureEvent::Wake
         ));
     }
 

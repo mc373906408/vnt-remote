@@ -16,6 +16,7 @@ struct Params {
     peak_kbps: u32,
     gop: u32,
     quality: u32,
+    atlas_qp: u32,
 }
 unsafe extern "C" {
     fn vnt_encoder_error() -> *const c_char;
@@ -35,11 +36,20 @@ unsafe extern "C" {
     fn vnt_encoder_destroy(encoder: *mut c_void);
     fn vnt_encoder_name(encoder: *mut c_void) -> *const c_char;
     fn vnt_encoder_is_vbr(encoder: *mut c_void) -> i32;
+    fn vnt_encoder_set_atlas_qp(encoder: *mut c_void, qp: u32) -> i32;
     fn vnt_encoder_identity(encoder: *mut c_void) -> *const c_char;
     fn vnt_encoder_stages(encoder: *mut c_void, stages: *mut EncodeStages);
     fn vnt_encoder_device(encoder: *mut c_void) -> *mut c_void;
     fn vnt_texture_device(texture: *mut c_void) -> *mut c_void;
     fn vnt_encoder_bitrate(encoder: *mut c_void, kbps: u32, peak_kbps: u32) -> i32;
+    fn vnt_encoder_planes(
+        encoder: *mut c_void,
+        texture: *mut c_void,
+        handle: *mut c_void,
+        crop: *const u32,
+        dst: *mut u8,
+        capacity: usize,
+    ) -> i32;
     fn vnt_encoder_encode(
         encoder: *mut c_void,
         texture: *mut c_void,
@@ -49,6 +59,7 @@ unsafe extern "C" {
         size: usize,
         pts: u64,
         key: i32,
+        prepared: i32,
         data: *mut *const u8,
         length: *mut usize,
         out_pts: *mut u64,
@@ -70,6 +81,7 @@ pub struct NativeEncoder {
     params: EncodeParams,
     quality: QualityTier,
     keyframe: bool,
+    prepared: Option<(u64, [u32; 4])>,
     attempted_source: usize,
     stream_restarted: bool,
 }
@@ -108,6 +120,7 @@ impl NativeEncoder {
             peak_kbps: params.peak_bitrate_kbps,
             gop: params.gop,
             quality: quality as u32,
+            atlas_qp: u32::from(params.atlas_qp),
         };
         let mut raw = std::ptr::null_mut();
         let id = match codec {
@@ -137,6 +150,7 @@ impl NativeEncoder {
             params: *params,
             quality,
             keyframe: true,
+            prepared: None,
             attempted_source: device as usize,
             stream_restarted: false,
         })
@@ -144,12 +158,17 @@ impl NativeEncoder {
     fn device(&self) -> *mut c_void {
         unsafe { vnt_encoder_device(self.handle.as_ptr()) }
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors the native encoder input parameters"
+    )]
     fn submit(
         &mut self,
         texture: *mut c_void,
         capture_handle: *mut c_void,
         crop: [u32; 4],
         pixels: &[u8],
+        prepared: bool,
         pts: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
@@ -164,6 +183,7 @@ impl NativeEncoder {
                 pixels.len(),
                 pts,
                 i32::from(self.keyframe),
+                i32::from(prepared),
                 &mut data,
                 &mut length,
                 &mut timestamp,
@@ -208,6 +228,39 @@ impl NativeEncoder {
     }
 }
 impl VideoEncoder for NativeEncoder {
+    fn set_atlas_qp(&mut self, qp: u8) -> bool {
+        if unsafe { vnt_encoder_set_atlas_qp(self.handle.as_ptr(), qp.into()) } == 0 {
+            return false;
+        }
+        self.params.atlas_qp = qp;
+        true
+    }
+    fn region_pixels(
+        &mut self,
+        frame: &NativeFrame,
+        crop: [u32; 4],
+        pixels: &mut Vec<u8>,
+    ) -> Result<bool, EncodeError> {
+        self.prepared = None;
+        let p = &self.params;
+        let samples = p.width as usize * p.height as usize * 3 / if p.full_chroma { 1 } else { 2 };
+        pixels.resize(samples * if p.hdr { 2 } else { 1 }, 0);
+        let status = unsafe {
+            vnt_encoder_planes(
+                self.handle.as_ptr(),
+                frame.texture_ptr(),
+                frame.shared_handle(),
+                crop.as_ptr(),
+                pixels.as_mut_ptr(),
+                pixels.len(),
+            )
+        };
+        if status != 0 {
+            return Err(error());
+        }
+        self.prepared = Some((frame.content_id(), crop));
+        Ok(true)
+    }
     fn last_stages(&self) -> Option<EncodeStages> {
         let mut stages = EncodeStages::default();
         unsafe {
@@ -250,6 +303,7 @@ impl VideoEncoder for NativeEncoder {
             return Ok(ReconfigureResult::Unchanged);
         }
         if params.hdr == self.params.hdr
+            && params.atlas_qp == self.params.atlas_qp
             && params.full_chroma == self.params.full_chroma
             && params.width == self.params.width
             && params.height == self.params.height
@@ -316,11 +370,13 @@ impl VideoEncoder for NativeEncoder {
                 ),
             }
         }
+        let prepared = self.prepared.take() == Some((frame.content_id(), crop));
         self.submit(
             frame.texture_ptr(),
             frame.shared_handle(),
             crop,
             &[],
+            prepared,
             pts,
             out,
         )?;
@@ -332,11 +388,13 @@ impl VideoEncoder for NativeEncoder {
         pts: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<(), EncodeError> {
+        self.prepared = None;
         self.submit(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             [0; 4],
             pixels,
+            false,
             pts,
             out,
         )
@@ -601,6 +659,26 @@ impl WindowsEncoder {
     }
 }
 impl VideoEncoder for WindowsEncoder {
+    fn set_atlas_qp(&mut self, qp: u8) -> bool {
+        if !self
+            .encoder_mut()
+            .is_ok_and(|encoder| encoder.set_atlas_qp(qp))
+        {
+            return false;
+        }
+        if let Some(params) = &mut self.params {
+            params.atlas_qp = qp;
+        }
+        true
+    }
+    fn region_pixels(
+        &mut self,
+        frame: &NativeFrame,
+        crop: [u32; 4],
+        pixels: &mut Vec<u8>,
+    ) -> Result<bool, EncodeError> {
+        self.encoder_mut()?.region_pixels(frame, crop, pixels)
+    }
     fn last_stages(&self) -> Option<EncodeStages> {
         self.active.as_ref().and_then(|a| a.encoder.last_stages())
     }
@@ -1138,7 +1216,15 @@ mod tests {
             let pixels = vec![128; params.width as usize * params.height as usize * 4];
             let mut tracker = crate::dependencies::FrameTracker::new(codec);
             let mut frame = 0;
-            for kbps in [30000, 8000, 14000, 21000, 30000] {
+            // AVC may preserve references on cuts and while recovering below its CBR floor.
+            // Check in-band IDRs on the original high-rate increases and every HEVC reset.
+            let rates = [
+                30000, 8000, 14000, 21000, 30000, 4000, 872, 1372, 2058, 2929, 4000,
+            ];
+            for kbps in rates {
+                let require_idr = frame == 0
+                    || codec == vnt_proto::Codec::Hevc
+                    || (kbps > params.bitrate_kbps && params.bitrate_kbps >= 8000);
                 params.bitrate_kbps = kbps;
                 let applied = encoder.reconfigure(&params, QualityTier::Speed).unwrap();
                 assert!(
@@ -1152,10 +1238,21 @@ mod tests {
                     encoder.encode(&pixels, pts, &mut output).unwrap();
                     assert_eq!(output.len(), 1);
                     assert_eq!(output[0].pts_ms, pts);
+                    if codec == vnt_proto::Codec::H264 {
+                        assert!(
+                            !output[0].data.ends_with(&[0, 0, 0]),
+                            "QSV padded frame {frame} at {kbps} kbps"
+                        );
+                    }
                     let dependency = tracker.frame(&output[0].data, output[0].keyframe);
                     assert!(!dependency.unknown);
-                    if i == 0 {
-                        assert!(output[0].keyframe && dependency.independent);
+                    if i == 0 && require_idr {
+                        assert!(output[0].keyframe, "{codec:?} at {kbps}");
+                    }
+                    if output[0].keyframe {
+                        assert!(dependency.independent);
+                    } else {
+                        assert!(!dependency.references.is_empty());
                     }
                     assert_eq!(
                         dependency.epoch, 1,
@@ -1163,7 +1260,9 @@ mod tests {
                     );
                     frame += 1;
                 }
-                eprintln!("{codec:?} {kbps} kbps: {applied:?}, encoder retained, independently decodable keyframe");
+                eprintln!(
+                    "{codec:?} {kbps} kbps: {applied:?}, encoder retained, references verified"
+                );
             }
         }
     }

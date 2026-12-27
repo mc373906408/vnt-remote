@@ -1,15 +1,5 @@
-//! 被控端服务：TCP 认证/协商 + 输入注入，按会话选择 TCP/UDP 视频推流。
-//!
-//! 每个客户端会话：
-//! ```text
-//! accept → Hello 校验 → 协商编码 → Welcome
-//!        ├─ TCP reader:  InputEvent→SendInput / RequestKeyframe / Ping→Pong
-//!        ├─ TCP writer:  UdpBindAck / StreamReset / StatsReport / Pong / SessionEnd / VideoFrame（纯 TCP）
-//!        ├─ UDP recv(共享socket): UdpBind 绑定客户端地址
-//!        ├─ 共享 capture: 单次抓屏 → Arc<BGRA> → 各会话独立订阅
-//!        ├─ pipeline 线程: 编码 → net_tx
-//!        └─ UDP sender:   完整帧分片 → 客户端
-//! ```
+//! QUIC reliable streams carry session control and files. Each screen has a
+//! local capture worker. The screen router sends media over QUIC DATAGRAM.
 
 #[cfg(test)]
 mod agent_tests;
@@ -29,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use crate::EventSink;
 use congestion::{FeedbackInbox, FeedbackSample, KeyframeGate, SendCongestion};
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -37,7 +26,7 @@ use vnt_capture::{CaptureCancelHandle, SharedCapture};
 use vnt_codec::VideoEncoder;
 use vnt_net::datagram::Datagram as UdpSocket;
 use vnt_net::tcp::ControlChannel;
-use vnt_proto::control::{decode_udp_bind_frame, ControlMessage};
+use vnt_proto::control::ControlMessage;
 mod input;
 use vnt_proto::negotiate::negotiate_format;
 use vnt_proto::pb;
@@ -270,21 +259,8 @@ impl Drop for SessionResources {
 
 #[derive(Clone)]
 struct ActiveSession {
-    input_moves: Option<tokio::sync::watch::Sender<Option<pb::ScreenPacket>>>,
     info: Option<SessionInfo>,
-    /// UDP 绑定凭证（随机，仅随 Welcome 下发）：防止未认证接收端
-    /// 凭猜测的 session_id 劫走视频流。
-    bind_token: Vec<u8>,
-    /// TCP 对端 IP：UDP 绑定只接受来自同一 IP 的源地址。
-    peer_ip: std::net::IpAddr,
-    /// 重绑次数上限（防止恶意churn）。
-    rebinds: Arc<std::sync::atomic::AtomicU32>,
-    control_tx: mpsc::Sender<ControlMessage>,
-    udp_peer: Arc<RwLock<Option<SocketAddr>>>,
 }
-
-/// 单个会话允许的 UDP 重绑次数。
-const MAX_UDP_REBINDS: u32 = 8;
 
 /// Includes pending authentication and established sessions, so incomplete
 /// handshakes cannot allocate an unbounded number of tasks and frame buffers.
@@ -339,41 +315,11 @@ async fn start_with_source(
     // Establish the process clock before capturing a frame. Otherwise the first
     // encode can initialize it after capture and produce an invalid zero stamp.
     let _ = vnt_proto::transport::now_us();
-    // Avoid Windows' excluded ephemeral UDP ranges when choosing a port.
-    // Prefer a port supporting both transports, retaining a TCP-only fallback.
-    let mut fallback = None;
-    let mut bound = None;
-    let mut last_error = String::new();
-    for _ in 0..if cfg.port == 0 { 32 } else { 1 } {
-        let port = if cfg.port == 0 {
-            let mut bytes = [0u8; 2];
-            getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-            20000 + u16::from_be_bytes(bytes) % 30000
-        } else {
-            cfg.port
-        };
-        let listener = match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(listener) => listener,
-            Err(e) => {
-                last_error = format!("TCP 绑定端口 {port} 失败: {e}");
-                continue;
-            }
-        };
-        match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
-            Ok(socket) => {
-                bound = Some((listener, Some(socket), port));
-                break;
-            }
-            Err(e) => {
-                tracing::warn!("UDP 绑定端口 {port} 失败: {e}");
-                if fallback.is_none() {
-                    fallback = Some((listener, None, port));
-                }
-            }
-        }
-    }
-    let (listener, udp, port) = bound.or(fallback).ok_or(last_error)?;
-    tracing::info!("被控端监听 0.0.0.0:{port}, UDP available={}", udp.is_some());
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", cfg.port))
+        .await
+        .map_err(|e| format!("QUIC 绑定端口 {} 失败: {e}", cfg.port))?;
+    let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+    tracing::info!("被控端监听 QUIC 0.0.0.0:{port}");
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let clipboard = cfg.clipboard.clone();
@@ -384,18 +330,7 @@ async fn start_with_source(
     }
     let audio = vnt_audio::SharedAudio::new(cfg.synthetic);
     let session_slot: SessionRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let (quic_listener, udp) = if let Some(socket) = udp {
-        let slots = session_slot.clone();
-        let validate: vnt_net::quic::ValidateBind = Arc::new(move |id, token, peer| {
-            slots.lock().unwrap().get(&id).is_some_and(|active| {
-                active
-                    .info
-                    .as_ref()
-                    .is_some_and(|info| info.transport == vnt_proto::Transport::Hybrid)
-                    && active.bind_token == token
-                    && active.peer_ip == peer.ip()
-            })
-        });
+    let mut listener = {
         let portable = portable.clone();
         let password = cfg.password.clone();
         let passwords: vnt_net::quic::Password = Arc::new(move || {
@@ -407,17 +342,11 @@ async fn start_with_source(
                 Ok(password.clone())
             }
         });
-        let (listener, media) =
-            vnt_net::quic::Listener::new(socket, cfg.password.clone(), passwords, validate)
-                .await
-                .map_err(|e| format!("初始化 QUIC 监听失败: {e}"))?;
-        (Some(listener), Some(Arc::new(media)))
-    } else {
-        (None, None)
+        vnt_net::quic::Listener::new(socket, cfg.password.clone(), passwords)
+            .await
+            .map_err(|e| format!("初始化 QUIC 监听失败: {e}"))?
     };
-    let quic_drivers = quic_listener
-        .as_ref()
-        .map(vnt_net::quic::Listener::driver_tasks);
+    let quic_drivers = Some(listener.driver_tasks());
     let input_owners = Arc::new(std::sync::Mutex::new(InputOwners::default()));
     let capture = source.unwrap_or_else(|| {
         if cfg.synthetic {
@@ -455,88 +384,6 @@ async fn start_with_source(
         ));
     }
 
-    // UDP 绑定接收（共享 socket 的读侧）
-    if let Some(udp) = udp.clone() {
-        let slot = session_slot.clone();
-        let stop_rx = stop_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            // 绑定帧是 5 字节头 + 小型 protobuf（约 25 字节）；按协议上限取
-            // 一块小缓冲即可，超限的杂包截断后解析失败即忽略
-            let mut buf = vec![0u8; vnt_proto::udp::DEFAULT_MTU + vnt_proto::udp::FRAG_HEADER_LEN];
-            loop {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                let (len, from) = match udp.recv_from(&mut buf).await {
-                    Ok(packet) => packet,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionRefused
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        // Windows reports an ICMP error for a recently closed
-                        // video peer on this shared socket's next receive.
-                        // The listener must survive so other peers can bind.
-                        tracing::debug!("UDP 对端已关闭，继续接收其他会话: {error}");
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::error!("UDP 绑定接收失败: {error}");
-                        break;
-                    }
-                };
-                if let Some((sid, token, packet)) = vnt_proto::input::decode_datagram(&buf[..len]) {
-                    let active = slot.lock().unwrap().get(&sid).cloned();
-                    if let Some(active) = active {
-                        if token == active.bind_token
-                            && from.ip() == active.peer_ip
-                            && *active.udp_peer.read().await == Some(from)
-                        {
-                            if let Some(moves) = active.input_moves {
-                                vnt_net::input::publish(&moves, packet);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let Some((sid, token)) = decode_udp_bind_frame(&buf[..len]) else {
-                    continue;
-                };
-                let active = slot.lock().unwrap().get(&sid).cloned();
-                if let Some(active) = active {
-                    // 三重校验：会话 ID + 绑定凭证 + 来源 IP 必须与 TCP 对端一致
-                    if token != active.bind_token || from.ip() != active.peer_ip {
-                        tracing::warn!("拒绝非法 UDP 绑定: {from} (sid={sid})");
-                        continue;
-                    }
-                    let ActiveSession {
-                        rebinds,
-                        control_tx,
-                        udp_peer,
-                        ..
-                    } = active;
-                    let already = *udp_peer.read().await == Some(from);
-                    if !already && rebinds.load(Ordering::Relaxed) >= MAX_UDP_REBINDS {
-                        tracing::warn!("UDP 重绑超限，忽略 {from}");
-                        continue;
-                    }
-                    if !already {
-                        rebinds.fetch_add(1, Ordering::Relaxed);
-                        *udp_peer.write().await = Some(from);
-                        let _ = control_tx.try_send(ControlMessage::UdpBindAck(pb::UdpBindAck {
-                            session_id: sid,
-                        }));
-                        tracing::info!("UDP 视频通道 → {from}");
-                    }
-                }
-            }
-        }));
-    }
-
     let overlay_context = ServerContext {
         worker: false,
         snapshot: None,
@@ -554,13 +401,19 @@ async fn start_with_source(
         clipboard: clipboard.clone(),
     };
     let admission = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-    if let Some(mut listener) = quic_listener {
+    {
         let context = overlay_context.clone();
         let sessions = sessions.clone();
         let admission = admission.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(accepted) = listener.accept().await {
                 let Ok(permit) = admission.clone().try_acquire_owned() else {
+                    let mut channel = accepted.channel;
+                    let _ = channel
+                        .send(&ControlMessage::Denied(pb::Denied {
+                            reason: "已达到最大连接数".into(),
+                        }))
+                        .await;
                     continue;
                 };
                 let mut context = context.clone();
@@ -579,67 +432,6 @@ async fn start_with_source(
             }
         }));
     }
-    let remote_sessions = vnt_net::session::SessionListener::default();
-    // TCP 接收循环
-    {
-        let capture = capture.clone();
-        let audio = audio.clone();
-        let admission = admission.clone();
-        let stop_rx = stop_rx.clone();
-        let slot = session_slot.clone();
-        let caps = caps.clone();
-        let cfg = cfg.clone();
-        let udp = udp.clone();
-        let sink = sink.clone();
-        let sessions = sessions.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                let Ok((stream, peer)) = listener.accept().await else {
-                    break;
-                };
-                let Ok(permit) = admission.clone().try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                stream.set_nodelay(true).ok();
-                let fut = handle_remote_conn(
-                    stream,
-                    peer,
-                    remote_sessions.clone(),
-                    ServerContext {
-                        worker: false,
-                        snapshot: None,
-                        service_desktop: None,
-                        portable: portable.clone(),
-                        capture: capture.clone(),
-                        audio: audio.clone(),
-                        input_owners: input_owners.clone(),
-                        cfg: cfg.clone(),
-                        caps: caps.clone(),
-                        session_slot: slot.clone(),
-                        udp: udp.clone(),
-                        sink: sink.clone(),
-                        stop_rx: stop_rx.clone(),
-                        clipboard: clipboard.clone(),
-                    },
-                );
-                let jh = tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Err(e) = fut.await {
-                        tracing::error!("会话处理异常: {e}");
-                    }
-                });
-                // 注册会话任务：ServerHandle::stop 时逐一终止
-                let mut guard = sessions.lock().unwrap();
-                guard.retain(|h| !h.is_finished());
-                guard.push(jh);
-            }
-        }));
-    }
-
     Ok(ServerHandle {
         overlay_context,
         port,
@@ -674,22 +466,6 @@ struct ServerContext {
 
 fn session_ready(portable: &portable::Portable, video_stopped: &AtomicBool) -> bool {
     portable.normal_desktop() && (portable.available() || video_stopped.load(Ordering::Acquire))
-}
-
-async fn handle_remote_conn(
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    sessions: vnt_net::session::SessionListener,
-    context: ServerContext,
-) -> Result<(), String> {
-    if let Some(channel) = sessions
-        .accept(stream, peer)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        handle_channel(channel, peer, context).await?;
-    }
-    Ok(())
 }
 
 fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
@@ -749,15 +525,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
                 getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
                 let id = u32::from_be_bytes(bytes).max(1);
                 if let std::collections::hash_map::Entry::Vacant(e) = sessions.entry(id) {
-                    e.insert(ActiveSession {
-                        input_moves: Some(input_moves.clone()),
-                        info: None,
-                        bind_token: token.clone(),
-                        peer_ip: peer.ip(),
-                        rebinds: Arc::new(AtomicU32::new(0)),
-                        control_tx: tx.clone(),
-                        udp_peer: peer_target.clone(),
-                    });
+                    e.insert(ActiveSession { info: None });
                     break id;
                 }
             }
@@ -931,10 +699,31 @@ async fn handle_channel<
             .await;
         return Ok(());
     }
+    if hello.system == pb::OperatingSystem::Android as i32 {
+        let _ = channel
+            .send(&ControlMessage::Denied(pb::Denied {
+                reason: "安卓端暂不支持区域视频与 QUIC 桌面会话，请使用同步升级的桌面端".into(),
+            }))
+            .await;
+        return Ok(());
+    }
     if hello.proto_ver != vnt_proto::PROTO_VER || hello.desktop_effects.is_none() {
         let _ = channel
             .send(&ControlMessage::Denied(pb::Denied {
                 reason: "协议版本不匹配，请同步升级主控与被控".into(),
+            }))
+            .await;
+        return Ok(());
+    }
+    // External sessions have exactly one media contract. Internal worker IPC
+    // remains a reliable local stream and is the only place where TCP is valid.
+    if !worker
+        && (hello.transport != vnt_proto::Transport::Quic.to_proto() as i32
+            || hello.fec_version != vnt_net::fec::VERSION)
+    {
+        let _ = channel
+            .send(&ControlMessage::Denied(pb::Denied {
+                reason: "仅支持 QUIC 数据通道；旧 TCP/Hybrid/UDP 模式已停用".into(),
             }))
             .await;
         return Ok(());
@@ -1215,15 +1004,7 @@ async fn handle_channel<
             getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
             let id = u32::from_be_bytes(bytes).max(1);
             if let std::collections::hash_map::Entry::Vacant(entry) = sessions.entry(id) {
-                entry.insert(ActiveSession {
-                    input_moves: None,
-                    info: None,
-                    bind_token: bind_token.clone(),
-                    peer_ip: peer.ip(),
-                    rebinds: Arc::new(AtomicU32::new(0)),
-                    control_tx: control_tx.clone(),
-                    udp_peer: udp_peer.clone(),
-                });
+                entry.insert(ActiveSession { info: None });
                 break id;
             }
         }
@@ -1428,6 +1209,8 @@ async fn handle_channel<
             decoder_config: Vec::new(), // Annex B 参数集随 IDR 内联
             encoder_name: cap.name.clone(),
             view_only: cfg.view_only,
+            video_capabilities: hello.video_capabilities
+                & (vnt_proto::VIDEO_CAP_ALL_SDR | vnt_proto::VIDEO_CAP_HDR),
         }))
         .await
         .is_err()
@@ -1975,6 +1758,8 @@ async fn handle_channel<
                 }
                 pipeline_loop(
                     PipelineContext {
+                        video_capabilities: hello.video_capabilities
+                            & (vnt_proto::VIDEO_CAP_ALL_SDR | vnt_proto::VIDEO_CAP_HDR),
                         full_chroma: matches!(
                             video_format,
                             pb::VideoFormat::VideoYuv4448 | pb::VideoFormat::VideoHdr44410
@@ -2248,7 +2033,7 @@ async fn handle_channel<
             Ok(Some(ControlMessage::RequestKeyframe)) => {
                 // 统一走闸门节流；重复请求且 IDR 欠太久 → 记为拥塞证据，
                 // 驱动管线降码率（链路在丢包但发送队列未必打得满）
-                if keyframe_gate.request(Instant::now()) {
+                if keyframe_gate.request_from_receiver(Instant::now()) {
                     receiver_distress.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -2431,6 +2216,7 @@ impl VideoOut {
 /// 采集端退出（排空残余帧后）或下行通道关闭同样立即退出，
 /// 防止无消费者时空转。
 struct PipelineContext {
+    video_capabilities: u32,
     full_chroma: bool,
     hdr: bool,
     format_downgrade: Arc<std::sync::atomic::AtomicU64>,
@@ -2477,6 +2263,7 @@ fn pipeline_loop(
 ) {
     let _timer = vnt_net::timing::TimerResolution::acquire();
     let PipelineContext {
+        video_capabilities,
         mut full_chroma,
         mut hdr,
         format_downgrade,
@@ -2547,7 +2334,9 @@ fn pipeline_loop(
     let mut output_permits = HashMap::<u64, (mpsc::OwnedPermit<VideoOut>, Instant)>::new();
     let mut cur_params: Option<EncodeParamsNow> = None;
     #[cfg(windows)]
-    let mut still_source: Option<(u64, bool, Instant)> = None;
+    let mut still_source: Option<video::StillSource> = None;
+    #[cfg(windows)]
+    let mut last_submitted_texture = None;
     tracing::info!(
         encoder = encoder.name(),
         hardware = encoder.is_hardware(),
@@ -2567,12 +2356,14 @@ fn pipeline_loop(
     let mut video_seq: u16 = 0;
     let mut config_revision = 0u64;
     let mut dependencies = vnt_codec::dependencies::FrameTracker::new(codec);
-    let mut frame_timings = std::collections::VecDeque::<(u64, pb::FrameTiming, bool)>::new();
+    let mut frame_timings = std::collections::VecDeque::<(u64, pb::FrameTiming, bool, bool)>::new();
     let mut cursor_cpu_fallback_logged = false;
     let mut last_stats = std::time::Instant::now();
     let mut stats_frames: u32 = 0;
     let mut stats_inputs: u32 = 0;
     let mut stats_encode_us: u64 = 0;
+    #[cfg(windows)]
+    let trace_stages = std::env::var("VNT_DIAGNOSTIC_STAGES").as_deref() == Ok("1");
     let mut stats_capture_ms: u64 = 0;
     let mut stats_dropped: u64 = 0; // 已见淘汰帧总数（帧队列 dropped_frames 水位）
     let mut stats_send_wait = Duration::ZERO;
@@ -2587,6 +2378,9 @@ fn pipeline_loop(
     let mut cropper = crate::region::Cropper::default();
     let mut scaler = crate::resolution::Scaler::new(scale_target);
     let mut colors = crate::color_depth::Quantizer::new(color_depth);
+    let mut region_encoder: Option<vnt_codec::RegionEncoder> = None;
+    let mut region_cursor = true;
+    let mut last_region_pts = None::<u64>;
     let session_clock = Instant::now();
     let mut desktop_generation = 0;
     macro_rules! announce_config {
@@ -2613,6 +2407,7 @@ fn pipeline_loop(
                         height: $height,
                         fps: $fps,
                         decoder_config: Vec::new(),
+                        video_capabilities,
                     },
                 ))
                 .is_err()
@@ -2631,12 +2426,26 @@ fn pipeline_loop(
             );
             config_revision += 1;
             dependencies.reset(config_revision);
+            let mut params = vnt_codec::EncodeParams::new($width, $height, $fps, cur_bitrate);
+            params.full_chroma = full_chroma;
+            params.hdr = hdr;
+            region_encoder =
+                vnt_codec::RegionEncoder::new(params, codec, encoder_mode, video_capabilities);
+            #[cfg(windows)]
+            subscription.cancel_handle().set_stage_bgra(
+                region_encoder.is_some()
+                    && !full_chroma
+                    && !hdr
+                    && color_depth == 24
+                    && region.is_none()
+                    && scale_target.is_none(),
+            );
         }};
     }
     macro_rules! deliver {
         ($packets:expr) => {{
             let mut downstream_closed = false;
-            for p in $packets {
+            for mut p in $packets {
                 if service_desktop
                     .as_ref()
                     .is_some_and(|d| !d.accepts(desktop_generation))
@@ -2667,10 +2476,24 @@ fn pipeline_loop(
                         permit
                     }
                 };
-                let mut dependency = dependencies.frame(&p.data, p.keyframe);
-                if let Some((_, mut timing, embedded)) = frame_timings
+                let mut dependency = if let Some(regions) = &mut region_encoder {
+                    match regions.finish(&mut p, &mut dependencies) {
+                        Ok(d) if p.data.len() <= vnt_proto::udp::MAX_FRAME_BYTES => d,
+                        result => {
+                            tracing::warn!(?result, "区域参考失效，重建整屏基准");
+                            regions.reset();
+                            keyframe_gate.request_urgent();
+                            frame_timings.retain(|(pts, ..)| *pts != p.pts_ms);
+                            continue;
+                        }
+                    }
+                } else {
+                    dependencies.frame(&p.data, p.keyframe)
+                };
+                let frame_id = dependency.frame_id;
+                if let Some((_, mut timing, embedded, fresh_capture)) = frame_timings
                     .iter()
-                    .position(|(pts, _, _)| *pts == p.pts_ms)
+                    .position(|(pts, ..)| *pts == p.pts_ms)
                     .and_then(|index| frame_timings.remove(index))
                 {
                     timing.encode_end_us = p
@@ -2679,10 +2502,13 @@ fn pipeline_loop(
                         .max(timing.encode_start_us);
                     stats_encode_us += timing.encode_end_us - timing.encode_start_us;
                     dependency.cursor_embedded = embedded;
-                    dependency.timing = Some(timing);
+                    // An IDR or quality refresh can reuse an old DXGI surface.
+                    // Its new encode timestamp must not invent a fresh capture.
+                    dependency.timing = fresh_capture.then_some(timing);
                 } else {
-                    dependency.cursor_embedded = true;
+                    dependency.cursor_embedded = region_cursor;
                 }
+                region_cursor = dependency.cursor_embedded;
                 permit.send(VideoOut {
                     dependencies: Some(dependency),
                     config_revision,
@@ -2692,6 +2518,10 @@ fn pipeline_loop(
                     pts_ms: pts,
                     data: p.data,
                 });
+                if let Some(regions) = &mut region_encoder {
+                    regions.commit(frame_id);
+                    last_region_pts = Some(p.pts_ms);
+                }
                 stats_queue_peak = stats_queue_peak.max(net_tx.max_capacity() - net_tx.capacity());
                 if p.keyframe {
                     stats_keyframes += 1;
@@ -2809,12 +2639,49 @@ fn pipeline_loop(
         if adapt_local_wait {
             congestion.on_send_wait(Instant::now(), waited);
         }
-        let mut source_frame = match subscription.recv_event(
-            true,
-            (!output_permits.is_empty()).then_some(Duration::from_secs(5)),
-        ) {
+        let refine_delay = region_encoder
+            .as_mut()
+            .and_then(|r| r.refine_delay(vnt_proto::transport::now_us()));
+        let wait =
+            refine_delay.or_else(|| (!output_permits.is_empty()).then_some(Duration::from_secs(5)));
+        let mut source_frame = match subscription.recv_event(true, wait) {
             vnt_capture::CaptureEvent::Frame(frame) => frame,
-            vnt_capture::CaptureEvent::Wake => continue,
+            vnt_capture::CaptureEvent::Wake => {
+                if refine_delay.is_none()
+                    || keyframe_gate.due(Instant::now())
+                    || portable.as_ref().is_some_and(|p| {
+                        !p.available()
+                            || !p.normal_desktop()
+                            || p.generation.load(Ordering::Acquire) as u64 != desktop_generation
+                    })
+                    || service_desktop
+                        .as_ref()
+                        .is_some_and(|d| !d.accepts(desktop_generation))
+                {
+                    continue;
+                }
+                let pts = last_region_pts.unwrap_or(0).saturating_add(1);
+                match region_encoder
+                    .as_mut()
+                    .unwrap()
+                    .refine(pts, vnt_proto::transport::now_us())
+                {
+                    Ok(vnt_codec::RegionAction::Ready(packet)) => {
+                        output_permits.insert(pts, (permit, Instant::now()));
+                        stats_frames += 1;
+                        if !deliver!([packet]) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error,"区域清晰补发失败");
+                        region_encoder.as_mut().unwrap().reset();
+                        keyframe_gate.request_urgent();
+                    }
+                }
+                continue;
+            }
             vnt_capture::CaptureEvent::Closed => {
                 if capture_session.is_cancelled() || subscription.cancel_handle().is_cancelled() {
                     break;
@@ -2990,6 +2857,9 @@ fn pipeline_loop(
         let el = last_stats.elapsed();
         if el >= Duration::from_secs(1) {
             let secs = el.as_secs_f64();
+            if let Some(regions) = &mut region_encoder {
+                tracing::info!(routes=%regions.stats(),"UHR 视频路由");
+            }
             let (sent_frames, sent_bytes) = sent_stats.take();
             let target = congestion.target();
             let transport_budget_kbps = congestion.transport_budget_kbps().unwrap_or_default();
@@ -3073,16 +2943,6 @@ fn pipeline_loop(
         #[cfg(windows)]
         let mut held_quality_refresh = false;
         #[cfg(windows)]
-        let mut held_budget_probe = false;
-        let mut restore_quality = false;
-        let mut static_quality_refresh = false;
-        #[cfg(windows)]
-        {
-            restore_quality = encoder.runtime_capabilities().quality_tiers
-                && congestion.quality() == vnt_codec::QualityTier::Balanced
-                && cur_quality != Some(vnt_codec::QualityTier::Balanced);
-        }
-        #[cfg(windows)]
         {
             let native = source_frame
                 .native
@@ -3091,35 +2951,30 @@ fn pipeline_loop(
             if let Some(native) = native {
                 let content = native.content_id();
                 let embedded = source_frame.cursor_embedded;
-                match &still_source {
-                    Some((previous, previous_embedded, since))
-                        if *previous == content
-                            && *previous_embedded == embedded
-                            && !keyframe_gate.due(now) =>
-                    {
-                        // Give the encoder time to refine the new static image.
-                        if now.duration_since(*since) >= Duration::from_millis(200) {
-                            congestion.on_unchanged_frame(now);
-                            static_quality_refresh = encoder.runtime_capabilities().quality_tiers
-                                && cur_quality == Some(vnt_codec::QualityTier::Speed)
-                                && congestion.static_quality_refresh_due(now);
-                            if static_quality_refresh {
-                                congestion.mark_static_quality_refresh(now);
-                            }
-                            held_quality_refresh = congestion.held_quality_refresh_due(now)
-                                || (restore_quality && congestion.retry_ready(now))
-                                || static_quality_refresh;
-                            held_budget_probe =
-                                congestion.held_budget_probe_due(now, transport_budget_age);
-                            if held_budget_probe {
-                                congestion.attempted_held_budget_probe(now);
-                            }
-                            if !held_quality_refresh && !held_budget_probe {
-                                continue;
-                            }
-                        }
+                if let Some(held) = still_source
+                    .as_mut()
+                    .filter(|held| held.matches(content, embedded) && !keyframe_gate.due(now))
+                {
+                    if held.idle(now) {
+                        congestion.on_unchanged_frame(now);
+                        held_quality_refresh = congestion.held_quality_refresh_due(now);
                     }
-                    _ => still_source = Some((content, embedded, now)),
+                    if held_quality_refresh {
+                        *held = video::StillSource::new(content, embedded, now);
+                    } else if held.idle(now)
+                        && congestion.held_budget_probe_due(now, transport_budget_age)
+                    {
+                        // A normal predicted frame is sufficient to obtain a new
+                        // transport ACK. Forcing an IDR here blurs a settled screen.
+                        congestion.attempted_held_budget_probe(now);
+                    } else if region_encoder.is_some()
+                        || !congestion.can_refine_still(now)
+                        || !held.take_refinement(now)
+                    {
+                        continue;
+                    }
+                } else {
+                    still_source = Some(video::StillSource::new(content, embedded, now));
                 }
             } else {
                 still_source = None;
@@ -3239,11 +3094,7 @@ fn pipeline_loop(
 
         // Commit only after configuration succeeds; failures leave the applied
         // stream and subscription unchanged and are retried at most once/sec.
-        let requested_quality = if restore_quality || static_quality_refresh {
-            vnt_codec::QualityTier::Balanced
-        } else {
-            congestion.quality()
-        };
+        let requested_quality = congestion.quality();
         let quality_changed =
             encoder.runtime_capabilities().quality_tiers && cur_quality != Some(requested_quality);
         if congestion.reconfigure_due(now) || (quality_changed && congestion.retry_ready(now)) {
@@ -3270,11 +3121,6 @@ fn pipeline_loop(
             match result {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
-                    let quality_only_rebuild =
-                        matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. })
-                            && quality_changed
-                            && target == applied
-                            && (restore_quality || static_quality_refresh);
                     if matches!(result, vnt_codec::ReconfigureResult::Rebuilt { .. }) {
                         tracing::warn!(
                             reset_reason = "adaptive_encoder_rebuilt",
@@ -3285,25 +3131,22 @@ fn pipeline_loop(
                             ?result,
                             "Adaptive encoder rebuild resets the stream"
                         );
-                        if !quality_only_rebuild {
-                            announce_config!(
-                                frame.width,
-                                frame.height,
-                                target.fps,
-                                "adaptive_encoder_rebuilt"
-                            );
-                        } else {
-                            tracing::info!("质量档位重建保持现有解码器配置，直接等待新关键帧");
-                        }
+                        announce_config!(
+                            frame.width,
+                            frame.height,
+                            target.fps,
+                            "adaptive_encoder_rebuilt"
+                        );
                         encoder.take_stream_restart();
                         output_permits.clear();
                         frame_timings.clear();
                         keyframe_gate.request_urgent();
                     }
                     #[cfg(windows)]
-                    if held_quality_refresh
-                        && (target != applied || restore_quality || static_quality_refresh)
-                    {
+                    // A smaller budget does not improve a settled image. Keep
+                    // the reference if the encoder accepted an in-place cut.
+                    // Rebuilds and recovery requests still force their own IDR.
+                    if held_quality_refresh && target.kbps >= applied.kbps {
                         keyframe_gate.request_urgent();
                     }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
@@ -3337,11 +3180,6 @@ fn pipeline_loop(
             }
         }
 
-        #[cfg(windows)]
-        if held_budget_probe {
-            keyframe_gate.request_urgent();
-        }
-
         // Throttle forced IDRs, not the video stream. A refresh request can be
         // duplicated or arrive after recovery; it does not invalidate frames
         // for receivers whose reference chain is still intact.
@@ -3350,16 +3188,18 @@ fn pipeline_loop(
         }
 
         let mut packets = Vec::new();
-        let t0 = std::time::Instant::now();
-        let interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
-        if next_encode_at.is_some_and(|next| t0 + Duration::from_millis(1) < next) {
-            continue;
+        // Capture already paces this subscription at the negotiated rate.
+        // A second clock drops fresh frames after brief encoder stalls.
+        if cur_fps < fps {
+            let interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
+            if next_encode_at.is_some_and(|next| now + Duration::from_millis(1) < next) {
+                continue;
+            }
+            next_encode_at =
+                Some(next_encode_at.map_or(now + interval, |next| (next + interval).max(now)));
+        } else {
+            next_encode_at = None;
         }
-        next_encode_at = Some(
-            next_encode_at
-                .map(|next| (next + interval).max(t0))
-                .unwrap_or(t0 + interval),
-        );
         if service_desktop
             .as_ref()
             .is_some_and(|d| !d.accepts(desktop_generation))
@@ -3382,9 +3222,19 @@ fn pipeline_loop(
                 }
             }
         }
+        let pts_ms = last_region_pts.map_or(pts_ms, |last| pts_ms.max(last.saturating_add(1)));
         let encode_start_us = vnt_proto::transport::now_us();
         let capture_start_us =
             encode_start_us.saturating_sub(source_frame.captured_at.elapsed().as_micros() as u64);
+        #[cfg(windows)]
+        let texture = source_frame
+            .native
+            .as_ref()
+            .map(|native| native.content_id());
+        #[cfg(windows)]
+        let fresh_capture = texture.is_none() || texture != last_submitted_texture;
+        #[cfg(not(windows))]
+        let fresh_capture = true;
         if frame_timings.len() >= 32 {
             frame_timings.pop_front();
         }
@@ -3399,14 +3249,47 @@ fn pipeline_loop(
                 ..Default::default()
             },
             source_frame.cursor_embedded,
+            fresh_capture,
         ));
         output_permits.insert(pts_ms, (permit, Instant::now()));
-        let encode_result = (|| {
+        let encode_result = (|| -> Result<bool, vnt_codec::EncodeError> {
+            let force = keyframe_gate.due(now) || source_frame.cursor_embedded != region_cursor;
+            let mut planned = false;
+            if let Some(regions) = &mut region_encoder {
+                regions.set_rate(cur_fps, cur_bitrate);
+            }
             #[cfg(any(windows, target_os = "macos"))]
             if color_depth == 24 || hdr {
                 if let Some(native) = &source_frame.native {
-                    if encoder.encode_native_region(native, frame.crop, pts_ms, &mut packets)? {
-                        return Ok(());
+                    if let Some(regions) = &mut region_encoder {
+                        match regions.native(&mut *encoder, native, frame.crop) {
+                            Ok(true) => match regions.plan(pts_ms, encode_start_us, force)? {
+                                vnt_codec::RegionAction::Skip => return Ok(false),
+                                vnt_codec::RegionAction::Ready(p) => {
+                                    packets.push(p);
+                                    return Ok(true);
+                                }
+                                vnt_codec::RegionAction::Full { keyframe } => {
+                                    if keyframe {
+                                        encoder.force_keyframe()?;
+                                    }
+                                    planned = true;
+                                }
+                            },
+                            Ok(false) if !full_chroma && !hdr => {}
+                            other => {
+                                tracing::warn!(?other, "采集平面不可用，当前代次退至整屏编码");
+                                #[cfg(windows)]
+                                subscription.cancel_handle().set_stage_bgra(false);
+                                region_encoder = None;
+                                encoder.force_keyframe()?;
+                            }
+                        }
+                    }
+                    if (planned || region_encoder.is_none())
+                        && encoder.encode_native_region(native, frame.crop, pts_ms, &mut packets)?
+                    {
+                        return Ok(true);
                     }
                 }
             }
@@ -3424,11 +3307,53 @@ fn pipeline_loop(
             let pixels = software_frame
                 .pixels()
                 .map_err(|e| vnt_codec::EncodeError::Encode(e.to_string()))?;
-            encoder.encode(colors.process(pixels), pts_ms, &mut packets)
+            let pixels = colors.process(pixels);
+            if !planned {
+                if let Some(regions) = &mut region_encoder {
+                    regions.bgra(pixels)?;
+                    match regions.plan(pts_ms, encode_start_us, force)? {
+                        vnt_codec::RegionAction::Skip => return Ok(false),
+                        vnt_codec::RegionAction::Ready(p) => {
+                            packets.push(p);
+                            return Ok(true);
+                        }
+                        vnt_codec::RegionAction::Full { keyframe } => {
+                            if keyframe {
+                                encoder.force_keyframe()?;
+                            }
+                        }
+                    }
+                }
+            }
+            encoder.encode(pixels, pts_ms, &mut packets)?;
+            Ok(true)
         })();
+        if matches!(encode_result, Ok(false)) {
+            output_permits.remove(&pts_ms);
+            frame_timings.retain(|(pts, ..)| *pts != pts_ms);
+            continue;
+        }
+        #[cfg(windows)]
+        if trace_stages && region_encoder.is_none() && matches!(encode_result, Ok(true)) {
+            if let Some(stages) = encoder.last_stages() {
+                tracing::info!(
+                    pts_ms,
+                    transfer_us = stages.transfer_us,
+                    transform_us = stages.transform_us,
+                    codec_us = stages.codec_us,
+                    "Encoder stages"
+                );
+            }
+        }
+        if encode_result.is_err() || (!encoder.independent_output() && packets.is_empty()) {
+            if let Some(regions) = &mut region_encoder {
+                regions.reset();
+                keyframe_gate.request_urgent();
+            }
+        }
         if let Err(e) = encode_result {
             output_permits.remove(&pts_ms);
-            frame_timings.retain(|(pts, _, _)| *pts != pts_ms);
+            frame_timings.retain(|(pts, ..)| *pts != pts_ms);
             if full_chroma || hdr {
                 downgrade!();
             }
@@ -3451,14 +3376,20 @@ fn pipeline_loop(
                 "encoder_reported_restart"
             );
             output_permits.retain(|pts, _| *pts == pts_ms);
-            frame_timings.retain(|(pts, _, _)| *pts == pts_ms);
+            frame_timings.retain(|(pts, ..)| *pts == pts_ms);
             if !packets.iter().any(|packet| packet.keyframe) {
                 keyframe_gate.request_urgent();
             }
         }
         encode_failures = 0;
-        stats_inputs += 1;
-        stats_capture_ms += frame.capture_ms as u64;
+        #[cfg(windows)]
+        {
+            last_submitted_texture = texture;
+        }
+        if fresh_capture {
+            stats_inputs += 1;
+            stats_capture_ms += frame.capture_ms as u64;
+        }
         // 按实际取到的输出计帧率：异步编码的输出可能延迟到下一轮才取走，
         // 数提交帧数会让上报帧率偏离真实送达速率
         stats_frames += packets.len() as u32;
@@ -3973,6 +3904,7 @@ mod encoder_restart_tests {
             tasks: Vec::new(),
         };
         let context = PipelineContext {
+            video_capabilities: 0,
             full_chroma: false,
             hdr: false,
             format_downgrade: Default::default(),

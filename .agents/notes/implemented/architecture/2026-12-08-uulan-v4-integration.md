@@ -2,6 +2,8 @@
 
 Status: implemented
 
+协议 5 的桌面会话、区域能力和编解码选择由[桌面视频策略](2026-12-23-uulan-region-video.md)接管。
+
 Mac 便携主机重建回调、实时编码偏好及启动权限策略由[主机吞吐修复](../bug-fix/2026-12-08-macos-host-throughput.md)补足；本篇的有界池、协议和异步生命周期约束继续适用。
 
 Windows 运行时编码器选择、MF 按需回退和编码状态上报由[原生媒体链路](2026-12-05-uu-media-pipeline.md)持有；本篇补充其可选统计字段的 wire 兼容边界。

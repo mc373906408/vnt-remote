@@ -15,6 +15,14 @@ struct VntFrameInfo {
     void *textures[2];
 };
 
+// Formats 10 and 11 contain normalized Y, Cb, Cr in an RGBA8/16 texture.
+// Conversion to the display color space happens only at presentation.
+struct VntRect { uint32_t sx, sy, x, y, w, h; };
+struct VntPatch {
+    const VntFrameInfo *source;
+    const VntRect *rects;
+    uint32_t count, packed;
+};
 struct VntViewport { uint32_t x, y, width, height, window_width, window_height; };
 struct VntCursor { uint64_t id; uint32_t width, height; float rect[4]; const uint8_t *rgba, *invert; };
 
@@ -22,9 +30,16 @@ extern "C" {
 void *vnt_decoder_create(const char *codec, uint32_t width, uint32_t height,
                          int hardware, void *device, char *error, size_t capacity);
 void vnt_decoder_destroy(void *decoder);
+void vnt_decoder_reset(void *decoder);
 int vnt_decoder_send(void *decoder, const uint8_t *data, size_t size, int64_t pts,
                      char *error, size_t capacity);
-int vnt_decoder_receive(void *decoder, void **frame, VntFrameInfo *info,
+int vnt_decoder_receive(void *decoder, void **frame, VntFrameInfo *info, int required,
                         char *error, size_t capacity);
 void vnt_frame_destroy(void *frame);
+void *vnt_canvas_create(void *device, char *error, size_t capacity);
+void vnt_canvas_destroy(void *canvas);
+void vnt_canvas_release(void *frame);
+void *vnt_canvas_apply(void *canvas, const VntFrameInfo *previous, const VntRect *moves,
+                       uint32_t count, const VntPatch *patches, uint32_t parts,
+                       VntFrameInfo *out, char *error, size_t capacity);
 }

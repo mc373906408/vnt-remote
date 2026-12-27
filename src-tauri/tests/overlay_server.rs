@@ -116,11 +116,9 @@ async fn vnts_auto_group_device_sync_passwordless_password_and_fec_video() {
             color_depth: 24,
             show_wallpaper: true,
             drag_full_windows: false,
-            fec_enabled: true,
             resolution_mode: "none".into(),
             target_width: 0,
             target_height: 0,
-            transport: Transport::Vnt,
             host: "0.0.0.0".into(),
             port: 29875,
             password: password.into(),
@@ -316,7 +314,8 @@ async fn vnts_multiple_profiles_keep_control_and_media_on_the_selected_source() 
                 color_depth: 24,
                 desktop_effects: Some(Default::default()),
                 proto_ver: vnt_proto::PROTO_VER,
-                transport: 3,
+                transport: Transport::Quic.to_proto() as i32,
+                fec_version: vnt_net::fec::VERSION,
                 ..Default::default()
             }))
             .await
@@ -341,7 +340,8 @@ async fn vnts_multiple_profiles_keep_control_and_media_on_the_selected_source() 
             .send(&Msg::Welcome(pb::Welcome {
                 system: vnt_proto::system::local() as i32,
                 session_id: index as u32 + 1,
-                transport: 3,
+                transport: Transport::Quic.to_proto() as i32,
+                fec_version: vnt_net::fec::VERSION,
                 ..Default::default()
             }))
             .await

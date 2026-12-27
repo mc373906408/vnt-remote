@@ -321,6 +321,7 @@ pub struct SessionListener {
     cancellation: Option<CancellationToken>,
     quic: Option<Arc<crate::quic::Media>>,
     quic_initial: Option<Arc<AtomicBool>>,
+    application_quic: bool,
     records: Arc<Mutex<HashMap<u32, Arc<Record>>>>,
 }
 impl SessionListener {
@@ -330,6 +331,15 @@ impl SessionListener {
             cancellation: Some(cancellation),
             quic: None,
             quic_initial: None,
+            application_quic: false,
+        }
+    }
+    /// An ApplicationEndpoint multiplexes several sessions on one connection.
+    /// Its hub owns DATAGRAM replacement, including after a route change.
+    pub(crate) fn application(cancellation: CancellationToken) -> Self {
+        Self {
+            application_quic: true,
+            ..Self::scoped(cancellation)
         }
     }
     pub(crate) fn with_quic(&self, media: Arc<crate::quic::Media>) -> Self {
@@ -358,7 +368,13 @@ impl SessionListener {
             .await
             .map_err(|_| error("handshake timeout"))??;
         if let Msg::Hello(ref hello) = first {
-            if (hello.transport == 4) != self.quic.is_some() {
+            if (hello.transport == pb::Transport::Quic as i32)
+                != (self.application_quic || self.quic.is_some())
+            {
+                wire.send(&Msg::Denied(pb::Denied {
+                    reason: "远程桌面只支持 QUIC 数据通道".into(),
+                }))
+                .await?;
                 return Err(error("QUIC transport does not match physical connection"));
             }
             if self
@@ -701,6 +717,9 @@ impl Supervisor {
         }))
     }
     fn down(&mut self, kind: usize) -> io::Result<()> {
+        if matches!(&self.address, Some(Dialer::Quic(peer)) if peer.host_stopped()) {
+            return Err(error("被控服务已停止"));
+        }
         let Some(link) = self.links[kind].take() else {
             return Ok(());
         };

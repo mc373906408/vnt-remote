@@ -2,6 +2,8 @@
 
 Status: implemented
 
+低帧率 HEVC 的预设选择由[桌面编码速度档](../architecture/2026-12-24-desktop-encoder-speed.md)接管。下文保留 `QualityVsSpeed=50` 的适用条件、录屏对照与代价。
+
 同一实际视频载荷的 CBR/VBR 对照、IDR 峰值及 Intel QSV 码控见 [桌面画质与发帧延迟](../architecture/2026-12-10-bounded-desktop-rate-control.md)。
 
 ## Problem
@@ -28,7 +30,7 @@ Status: implemented
 
 将用户录屏中的桌面部分作为同一输入，统一重采样为 1920×1080、30 fps，用本机 Intel Media Foundation HEVC 分别编码，每档 167 帧。以回放输入为参考，`QualityVsSpeed` 从 0 到 50 后，2、4、6、14 Mbps 的 SSIM 分别从 0.9442、0.9619、0.9703、0.9844 变为 0.9493、0.9659、0.9733、0.9851。14 Mbps 档实际视频载荷由 14.65 Mbps 变为 14.62 Mbps，30 Mbps 档 SSIM 从 0.99117 到 0.99124。30 Mbps 对照支持在高码率保留速度档。数据来自录屏二次编码，录制机器的真实原始画面、UU 编码器设定和 14 至 30 Mbps 间的可见噪点阈值仍待验证。
 
-MF 单元测试覆盖 HEVC 硬件档位以及超出码率、像素和帧率范围的回退。
+当前 MF 速度请求由 `mf_requests_the_speed_preset` 覆盖。
 
 ## Consequences
 

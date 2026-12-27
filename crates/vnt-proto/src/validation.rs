@@ -51,7 +51,7 @@ pub fn valid_link_feedback(report: &pb::LinkFeedback) -> bool {
                 && f.recovered <= f.expected - f.received
                 && f.residual == f.expected - f.received - f.recovered
                 && f.parity_bytes <= 64 * 1024 * 1024
-                && f.ratio_permille <= 300
+                && f.ratio_permille <= 500
                 && (!f.audio || (f.stream_id == 0 && f.generation != 0))
         })
         && report.sequence > 0

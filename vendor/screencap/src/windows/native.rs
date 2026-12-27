@@ -1,11 +1,21 @@
 //! Immutable D3D11 capture copies. Only CPU consumers request a readback.
 use std::{
     io,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 use windows::{
-    core::Interface, Graphics::Capture::Direct3D11CaptureFrame, Win32::Graphics::Direct3D11::*,
-    Win32::{Foundation::{CloseHandle, HANDLE}, Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE}},
+    core::Interface,
+    Graphics::Capture::Direct3D11CaptureFrame,
+    Win32::Graphics::Direct3D11::*,
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Graphics::Dxgi::{
+            IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE,
+        },
+    },
 };
 
 #[derive(Debug)]
@@ -17,27 +27,66 @@ pub struct NativeFrame {
     shared: Option<SharedTexture>,
     held: Mutex<Option<CaptureLease>>,
     pixels: OnceLock<Result<Vec<u8>, String>>,
+    staging: OnceLock<ID3D11Texture2D>,
+    mapped: OnceLock<io::Result<MappedBgra>>,
+    stage_queued: AtomicU8,
     content_id: u64,
+    /// DXGI LastPresentTime in QPC ticks. Zero for other capture sources.
+    pub desktop_present_qpc: i64,
+    pub damage: Option<DesktopDamage>,
     pub format: i32,
     pub width: u32,
     pub height: u32,
 }
+/// Pixel changes since the immediately preceding successful duplication copy.
+/// Consumers that skipped that copy must compare the whole texture.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopDamage {
+    pub previous_id: u64,
+    pub bounds: [u32; 4],
+    pub motion: Option<(i32, i32)>,
+}
+// A mapped staging copy belongs to the same immutable pool lease as its GPU
+// texture. Only the producer can unmap it, after all readers have let go.
 #[derive(Debug)]
-struct SharedTexture { handle: HANDLE, mutex: IDXGIKeyedMutex }
+struct MappedBgra {
+    data: *const u8,
+    stride: usize,
+}
+#[derive(Debug)]
+struct SharedTexture {
+    handle: HANDLE,
+    mutex: IDXGIKeyedMutex,
+}
 impl Drop for SharedTexture {
-    fn drop(&mut self) { unsafe { let _ = CloseHandle(self.handle); } }
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
 }
 struct KeyedGuard<'a>(&'a IDXGIKeyedMutex);
-pub struct TextureRead<'a> { _guard: Option<KeyedGuard<'a>> }
+pub struct TextureRead<'a> {
+    _guard: Option<KeyedGuard<'a>>,
+}
 impl Drop for KeyedGuard<'_> {
-    fn drop(&mut self) { unsafe { let _ = self.0.ReleaseSync(0); } }
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseSync(0);
+        }
+    }
 }
 impl SharedTexture {
     fn lock(&self) -> io::Result<KeyedGuard<'_>> {
         // WAIT_TIMEOUT/WAIT_ABANDONED are nonnegative HRESULTs. The generated
         // Result wrapper alone would incorrectly treat them as acquired.
-        let status = unsafe { (Interface::vtable(&self.mutex).AcquireSync)(self.mutex.as_raw(), 0, 20) };
-        if status.0 != 0 { return Err(io::Error::other(format!("capture shared texture synchronization: {status:?}"))); }
+        let status =
+            unsafe { (Interface::vtable(&self.mutex).AcquireSync)(self.mutex.as_raw(), 0, 20) };
+        if status.0 != 0 {
+            return Err(io::Error::other(format!(
+                "capture shared texture synchronization: {status:?}"
+            )));
+        }
         Ok(KeyedGuard(&self.mutex))
     }
 }
@@ -54,21 +103,29 @@ unsafe impl Send for NativeFrame {}
 unsafe impl Sync for NativeFrame {}
 impl NativeFrame {
     /// Identity of these pixels, independent of the pool slot that stores them.
-    pub fn content_id(&self) -> u64 { self.content_id }
+    pub fn content_id(&self) -> u64 {
+        self.content_id
+    }
     /// Borrowed ID3D11Texture2D; retain this frame for the duration of submission.
-    pub fn is_hdr(&self) -> bool { self.format == 10 }
+    pub fn is_hdr(&self) -> bool {
+        self.format == 10
+    }
     pub fn texture_ptr(&self) -> *mut std::ffi::c_void {
         self.texture.as_raw()
     }
     /// Process-local NT handle, owned by this frame. Consumers open it on their
     /// own D3D11 device and acquire key zero; it never leaves the native process.
     pub fn shared_handle(&self) -> *mut std::ffi::c_void {
-        self.shared.as_ref().map_or(std::ptr::null_mut(), |s| s.handle.0)
+        self.shared
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |s| s.handle.0)
     }
     /// Same-device GPU consumers must also participate in shared ownership.
     /// Keep the guard until all reads have been submitted to this context.
     pub fn lock_texture(&self) -> io::Result<TextureRead<'_>> {
-        Ok(TextureRead { _guard: self.shared.as_ref().map(SharedTexture::lock).transpose()? })
+        Ok(TextureRead {
+            _guard: self.shared.as_ref().map(SharedTexture::lock).transpose()?,
+        })
     }
     fn completed(&self) -> bool {
         let mut done = 0u32;
@@ -95,6 +152,84 @@ impl NativeFrame {
     pub fn has_cpu_pixels(&self) -> bool {
         self.pixels.get().is_some()
     }
+    /// Queue an independent CPU-readback copy on the capture worker without waiting
+    /// for the GPU. `staged_bgra` maps it after the copy's completion query signals.
+    pub fn stage_bgra(&self) -> io::Result<()> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        if self.format != DXGI_FORMAT_B8G8R8A8_UNORM.0
+            || self.mapped.get().is_some()
+            || self
+                .stage_queued
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Ok(());
+        }
+        let staged = (|| -> io::Result<()> {
+            let _guard = self.lock_texture()?;
+            unsafe {
+                if self.staging.get().is_none() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    self.texture.GetDesc(&mut desc);
+                    desc.Usage = D3D11_USAGE_STAGING;
+                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    desc.BindFlags = 0;
+                    desc.MiscFlags = 0;
+                    let mut staging = None;
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut staging))?;
+                    let _ = self.staging.set(staging.unwrap());
+                }
+                let staging = self.staging.get().unwrap();
+                self.context.CopyResource(staging, &self.texture);
+                self.context.End(&self.query);
+                self.context.Flush();
+            }
+            Ok(())
+        })();
+        if staged.is_err() {
+            self.stage_queued.store(0, Ordering::Release);
+        } else {
+            self.stage_queued.store(2, Ordering::Release);
+        }
+        staged
+    }
+    pub fn staged_bgra(&self) -> Option<(&[u8], usize)> {
+        if self.stage_queued.load(Ordering::Acquire) != 2 || !self.completed() {
+            return None;
+        }
+        unsafe {
+            self.mapped.get_or_init(|| {
+                let mut view = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(
+                    self.staging.get().unwrap(),
+                    0,
+                    D3D11_MAP_READ,
+                    0,
+                    Some(&mut view),
+                )?;
+                Ok(MappedBgra {
+                    data: view.pData.cast(),
+                    stride: view.RowPitch as usize,
+                })
+            });
+        }
+        let view = self.mapped.get()?.as_ref().ok()?;
+        let len = self.height as usize * view.stride;
+        // The slice borrows the frame. Only exclusive slot reuse or Drop unmaps it.
+        Some((
+            unsafe { std::slice::from_raw_parts(view.data, len) },
+            view.stride,
+        ))
+    }
+    fn release_staging(&mut self) {
+        if matches!(self.mapped.take(), Some(Ok(_))) {
+            unsafe {
+                self.context.Unmap(self.staging.get().unwrap(), 0);
+            }
+        }
+        self.stage_queued.store(0, Ordering::Release);
+    }
     fn readback(&self) -> io::Result<Vec<u8>> {
         let _guard = self.shared.as_ref().map(SharedTexture::lock).transpose()?;
         unsafe {
@@ -116,17 +251,39 @@ impl NativeFrame {
             let mut pixels = vec![0; row * self.height as usize];
             for y in 0..self.height as usize {
                 if self.is_hdr() {
-                    let source=std::slice::from_raw_parts((mapped.pData as *const u16).add(y * mapped.RowPitch as usize / 2), self.width as usize * 4);
-                    for (x,p) in source.chunks_exact(4).enumerate() {
-                        let half=|bits:u16| -> f32 {
-                            let sign=if bits&0x8000!=0 {-1.0} else {1.0};let exponent=((bits>>10)&31) as i32;let fraction=(bits&1023) as f32;
-                            if exponent==31 { 0.0 } else if exponent==0 {sign*fraction*2.0f32.powi(-24)} else {sign*(1.0+fraction/1024.0)*2.0f32.powi(exponent-15)}
+                    let source = std::slice::from_raw_parts(
+                        (mapped.pData as *const u16).add(y * mapped.RowPitch as usize / 2),
+                        self.width as usize * 4,
+                    );
+                    for (x, p) in source.chunks_exact(4).enumerate() {
+                        let half = |bits: u16| -> f32 {
+                            let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+                            let exponent = ((bits >> 10) & 31) as i32;
+                            let fraction = (bits & 1023) as f32;
+                            if exponent == 31 {
+                                0.0
+                            } else if exponent == 0 {
+                                sign * fraction * 2.0f32.powi(-24)
+                            } else {
+                                sign * (1.0 + fraction / 1024.0) * 2.0f32.powi(exponent - 15)
+                            }
                         };
-                        let channel=|bits:u16| -> u8 {
-                            let v=(half(bits)*80.0/203.0).max(0.0);let v=(v*(1.0+v/24.267)/(1.0+v)).clamp(0.0,1.0);
-                            let s=if v<=0.0031308 {12.92*v} else {1.055*v.powf(1.0/2.4)-0.055};(s*255.0).round() as u8
+                        let channel = |bits: u16| -> u8 {
+                            let v = (half(bits) * 80.0 / 203.0).max(0.0);
+                            let v = (v * (1.0 + v / 24.267) / (1.0 + v)).clamp(0.0, 1.0);
+                            let s = if v <= 0.0031308 {
+                                12.92 * v
+                            } else {
+                                1.055 * v.powf(1.0 / 2.4) - 0.055
+                            };
+                            (s * 255.0).round() as u8
                         };
-                        pixels[y*row+x*4..y*row+x*4+4].copy_from_slice(&[channel(p[2]),channel(p[1]),channel(p[0]),255]);
+                        pixels[y * row + x * 4..y * row + x * 4 + 4].copy_from_slice(&[
+                            channel(p[2]),
+                            channel(p[1]),
+                            channel(p[0]),
+                            255,
+                        ]);
                     }
                     continue;
                 }
@@ -143,6 +300,7 @@ impl NativeFrame {
 }
 impl Drop for NativeFrame {
     fn drop(&mut self) {
+        self.release_staging();
         // Teardown only; never synchronize the steady-state capture thread.
         while self.held.get_mut().unwrap().is_some() && !self.completed() {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -173,6 +331,8 @@ impl NativePool {
         context: &ID3D11DeviceContext,
         texture: &ID3D11Texture2D,
         held: Option<Direct3D11CaptureFrame>,
+        damage: Option<DesktopDamage>,
+        desktop_present_qpc: i64,
     ) -> io::Result<Arc<NativeFrame>> {
         let held = held.map(CaptureLease);
         unsafe {
@@ -186,7 +346,9 @@ impl NativePool {
             self.slots.retain(|f| {
                 Arc::strong_count(f) > 1
                     || !f.completed()
-                    || (f.width == desc.Width && f.height == desc.Height && f.format == desc.Format.0)
+                    || (f.width == desc.Width
+                        && f.height == desc.Height
+                        && f.format == desc.Format.0)
             });
             let index = self.slots.iter().position(|f| {
                 Arc::strong_count(f) == 1
@@ -206,7 +368,9 @@ impl NativePool {
                 }
                 desc.Usage = D3D11_USAGE_DEFAULT;
                 desc.CPUAccessFlags = 0;
-                desc.MiscFlags = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
+                desc.MiscFlags = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0)
+                    as u32;
                 desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
                 let shared_copy = (|| -> windows::core::Result<_> {
                     let mut copy = None;
@@ -214,7 +378,11 @@ impl NativePool {
                     let copy = copy.unwrap();
                     let resource: IDXGIResource1 = copy.cast()?;
                     let mutex: IDXGIKeyedMutex = copy.cast()?;
-                    let handle = resource.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0, windows::core::PCWSTR::null())?;
+                    let handle = resource.CreateSharedHandle(
+                        None,
+                        DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                        windows::core::PCWSTR::null(),
+                    )?;
                     Ok((copy, Some(SharedTexture { handle, mutex })))
                 })();
                 let (copy, shared) = match shared_copy {
@@ -242,7 +410,12 @@ impl NativePool {
                     shared,
                     held: Mutex::new(None),
                     pixels: OnceLock::new(),
+                    staging: OnceLock::new(),
+                    mapped: OnceLock::new(),
+                    stage_queued: AtomicU8::new(0),
                     content_id: 0,
+                    desktop_present_qpc: 0,
+                    damage: None,
                     format: desc.Format.0,
                     width: desc.Width,
                     height: desc.Height,
@@ -250,6 +423,7 @@ impl NativePool {
                 self.slots.len() - 1
             };
             let frame = Arc::get_mut(&mut self.slots[index]).unwrap();
+            frame.release_staging();
             frame.pixels.take();
             *frame.held.get_mut().unwrap() = held;
             let _guard = frame.shared.as_ref().map(SharedTexture::lock).transpose()?;
@@ -259,6 +433,8 @@ impl NativePool {
             drop(_guard);
             static NEXT_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
             frame.content_id = NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+            frame.desktop_present_qpc = desktop_present_qpc;
+            frame.damage = damage;
             let frame = self.slots[index].clone();
             self.latest = Some(frame.clone());
             Ok(frame)

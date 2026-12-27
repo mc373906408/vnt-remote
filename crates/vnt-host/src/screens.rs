@@ -547,7 +547,7 @@ fn attach_worker<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
 
 pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     mut remote: ControlChannel<S>,
-    hello: pb::Hello,
+    mut hello: pb::Hello,
     targets: Vec<Target>,
     open: Open,
     mut transport: Transport,
@@ -589,10 +589,34 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
+    let lan = match (&transport.udp, *transport.peer.read().await) {
+        (Some(socket), Some(peer)) => socket.is_lan(peer),
+        _ => false,
+    };
+    hello.codecs = vnt_proto::negotiate::desktop_codecs(&hello.codecs, lan);
+    if hello.codecs.is_empty() {
+        remote
+            .send(&Msg::Denied(pb::Denied {
+                reason: "无共同支持的编解码".into(),
+            }))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    // Windows captures GPU textures for whole-frame encoding. Only a Mac
+    // sender needs atlas references and a persistent canvas at the receiver.
+    if !cfg!(target_os = "macos") {
+        hello.video_capabilities = 0;
+    }
     let mut workers: Vec<_> = targets
         .into_iter()
         .map(|target| Worker::new(target, hello.bitrate_kbps))
         .collect();
+    let video_capabilities =
+        hello.video_capabilities & (vnt_proto::VIDEO_CAP_ALL_SDR | vnt_proto::VIDEO_CAP_HDR);
+    for worker in &mut workers {
+        worker.target.info.video_capabilities = video_capabilities;
+    }
     let owner = workers
         .iter()
         .position(|w| w.target.info.available)
@@ -676,6 +700,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     };
     welcome.bind_token = Vec::new(); // Installed by the authenticated caller below.
     welcome.screens = workers.iter().map(|w| w.target.info.clone()).collect();
+    welcome.video_capabilities = video_capabilities;
     welcome.audio_enabled = hello.audio_enabled && workers[owner].target.config.audio;
     if multi_change {
         welcome.resolution_mode = 1;

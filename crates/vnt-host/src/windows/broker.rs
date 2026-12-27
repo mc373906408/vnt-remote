@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use video::{VideoRecovery, VideoSender};
 use vnt_net::tcp::ControlChannel;
@@ -69,14 +69,7 @@ impl MediaControl {
         self.budget.map(ControlMessage::TransportEstimate)
     }
 }
-#[derive(Clone)]
-struct Binding {
-    input_moves: Option<tokio::sync::watch::Sender<Option<pb::ScreenPacket>>>,
-    native: bool,
-    token: Vec<u8>,
-    ip: std::net::IpAddr,
-    target: Arc<RwLock<Option<std::net::SocketAddr>>>,
-}
+type SessionIds = Arc<Mutex<std::collections::HashSet<u32>>>;
 pub struct Broker {
     overlay: tokio::sync::mpsc::Sender<crate::link::Incoming>,
     pub status: Arc<Mutex<Status>>,
@@ -118,29 +111,18 @@ impl Broker {
         config: crate::config::AppConfig,
         cancel: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", config.port))
-            .await
-            .map_err(|error| listener_error("TCP", config.port, error))?;
         let socket = tokio::net::UdpSocket::bind(("0.0.0.0", config.port))
             .await
             .map_err(|error| listener_error("UDP", config.port, error))?;
-        let bindings: Arc<Mutex<std::collections::HashMap<u32, Binding>>> = Default::default();
-        let map = bindings.clone();
-        let validate: vnt_net::quic::ValidateBind = Arc::new(move |id, token, peer| {
-            map.lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|b| b.native && b.token == token && b.ip == peer.ip())
-        });
+        let bindings = SessionIds::default();
         let passwords: vnt_net::quic::Password = Arc::new(|| {
             super::store::load()
                 .map(|cfg| cfg.password)
                 .map_err(std::io::Error::other)
         });
-        let (mut quic, udp) =
-            vnt_net::quic::Listener::new(socket, config.password.clone(), passwords, validate)
-                .await?;
-        let udp = Arc::new(udp);
+        let mut quic =
+            vnt_net::quic::Listener::new(socket, config.password.clone(), passwords).await?;
+        let drivers = quic.driver_tasks();
         let status = Arc::new(Mutex::new(Status {
             installed: true,
             state: "running".into(),
@@ -150,41 +132,6 @@ impl Broker {
             ..Default::default()
         }));
         let (overlay, mut overlay_rx) = tokio::sync::mpsc::channel::<crate::link::Incoming>(16);
-        let remote_sessions = vnt_net::session::SessionListener::default();
-        let udp_cancel = cancel.clone();
-        let udp_socket = udp.clone();
-        let map = bindings.clone();
-        let udp_task = tokio::spawn(async move {
-            // 绑定帧是 5 字节头 + 小型 protobuf；按协议上限取一块小缓冲即可
-            let mut buf = vec![0; vnt_proto::udp::DEFAULT_MTU + vnt_proto::udp::FRAG_HEADER_LEN];
-            loop {
-                let received = tokio::select! {_=udp_cancel.cancelled()=>break,v=udp_socket.recv_from(&mut buf)=>v};
-                let Ok((n, peer)) = received else { continue };
-                if let Some((id, token, packet)) = vnt_proto::input::decode_datagram(&buf[..n]) {
-                    let binding = map.lock().unwrap().get(&id).cloned();
-                    if let Some(b) = binding {
-                        if b.token == token
-                            && b.ip == peer.ip()
-                            && *b.target.read().await == Some(peer)
-                        {
-                            if let Some(moves) = b.input_moves {
-                                vnt_net::input::publish(&moves, packet);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let Some((id, token)) = vnt_proto::control::decode_udp_bind_frame(&buf[..n]) else {
-                    continue;
-                };
-                let binding = map.lock().unwrap().get(&id).cloned();
-                if let Some(b) = binding {
-                    if b.token == token && b.ip == peer.ip() {
-                        *b.target.write().await = Some(peer);
-                    }
-                }
-            }
-        });
         let probe_cancel = cancel.clone();
         let probe_status = status.clone();
         let probe_task = tokio::spawn(async move {
@@ -276,35 +223,11 @@ impl Broker {
                             });
                         }
                     },
-                    accepted=listener.accept()=>{
-                        let Ok((stream, peer)) = accepted else { break };
-                        let Ok(permit) = permits.clone().try_acquire_owned() else {
-                            continue;
-                        };
-                        let remote_sessions = remote_sessions.clone();
-                        let udp = udp.clone();
-                        let state = state.clone();
-                        let bindings = bindings.clone();
-                        let cancel = loop_cancel.clone();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            let result = async {
-                                if let Some(channel) = remote_sessions.accept(stream, peer).await? {
-                                    session(channel, peer, udp, state, bindings, cancel, None).await?;
-                                }
-                                Ok::<_, anyhow::Error>(())
-                            }.await;
-                            if let Err(e) = result {
-                                tracing::warn!(%peer, "被控会话结束：{e:#}");
-                            }
-                        });
-                    }
                 }
             }
             loop_cancel.cancel();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
-            let _ = udp_task.await;
             let _ = probe_task.await;
             // Stopping the host now leaves the service alive. Release pooled
             // agents too, so a restart cannot reuse stale capture/configuration.
@@ -314,8 +237,8 @@ impl Broker {
             }
             display::wait_restores().await;
             drop(quic);
-            drop(listener);
-            drop(udp);
+            drivers.close();
+            let _ = tokio::time::timeout(Duration::from_secs(3), drivers.wait()).await;
             {
                 let mut status = state.lock().unwrap();
                 status.running = false;
@@ -334,7 +257,7 @@ impl Broker {
 struct Registration {
     id: u32,
     status: Arc<Mutex<Status>>,
-    bindings: Arc<Mutex<std::collections::HashMap<u32, Binding>>>,
+    bindings: SessionIds,
 }
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -918,7 +841,7 @@ async fn session(
     peer: std::net::SocketAddr,
     udp: Arc<UdpSocket>,
     status: Arc<Mutex<Status>>,
-    bindings: Arc<Mutex<std::collections::HashMap<u32, Binding>>>,
+    bindings: SessionIds,
     cancel: CancellationToken,
     snapshot: Option<crate::config::AppConfig>,
 ) -> anyhow::Result<()> {
@@ -938,11 +861,34 @@ async fn session(
         .await?;
         return Ok(());
     }
+    if hello.system == pb::OperatingSystem::Android as i32 {
+        send(
+            &mut remote,
+            &ControlMessage::Denied(pb::Denied {
+                reason: "安卓端暂不支持区域视频与 QUIC 桌面会话，请使用同步升级的桌面端".into(),
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
     if hello.proto_ver != vnt_proto::PROTO_VER || hello.desktop_effects.is_none() {
         send(
             &mut remote,
             &ControlMessage::Denied(pb::Denied {
                 reason: "协议版本不匹配，请同步升级主控与被控".into(),
+            }),
+        )
+        .await?;
+        return Ok(());
+    }
+    if !internal
+        && (hello.transport != vnt_proto::Transport::Quic.to_proto() as i32
+            || hello.fec_version != vnt_net::fec::VERSION)
+    {
+        send(
+            &mut remote,
+            &ControlMessage::Denied(pb::Denied {
+                reason: "仅支持 QUIC 数据通道；旧 TCP/Hybrid/UDP 模式已停用".into(),
             }),
         )
         .await?;
@@ -1165,14 +1111,7 @@ async fn session(
             let mut b = [0; 4];
             getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
             let id = u32::from_le_bytes(b).max(1);
-            if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(id) {
-                entry.insert(Binding {
-                    input_moves: None,
-                    native: hello.transport == 1,
-                    token: token.clone(),
-                    ip: peer.ip(),
-                    target: target.clone(),
-                });
+            if map.insert(id) {
                 break id;
             }
         }
@@ -1197,6 +1136,8 @@ async fn session(
         0
     };
     welcome.transport = transport.to_proto() as i32;
+    welcome.video_capabilities =
+        hello.video_capabilities & (vnt_proto::VIDEO_CAP_ALL_SDR | vnt_proto::VIDEO_CAP_HDR);
     welcome.audio_enabled = cfg.audio && hello.audio_enabled;
     welcome.view_only = !cfg.allow_control;
     tracing::info!(session_id=id, view_only=welcome.view_only, desktop=%first.metadata.desktop, agent_pid=first.process.pid, "远程会话已认证");
@@ -1736,6 +1677,7 @@ async fn session(
                                 height: wel.height,
                                 fps: wel.fps,
                                 decoder_config: wel.decoder_config,
+                                video_capabilities: wel.video_capabilities,
                             }),
                         )
                         .await?;
@@ -1965,7 +1907,7 @@ fn serve_screens(
     peer: std::net::SocketAddr,
     udp: Arc<UdpSocket>,
     status: Arc<Mutex<Status>>,
-    bindings: Arc<Mutex<std::collections::HashMap<u32, Binding>>>,
+    bindings: SessionIds,
     cancel: CancellationToken,
     cfg: crate::config::AppConfig,
     hello: pb::Hello,
@@ -2001,14 +1943,7 @@ fn serve_screens(
                 let mut b = [0; 4];
                 getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let id = u32::from_be_bytes(b).max(1);
-                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
-                    e.insert(Binding {
-                        input_moves: Some(input_moves.clone()),
-                        native: hello.transport == 1,
-                        token: token.clone(),
-                        ip: peer.ip(),
-                        target: target.clone(),
-                    });
+                if map.insert(id) {
                     break id;
                 }
             }
@@ -2511,27 +2446,7 @@ mod startup_tests {
     }
 
     #[tokio::test]
-    async fn occupied_tcp_and_udp_ports_return_actionable_errors_and_release_sockets() {
-        let tcp = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
-        let port = tcp.local_addr().unwrap().port();
-        let cfg = crate::config::AppConfig {
-            password: "test-only".into(),
-            port,
-            ..Default::default()
-        };
-        let error = Broker::start(cfg, CancellationToken::new())
-            .await
-            .err()
-            .expect("occupied TCP must fail")
-            .to_string();
-        assert!(
-            error.contains("TCP")
-                && error.contains(&port.to_string())
-                && (error.contains("占用") || error.contains("访问被拒绝")),
-            "{error}"
-        );
-        drop(tcp);
-
+    async fn occupied_quic_port_returns_an_actionable_error() {
         let udp = UdpSocket::bind(("0.0.0.0", 0)).await.unwrap();
         let port = udp.local_addr().unwrap().port();
         let cfg = crate::config::AppConfig {
@@ -2550,9 +2465,6 @@ mod startup_tests {
                 && (error.contains("占用") || error.contains("访问被拒绝")),
             "{error}"
         );
-        let _released_tcp = TcpListener::bind(("0.0.0.0", port))
-            .await
-            .expect("failed startup must close its TCP socket");
     }
 }
 

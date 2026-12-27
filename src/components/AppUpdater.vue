@@ -28,6 +28,8 @@ const status = computed(() => {
     case 'downloading':
       return `正在下载 v${state.version}`;
     case 'ready':
+      if (state.automatic && platform.value === 'windows' && !state.error)
+        return 'v' + state.version + ' 已下载，等待空闲时安装';
       return `v${state.version} 已下载，等待安装`;
     case 'installing':
       return '正在启动安装程序…';
@@ -61,9 +63,17 @@ function bytes(value: number) {
     </template>
     <template v-if="!compact">
       <p v-if="state.notes" class="release-notes sd">{{ state.notes }}</p>
-      <p v-if="platform === 'windows'" class="sd">
-        安装时将关闭应用和远程控制窗口，并升级本机被控服务；可能需要管理员授权。
-      </p>
+      <template v-if="platform === 'windows'">
+        <label class="automatic-update">
+          <input
+            type="checkbox"
+            :checked="state.automatic"
+            @change="updater.setAutomatic(($event.target as HTMLInputElement).checked)"
+          />
+          空闲时自动安装稳定版更新
+        </label>
+        <p class="sd">自动更新会等远控会话结束。安装时会重启应用和被控服务，可能需要管理员授权。</p>
+      </template>
       <p v-else class="sd">安装时会退出应用并替换当前应用程序。</p>
       <p v-if="state.error" class="error-text" role="alert">{{ state.error }}</p>
       <button
@@ -87,6 +97,12 @@ function bytes(value: number) {
 <style scoped>
 .app-updater {
   min-width: 0;
+}
+.automatic-update {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
 }
 progress {
   width: 100%;

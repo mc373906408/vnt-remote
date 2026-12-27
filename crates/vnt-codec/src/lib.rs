@@ -11,6 +11,8 @@
 
 pub mod color;
 pub mod dependencies;
+pub mod region;
+pub use region::{RegionAction, RegionEncoder};
 
 #[cfg(windows)]
 pub mod x264;
@@ -35,6 +37,8 @@ pub use vnt_macos::NativeFrame;
 /// 编码参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeParams {
+    /// Atlas input is tightly packed NV12/P010. Zero selects normal capture input.
+    pub atlas_qp: u8,
     pub full_chroma: bool,
     pub hdr: bool,
     pub width: u32,
@@ -70,6 +74,7 @@ impl EncodeParams {
 
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Self {
         Self {
+            atlas_qp: 0,
             width,
             height,
             fps,
@@ -137,6 +142,22 @@ pub enum EncodeError {
 
 /// 视频编码器。实现方保证 `Send`；调用方应固定在单线程使用（COM 线程模型）。
 pub trait VideoEncoder: Send {
+    /// Apply a per-picture QP on an existing constant-QP atlas encoder.
+    /// Backends with session-only QP settings need a new IDR instead.
+    fn set_atlas_qp(&mut self, _qp: u8) -> bool {
+        false
+    }
+    /// Prepare the exact cropped encoder surface for region comparison. A
+    /// following native encode may consume that surface without another blit.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn region_pixels(
+        &mut self,
+        _frame: &NativeFrame,
+        _crop: [u32; 4],
+        _pixels: &mut Vec<u8>,
+    ) -> Result<bool, EncodeError> {
+        Ok(false)
+    }
     /// Enable independently delivered output. Synchronous backends need no wakeup.
     fn independent_output(&self) -> bool {
         false
@@ -478,17 +499,17 @@ pub fn probe_hevc_444() -> bool {
     }
     false
 }
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod chroma_tests {
     use super::*;
     #[test]
     #[ignore = "requires a real HEVC 4:4:4 hardware encoder"]
     fn hevc_444_hardware_sample() {
         let mut encoder = create_encoder(vnt_proto::Codec::Hevc, true).unwrap();
-        let mut params = EncodeParams::new(192, 128, 30, 1000);
+        let mut params = EncodeParams::new(192, 160, 30, 1000);
         params.full_chroma = true;
         encoder.configure(&params).unwrap();
-        let mut pixels = vec![0; 192 * 128 * 4];
+        let mut pixels = vec![0; 192 * 160 * 4];
         for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel.copy_from_slice(&[i as u8, (i / 192) as u8, 200, 255]);
         }

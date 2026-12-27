@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use vnt_proto::{negotiate::EncoderCap, Codec};
+use vnt_proto::negotiate::EncoderCap;
 
 use crate::color;
 use crate::{EncodeError, EncodeParams, EncodedPacket, VideoEncoder};
@@ -31,20 +31,8 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows_core::{Interface, GUID};
 mod gpu;
 
-fn quality_vs_speed(codec: Codec, hardware: bool, p: &EncodeParams) -> u32 {
-    // Preserve encoder headroom outside the desktop workload measured on Intel MF.
-    let pixels = u64::from(p.width) * u64::from(p.height);
-    if hardware
-        && codec == Codec::Hevc
-        && pixels <= 1920 * 1080
-        && p.fps <= 30
-        && p.bitrate_kbps <= 14_000
-    {
-        50
-    } else {
-        0
-    }
-}
+// Desktop sessions request the fastest encoder complexity on every backend.
+const QUALITY_VS_SPEED: u32 = 0;
 
 /// COM 指针的 Send 包装（调用方保证实际使用线程安全：MFT 为自由线程模型）。
 struct SendPtr<T>(T);
@@ -811,7 +799,7 @@ impl MfEncoder {
             set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0, "BPictureCount");
             set_u32(
                 &CODECAPI_AVEncCommonQualityVsSpeed,
-                quality_vs_speed(self.codec, self.hardware, p),
+                QUALITY_VS_SPEED,
                 "QualityVsSpeed",
             );
             if let Err(e) = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(true)) {
@@ -845,12 +833,12 @@ impl MfEncoder {
                 .Lock(&mut ptr, None, None)
                 .map_err(|e| EncodeError::Encode(format!("锁定输入缓冲: {e}")))?;
             // 转换目标即 MF 输入缓冲本身
-            color::bgra_to_nv12(
-                bgra,
-                width,
-                height,
-                std::slice::from_raw_parts_mut(ptr, size),
-            );
+            let nv12 = std::slice::from_raw_parts_mut(ptr, size);
+            if bgra.len() == size {
+                nv12.copy_from_slice(bgra);
+            } else {
+                color::bgra_to_nv12(bgra, width, height, nv12);
+            }
             let length_result = buffer.SetCurrentLength(size as u32);
             let unlock_result = buffer.Unlock();
             length_result.map_err(|e| EncodeError::Encode(format!("设置输入长度: {e}")))?;
@@ -1247,7 +1235,14 @@ impl VideoEncoder for MfEncoder {
         let p = self
             .params
             .ok_or_else(|| EncodeError::Encode("未 configure".into()))?;
-        if bgra.len() != p.width as usize * p.height as usize * 4 {
+        let pixels = p.width as usize * p.height as usize;
+        if bgra.len()
+            != if p.atlas_qp == 0 {
+                pixels * 4
+            } else {
+                pixels * 3 / 2
+            }
+        {
             return Err(EncodeError::Encode("帧尺寸不符".into()));
         }
         let sample =
@@ -1345,18 +1340,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hardware_hevc_balances_quality_only_at_the_tested_desktop_workload() {
-        let desktop = EncodeParams::new(1920, 1080, 30, 14_000);
-        assert_eq!(quality_vs_speed(Codec::Hevc, true, &desktop), 50);
-        assert_eq!(quality_vs_speed(Codec::H264, true, &desktop), 0);
-        assert_eq!(quality_vs_speed(Codec::Hevc, false, &desktop), 0);
-        for params in [
-            EncodeParams::new(1920, 1080, 60, 4_000),
-            EncodeParams::new(2560, 1440, 30, 4_000),
-            EncodeParams::new(1920, 1080, 30, 30_000),
-        ] {
-            assert_eq!(quality_vs_speed(Codec::Hevc, true, &params), 0);
-        }
+    fn mf_requests_the_speed_preset() {
+        assert_eq!(QUALITY_VS_SPEED, 0);
     }
 
     #[test]

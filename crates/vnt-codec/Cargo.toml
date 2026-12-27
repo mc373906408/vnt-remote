@@ -10,6 +10,7 @@ thiserror = { workspace = true }
 log = { workspace = true }
 env_logger = "0.11"
 vnt-proto = { workspace = true }
+vnt-regions = { path = "../vnt-regions" }
 memchr = "2"
 yuv = "0.8.19"
 

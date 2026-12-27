@@ -24,6 +24,7 @@ vnt-proto = { workspace = true }
 vnt-net = { workspace = true }
 vnt-capture = { workspace = true }
 vnt-codec = { workspace = true }
+vnt-regions = { path = "../vnt-regions" }
 vnt-input = { workspace = true }
 vnt-clip = { workspace = true }
 vnt-audio = { workspace = true }

@@ -119,6 +119,26 @@ impl FrameTracker {
             ..Self::new(self.codec)
         };
     }
+    /// A masked access unit advances the full-size codec. Atlas and inline
+    /// packets advance only the canvas sequence, never the codec's DPB.
+    pub fn region(&mut self, masked: Option<&[u8]>) -> VideoDependencies {
+        let frame_id = self.next;
+        if let Some(au) = masked {
+            self.frame(au, false);
+        } else {
+            self.next += 1;
+        }
+        let base = frame_id - 1;
+        VideoDependencies {
+            epoch: self.epoch,
+            frame_id,
+            base_frame_id: base,
+            region: true,
+            references: vec![base],
+            ..Default::default()
+        }
+    }
+
     pub fn frame(&mut self, data: &[u8], _keyframe_hint: bool) -> VideoDependencies {
         let id = self.next;
         self.next += 1;
@@ -135,6 +155,8 @@ impl FrameTracker {
         references.dedup();
         if references.len() > vnt_proto::recovery::MAX_REFERENCES {
             return VideoDependencies {
+                region: false,
+                base_frame_id: 0,
                 cursor_embedded: false,
                 timing: None,
                 epoch: self.epoch,
@@ -145,6 +167,8 @@ impl FrameTracker {
             };
         }
         VideoDependencies {
+            region: false,
+            base_frame_id: references.first().copied().unwrap_or(0),
             cursor_embedded: false,
             timing: None,
             epoch: self.epoch,

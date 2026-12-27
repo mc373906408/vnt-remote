@@ -17,6 +17,24 @@ const MATRIX: YuvStandardMatrix = YuvStandardMatrix::Bt709;
 /// 精度/速度均衡模式（`Fast` 有可感知画质损失，本场景不值得）。
 const MODE: YuvConversionMode = YuvConversionMode::Balanced;
 
+pub(crate) fn atlas_to_i420(
+    nv12: &[u8],
+    pixels: usize,
+    i420: &mut [u8],
+) -> Result<(), crate::EncodeError> {
+    if nv12.len() != pixels * 3 / 2 || i420.len() != nv12.len() {
+        return Err(crate::EncodeError::Encode("图集平面尺寸错误".into()));
+    }
+    let (y, chroma) = i420.split_at_mut(pixels);
+    y.copy_from_slice(&nv12[..pixels]);
+    let (u, v) = chroma.split_at_mut(pixels / 4);
+    for ((u, v), pair) in u.iter_mut().zip(v).zip(nv12[pixels..].as_chunks::<2>().0) {
+        *u = pair[0];
+        *v = pair[1];
+    }
+    Ok(())
+}
+
 /// 转换一帧 BGRA（stride = w*4）到 NV12。
 /// `nv12` 至少 w*h*3/2 字节（Y 平面 + UV 交织平面，2x2 下采样）。
 pub fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, nv12: &mut [u8]) {
@@ -43,18 +61,27 @@ pub fn bgra_to_i420(bgra: &[u8], width: usize, height: usize, i420: &mut [u8]) {
 
 /// 借调用方缓冲零分配转换；尺寸不合法返回 false（由调用方回退标量）。
 fn nv12_via_crate(bgra: &[u8], width: usize, height: usize, nv12: &mut [u8]) -> bool {
-    let y_size = width * height;
-    let (y, uv) = nv12[..y_size + y_size / 2].split_at_mut(y_size);
+    let (y, uv) = nv12[..width * height * 3 / 2].split_at_mut(width * height);
+    nv12_with_stride(bgra, width * 4, width, height, y, uv)
+}
+
+pub(crate) fn nv12_with_stride(
+    bgra: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+) -> bool {
     let mut image = YuvBiPlanarImageMut {
         y_plane: BufferStoreMut::Borrowed(y),
         y_stride: width as u32,
         uv_plane: BufferStoreMut::Borrowed(uv),
-        // 420 抽样：每行 width/2 对 × 2 字节 = width
         uv_stride: width as u32,
         width: width as u32,
         height: height as u32,
     };
-    yuv::bgra_to_yuv_nv12(&mut image, bgra, (width * 4) as u32, RANGE, MATRIX, MODE).is_ok()
+    yuv::bgra_to_yuv_nv12(&mut image, bgra, stride as u32, RANGE, MATRIX, MODE).is_ok()
 }
 
 /// 借调用方缓冲零分配转换；尺寸不合法返回 false（由调用方回退标量）。
@@ -314,6 +341,36 @@ mod tests {
         let mut want_i420 = vec![0u8; w * h * 3 / 2];
         i420_scalar(&bgra, w, h, &mut want_i420);
         assert_eq!(i420, want_i420, "奇数宽 I420 回退结果与标量不一致");
+    }
+
+    #[test]
+    fn pitched_bgra_matches_packed_on_the_last_pair_of_rows() {
+        let (width, height, pitch) = (130, 34, 768);
+        let packed: Vec<u8> = (0..width * height * 4).map(|i| (i * 17) as u8).collect();
+        let mut padded = vec![0; pitch * height];
+        for (row, pixels) in padded
+            .chunks_exact_mut(pitch)
+            .zip(packed.chunks_exact(width * 4))
+        {
+            row[..pixels.len()].copy_from_slice(pixels);
+        }
+        let n = width * height;
+        let mut expected = vec![0; n * 3 / 2];
+        bgra_to_nv12(&packed, width, height, &mut expected);
+        let mut actual = expected.clone();
+        let (luma, uv) = actual.split_at_mut(n);
+        let start = height - 2;
+        luma[start * width..].fill(0);
+        uv[start / 2 * width..].fill(0);
+        assert!(nv12_with_stride(
+            &padded[start * pitch..],
+            pitch,
+            width,
+            2,
+            &mut luma[start * width..],
+            &mut uv[start / 2 * width..]
+        ));
+        assert_eq!(actual, expected);
     }
 
     #[test]

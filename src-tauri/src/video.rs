@@ -111,14 +111,18 @@ impl MediaSink for VideoSession {
                 inbox.messages.retain(
                     |(_, m)| !matches!(m,BridgeMsg::Video{stream_id:id,..} if id==stream_id),
                 );
-                inbox.waiting.insert(route);
                 inbox.messages.push_back((received,BridgeMsg::Text(serde_json::json!({"type":"videoReset","streamId":stream_id,"generation":generation}).to_string())));
-                if let Some(tx) = self.control.lock().unwrap().as_ref() {
-                    let _ = tx.try_send(vnt_proto::screen::wrap(
-                        *stream_id,
-                        *generation,
-                        vnt_proto::control::ControlMessage::RequestKeyframe,
-                    ));
+                if !keyframe {
+                    inbox.waiting.insert(route);
+                    if let Some(tx) = self.control.lock().unwrap().as_ref() {
+                        let _ = tx.try_send(vnt_proto::screen::wrap(
+                            *stream_id,
+                            *generation,
+                            vnt_proto::control::ControlMessage::RequestKeyframe,
+                        ));
+                    }
+                    self.inbox.1.notify_one();
+                    return;
                 }
             }
             if inbox.waiting.contains(&route) && !keyframe {

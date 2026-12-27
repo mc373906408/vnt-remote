@@ -8,17 +8,32 @@ pub const FEEDBACK_MS: u64 = 50;
 #[cfg(not(windows))]
 pub fn now_us() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_micros()
-        .min(u64::MAX as u128) as u64
+    elapsed_us(START.get_or_init(Instant::now).elapsed())
 }
+
+#[cfg(any(not(windows), test))]
+fn elapsed_us(elapsed: std::time::Duration) -> u64 {
+    // Zero denotes a missing timestamp on the wire. The first ClockSync can
+    // run in the same microsecond that initializes the process clock.
+    elapsed.as_micros().clamp(1, u64::MAX as u128) as u64
+}
+
 #[cfg(windows)]
 pub fn now_us() -> u64 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    }
+    let mut value = 0;
+    unsafe { QueryPerformanceCounter(&mut value) };
+    qpc_us(value)
+}
+
+/// Convert a DXGI desktop timestamp to the same time base as packet traces.
+#[cfg(windows)]
+pub fn qpc_us(value: i64) -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
         fn QueryPerformanceFrequency(value: *mut i64) -> i32;
     }
     static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -27,8 +42,6 @@ pub fn now_us() -> u64 {
         unsafe { QueryPerformanceFrequency(&mut f) };
         f.max(1) as u64
     });
-    let mut value = 0;
-    unsafe { QueryPerformanceCounter(&mut value) };
     (value.max(0) as u128 * 1_000_000 / frequency as u128).min(u64::MAX as u128) as u64
 }
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +89,22 @@ pub fn valid_feedback(report: &crate::pb::TransportFeedback) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_clock_sync_at_process_start_survives_wire_validation() {
+        use crate::control::{decode_message, ControlMessage, HEADER_LEN};
+        use std::time::Duration;
+
+        let mut clock = crate::timing::ClockEstimator::default();
+        let request = clock.request(7, elapsed_us(Duration::ZERO));
+        let message = ControlMessage::ClockSync(request);
+        let bytes = message.encode_frame();
+        let decoded = decode_message(message.msg_type(), &bytes[HEADER_LEN..]).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(elapsed_us(Duration::from_nanos(999)), 1);
+        assert_eq!(elapsed_us(Duration::from_micros(42)), 42);
+    }
+
     #[test]
     fn v4_envelope_is_bounded_and_rejects_old_or_reserved_headers() {
         let p = Header {

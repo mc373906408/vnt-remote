@@ -83,7 +83,15 @@ impl Adapt {
             .rtt_ms
             .is_some_and(|rtt| rtt.saturating_sub(base) > 50.max(base / 2))
             || report.frame_gap_ms.is_some_and(|gap| gap >= 1000);
-        let target = (1.5 * self.loss / (1.0 - self.loss).max(0.001) + 0.02).clamp(0.0, 0.30);
+        // A QUIC DATAGRAM media block has 32 originals and can carry at most
+        // sixteen parity shards. Start at 5%, rise quickly on raw/burst loss,
+        // and never ask the wire format for more than the 50% ceiling.
+        let mut target = (1.5 * self.loss / (1.0 - self.loss).max(0.001) + 0.02).clamp(0.0, 0.50);
+        if f.residual > 0 || p >= 0.08 || congested {
+            // Residual recovery and burst loss are stronger evidence than a
+            // single averaged sample; jump at least one tenth immediately.
+            target = target.max((self.ratio + 0.10).min(0.50));
+        }
         if p > 0.001 || f.residual > 0 || congested {
             self.healthy = None;
             if !congested {
@@ -200,7 +208,7 @@ impl Sender {
             let data: Vec<_> = block.iter().map(|p| shard(p)).collect();
             let size = data.iter().map(Vec::len).max().unwrap_or(0);
             lane.credit += block.iter().map(Vec::len).sum::<usize>() as f64 * lane.adapt.ratio;
-            let m = ((lane.credit / (size + HEADER) as f64).floor() as usize).min(10);
+            let m = ((lane.credit / (size + HEADER) as f64).floor() as usize).min(16);
             lane.credit -= m as f64 * (size + HEADER) as f64;
             let base = lane.sequence;
             lane.sequence = lane.sequence.wrapping_add(data.len() as u64);
@@ -526,6 +534,16 @@ impl Decoder {
             .collect()
     }
     pub fn push(&mut self, packet: &[u8], session: u32, now: Instant) -> Vec<Vec<u8>> {
+        self.push_with_recovery(packet, session, now, None)
+    }
+
+    pub(crate) fn push_with_recovery(
+        &mut self,
+        packet: &[u8],
+        session: u32,
+        now: Instant,
+        recovery: Option<&vnt_proto::recovery::Receiver>,
+    ) -> Vec<Vec<u8>> {
         self.expire(now);
         if packet.len() < HEADER + 2
             || packet.len() > MAX_PACKET
@@ -559,9 +577,9 @@ impl Decoder {
         if base.checked_add(k as u64).is_none()
             || k == 0
             || k > 32
-            || m > 10
+            || m > 16
             || i >= k + m
-            || ratio > 300
+            || ratio > 500
             || key.stream > 128
             || (!key.audio && ((key.stream == 0) != (key.generation == 0)))
             || (key.audio && (key.stream != 0 || key.generation == 0 || k > 3 || m > 1))
@@ -569,7 +587,8 @@ impl Decoder {
             return Vec::new();
         }
         let body = &packet[HEADER..];
-        if i < k && original(body, session, key).is_none() {
+        let source = (i < k).then(|| original(body, session, key)).flatten();
+        if i < k && source.is_none() {
             return Vec::new();
         }
         // Generations never share coding state. Older datagrams cannot resurrect it.
@@ -581,17 +600,18 @@ impl Decoder {
             return Vec::new();
         }
         if self.retired.get(&key).is_some_and(|end| base < *end) {
-            // A source packet created at the end of an audio block is still
-            // useful even when that block's repair deadline has passed. The
-            // playback jitter buffer owns its final age/sequence decision.
-            return if key.audio && i < k {
-                self.audio_output(
-                    vec![original(body, session, key).unwrap().to_vec()],
-                    session,
-                )
-            } else {
-                Vec::new()
+            // Finishing the FEC report closes parity recovery, but the frame
+            // assembler or audio jitter buffer may still need an original.
+            let Some(source) = source else {
+                return Vec::new();
             };
+            if key.audio {
+                return self.audio_output(vec![source.to_vec()], session);
+            }
+            if recovery.is_some_and(|rx| pending_video_fragment(rx, key, source, now)) {
+                return vec![source.to_vec()];
+            }
+            return Vec::new();
         }
         self.groups.retain(|(old, _), _| {
             old.stream != key.stream || old.audio != key.audio || old.generation == key.generation
@@ -647,9 +667,9 @@ impl Decoder {
         g.last = now;
         self.memory += body.len();
         let mut out = Vec::new();
-        if i < k && !g.delivered[i] {
+        if let Some(source) = source.filter(|_| !g.delivered[i]) {
             g.delivered[i] = true;
-            out.push(original(body, session, key).unwrap().to_vec());
+            out.push(source.to_vec());
         }
         if m > 0
             && (!g.key.audio || !g.expired(now))
@@ -718,6 +738,33 @@ impl Decoder {
             .collect()
     }
 }
+fn pending_video_fragment(
+    receiver: &vnt_proto::recovery::Receiver,
+    key: Key,
+    source: &[u8],
+    now: Instant,
+) -> bool {
+    use vnt_proto::recovery::{decode_dependencies, Route, FLAG_DEPENDENCIES};
+    let Some((header, payload)) = FragHeader::decode(source) else {
+        return false;
+    };
+    if header.flags & FLAG_DEPENDENCIES == 0 {
+        return false;
+    }
+    // original() has already verified the screen prefix against the FEC key.
+    let payload = if key.stream == 0 {
+        payload
+    } else {
+        &payload[8..]
+    };
+    let route = Route {
+        stream: key.stream,
+        generation: key.generation,
+    };
+    decode_dependencies(payload)
+        .is_some_and(|(meta, _)| receiver.needs_fragment(route, &meta, header.frag_idx, now))
+}
+
 fn original(body: &[u8], session: u32, key: Key) -> Option<&[u8]> {
     let len = u16::from_be_bytes(body.get(..2)?.try_into().ok()?) as usize;
     let p = body.get(2..2 + len)?;
@@ -732,7 +779,7 @@ fn original(body: &[u8], session: u32, key: Key) -> Option<&[u8]> {
         }
     } else if key.stream != 0 {
         if p.len() < 23
-            || h.flags & 0x04 == 0
+            || h.flags & crate::udp::FLAG_SCREEN == 0
             || u32::from_be_bytes(p[15..19].try_into().ok()?) != key.stream
             || u32::from_be_bytes(p[19..23].try_into().ok()?) != key.generation
         {
@@ -832,6 +879,73 @@ mod tests {
             .is_empty());
     }
     #[test]
+    fn late_video_original_can_complete_a_pending_frame_but_cannot_reopen_it() {
+        use vnt_proto::recovery::{self, Receiver, Route};
+
+        let start = Instant::now();
+        let key = Key {
+            stream: 2,
+            generation: 3,
+            audio: false,
+        };
+        let route = Route {
+            stream: key.stream,
+            generation: key.generation,
+        };
+        let dependencies = pb::VideoDependencies {
+            epoch: 1,
+            frame_id: 1,
+            independent: true,
+            ..Default::default()
+        };
+        let mut fragments = packets(1, 200);
+        for packet in &mut fragments {
+            packet[10] |= crate::udp::FLAG_SCREEN | recovery::FLAG_DEPENDENCIES;
+            let body = packet.split_off(FRAG_HEADER_LEN);
+            packet.extend(key.stream.to_be_bytes());
+            packet.extend(key.generation.to_be_bytes());
+            recovery::encode_dependencies(&dependencies, packet);
+            packet.extend(body);
+        }
+        let coded = sender(key, 0.0).video(7, key, fragments);
+        let mut decoder = Decoder::default();
+        let mut receiver = Receiver::default();
+        receiver.set_rtt(Some(60));
+        let feed = |receiver: &mut Receiver, packet: &[u8], now| {
+            let (header, payload) = FragHeader::decode(packet).unwrap();
+            let (meta, data) = recovery::decode_dependencies(&payload[8..]).unwrap();
+            receiver.push(route, header, meta, data, now);
+        };
+        let first = decoder.push(&coded[0], 7, start);
+        feed(&mut receiver, &first[0], start);
+        let expiry = start + DEADLINE;
+        receiver.advance(expiry);
+        decoder.expire(expiry);
+        let report = decoder.take_reports(Some(2));
+        assert_eq!((report[0].received, report[0].residual), (1, 1));
+
+        let late = start + Duration::from_millis(35);
+        assert!(decoder
+            .push_with_recovery(&coded[0], 7, late, Some(&receiver))
+            .is_empty());
+        let mut expired = Decoder::default();
+        expired.push(&coded[0], 7, start);
+        let deadline = expiry + recovery::budget(Some(60));
+        assert!(expired
+            .push_with_recovery(&coded[1], 7, deadline, Some(&receiver))
+            .is_empty());
+        let tail = decoder.push_with_recovery(&coded[1], 7, late, Some(&receiver));
+        assert_eq!(tail.len(), 1);
+        feed(&mut receiver, &tail[0], late);
+        assert_eq!(receiver.pop().unwrap().1.data, vec![1; 200]);
+        assert!(decoder
+            .push_with_recovery(&coded[1], 7, late, Some(&receiver))
+            .is_empty());
+        assert!(decoder.take_reports(Some(2)).is_empty());
+        assert!(receiver.idrs(late).is_empty());
+    }
+
+    #[test]
     fn unrecoverable_and_entirely_missing_blocks_remain_visible_in_raw_loss() {
         let key = Key::default();
         let s = sender(key, 0.3);
@@ -865,14 +979,14 @@ mod tests {
         for i in 3..10 {
             s.feedback_at(&report(i + 1, 10, 90, 10), now + Duration::from_secs(i));
         }
-        assert_eq!(s.ratio(key), 0.3);
+        assert_eq!(s.ratio(key), 0.5);
         for i in 10..15 {
             s.feedback_at(&report(i + 1, 100, 0, 10), now + Duration::from_secs(i));
         }
-        assert_eq!(s.ratio(key), 0.3);
+        assert_eq!(s.ratio(key), 0.5);
         // A long feedback gap must restart the healthy streak.
         s.feedback_at(&report(20, 100, 0, 10), now + Duration::from_secs(30));
-        assert_eq!(s.ratio(key), 0.3);
+        assert_eq!(s.ratio(key), 0.5);
         for i in 31..60 {
             s.feedback_at(&report(i, 100, 0, 10), now + Duration::from_secs(i));
         }
@@ -962,7 +1076,7 @@ mod tests {
             (33, 255),
             (34, 0),
             (34, 33),
-            (35, 11),
+            (35, 17),
             (36, 255),
         ] {
             let mut invalid = coded[0].clone();
@@ -1146,7 +1260,7 @@ mod tests {
                 })
                 .or_default()
                 .adapt
-                .ratio = 0.3;
+                .ratio = 0.5;
         }
         let mut sender = crate::udp::UdpFrameSender::default();
         sender.set_fec(Some(fec));

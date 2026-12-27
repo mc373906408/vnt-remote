@@ -66,6 +66,7 @@ export function stageInnoPayload({ root, target, version }) {
   });
 
   for (const [source, name] of [
+    ['crates/vnt-regions/LICENSE', 'uulan-LICENSE.txt'],
     ['vendor/vnt-core/LICENSE', 'vnt-core-LICENSE.txt'],
     ['vendor/opus/COPYING', 'opus-COPYING.txt'],
     ['vendor/gpui/LICENSE-APACHE', 'GPUI-LICENSE-APACHE.txt'],

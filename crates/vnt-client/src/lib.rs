@@ -50,11 +50,9 @@ pub struct ConnectParams {
     pub color_depth: u32,
     pub show_wallpaper: bool,
     pub drag_full_windows: bool,
-    pub fec_enabled: bool,
     pub resolution_mode: String,
     pub target_width: u32,
     pub target_height: u32,
-    pub transport: vnt_proto::Transport,
     pub host: String,
     pub port: u16,
     pub password: String,
@@ -111,7 +109,7 @@ impl ConnectParams {
         {
             return Err("服务端配置标识无效".into());
         }
-        if self.transport == vnt_proto::Transport::Vnt
+        if self.server_node_id.is_some()
             && (self
                 .server_node_id
                 .as_ref()
@@ -123,10 +121,13 @@ impl ConnectParams {
         {
             return Err("服务端节点身份无效".into());
         }
+        let overlay_target = self
+            .server_node_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty());
         if self.port == 0
-            || (self.transport != vnt_proto::Transport::Vnt
-                && !address::valid_host(self.host.trim()))
-            || self.host.trim().is_empty()
+            || (!overlay_target
+                && (!address::valid_host(self.host.trim()) || self.host.trim().is_empty()))
         {
             return Err(address::ADDRESS_ERROR.into());
         }
@@ -505,43 +506,25 @@ pub async fn connect_with(
     prepared: Option<vnt_net::overlay::Prepared>,
 ) -> Result<(ClientHandle, ClientSessionInfo), String> {
     params.validate()?;
-    let transport = params.transport;
-    // Resolve only direct connections; prepared overlay sessions already have a peer.
-    let (addr, mut channel, media_socket) = if let Some(prepared) = prepared {
-        (prepared.peer, prepared.channel, Some(prepared.media))
+    let transport = vnt_proto::Transport::Quic;
+    let display_transport = if prepared.is_some() {
+        vnt_proto::Transport::Vnt
     } else {
-        if transport == vnt_proto::Transport::Vnt {
-            return Err("VNT 连接必须通过服务端节点入口".into());
-        }
-        let addresses = address::resolve(&params.host, params.port).await?;
-        let mut connected = None;
-        let mut last_error = String::new();
-        // DNS can return both IPv4 and IPv6. Try each address and retain the
-        // successful peer for the media channel as well as the control channel.
-        for addr in addresses {
-            let attempt = tokio::time::timeout(Duration::from_secs(8), async {
-                if transport == vnt_proto::Transport::Quic {
-                    vnt_net::quic::connect(addr, params.password.clone())
-                        .await
-                        .map(|(channel, media)| (channel, Some(media)))
-                } else {
-                    vnt_net::session::connect(addr)
-                        .await
-                        .map(|channel| (channel, None))
-                }
-            })
-            .await;
-            match attempt {
-                Ok(Ok((channel, media))) => {
-                    connected = Some((addr, channel, media));
-                    break;
-                }
-                Ok(Err(error)) => last_error = format!("连接 {addr} 失败: {error}"),
-                Err(_) => last_error = format!("连接 {addr} 超时"),
-            }
-        }
-        connected.ok_or(last_error)?
+        transport
     };
+    let connection = match prepared {
+        Some(connection) => connection,
+        None if params.server_node_id.is_some() => return Err("VNT 设备尚未建立应用连接".into()),
+        None => {
+            let addresses = address::resolve(&params.host, params.port).await?;
+            vnt_net::QuicMedia::direct(addresses, &params.password).await?
+        }
+    };
+    let vnt_net::QuicMedia {
+        peer: addr,
+        mut channel,
+        media: media_socket,
+    } = connection;
     let traffic = channel.traffic();
     let codecs: Vec<i32> = params
         .codecs
@@ -555,6 +538,14 @@ pub async fn connect_with(
             .into()
         })
         .collect();
+    let mut video_capabilities =
+        vnt_proto::VIDEO_CAP_REGIONS | vnt_proto::VIDEO_CAP_TIERS | vnt_proto::VIDEO_CAP_DUAL_ATLAS;
+    if params.hevc444 || params.hevc_hdr444 {
+        video_capabilities |= vnt_proto::VIDEO_CAP_444;
+    }
+    if params.hdr && (params.hevc_hdr || params.hevc_hdr444) {
+        video_capabilities |= vnt_proto::VIDEO_CAP_HDR;
+    }
     channel
         .send(&ControlMessage::Hello(pb::Hello {
             encoder_mode: params.encoder_mode as i32,
@@ -566,11 +557,7 @@ pub async fn connect_with(
                 drag_full_windows: params.drag_full_windows,
             }),
             capabilities: clipboard.capabilities(),
-            fec_version: if params.fec_enabled && transport != vnt_proto::Transport::Tcp {
-                vnt_net::fec::VERSION
-            } else {
-                0
-            },
+            fec_version: vnt_net::fec::VERSION,
             resolution_mode: match params.resolution_mode.as_str() {
                 "scale" => 1,
                 "change" => 2,
@@ -580,6 +567,7 @@ pub async fn connect_with(
             target_height: params.target_height,
             audio_enabled: params.audio_enabled,
             transport: transport.to_proto() as i32,
+            video_capabilities,
             proto_ver: vnt_proto::PROTO_VER,
             fps: params.fps,
             bitrate_kbps: params.bitrate_kbps,
@@ -686,35 +674,23 @@ pub async fn connect_with(
         welcome.view_only
     );
 
-    validate_fec(params.fec_enabled, transport, welcome.fec_version)?;
-    // ---- UDP 接收 ----
-    let receiver = if transport != vnt_proto::Transport::Tcp {
-        let mut receiver = if let Some(media) = media_socket {
-            vnt_net::udp::UdpVideoReceiver::from_socket(media, addr)
-        } else {
-            vnt_net::udp::UdpVideoReceiver::bind(addr).await
-        }
+    validate_fec(welcome.fec_version)?;
+    let mut receiver = vnt_net::udp::UdpVideoReceiver::from_socket(media_socket, addr)
         .map_err(|e| format!("初始化媒体通道失败: {e}"))?;
-        receiver.set_session(welcome.session_id);
-        receiver.set_fec(welcome.fec_version == vnt_net::fec::VERSION);
-        receiver.retain_screens(
-            &welcome
-                .screens
-                .iter()
-                .map(|s| s.stream_id)
-                .collect::<Vec<_>>(),
-        );
-        receiver.set_traffic(traffic.clone());
-        if audio_enabled {
-            receiver.set_audio_sender(audio_tx.clone());
-        }
-        Some(receiver)
-    } else {
-        None
-    };
-    let (tcp_video_tx, mut tcp_video_rx) =
-        mpsc::channel::<(u32, u32, pb::VideoFrame)>(2 * welcome.screens.len().max(1));
-    let input_socket = receiver.as_ref().map(|receiver| receiver.input_socket());
+    receiver.set_session(welcome.session_id);
+    receiver.set_fec(welcome.fec_version == vnt_net::fec::VERSION);
+    receiver.retain_screens(
+        &welcome
+            .screens
+            .iter()
+            .map(|s| s.stream_id)
+            .collect::<Vec<_>>(),
+    );
+    receiver.set_traffic(traffic.clone());
+    if audio_enabled {
+        receiver.set_audio_sender(audio_tx.clone());
+    }
+    let input_socket = receiver.input_socket();
 
     // ---- 回环桥 ----
     // 流信息缓存：初始值 + StreamReset 更新；桥在每个新 WS 连接时重发，
@@ -726,16 +702,8 @@ pub async fn connect_with(
         local_system: vnt_proto::system::name(vnt_proto::system::local()),
         remote_system: vnt_proto::system::name(vnt_proto::system::from_wire(welcome.system)?),
         capabilities: welcome.capabilities & clipboard.capabilities(),
-        fec_enabled: transport != vnt_proto::Transport::Tcp
-            && welcome.fec_version == vnt_net::fec::VERSION,
-        fec_reason: if transport == vnt_proto::Transport::Tcp {
-            "适用于混合模式、QUIC 和 VNT"
-        } else if !params.fec_enabled {
-            "未启用"
-        } else {
-            "自适应 FEC 已启用"
-        }
-        .into(),
+        fec_enabled: welcome.fec_version == vnt_net::fec::VERSION,
+        fec_reason: "QUIC DATAGRAM 自适应恢复".into(),
         screens: welcome.screens.iter().map(screens::info).collect(),
         resolution_mode: match welcome.resolution_mode {
             1 => "scale",
@@ -746,7 +714,7 @@ pub async fn connect_with(
         resolution_reason: welcome.resolution_reason.clone(),
         target_width: params.target_width,
         target_height: params.target_height,
-        transport,
+        transport: display_transport,
         bitrate_kbps: params.bitrate_kbps,
         ws_port: 0, // 桥启动后回填
         token: String::new(),
@@ -823,15 +791,6 @@ pub async fn connect_with(
         ..info
     };
     let mut tasks = Vec::new();
-    if transport == vnt_proto::Transport::Hybrid {
-        if let Some(receiver) = &receiver {
-            tasks.push(tokio::spawn(receiver.binding_keepalive(
-                welcome.session_id,
-                bind_token.clone(),
-                end.cancel.clone(),
-            )));
-        }
-    }
     {
         let end = end.clone();
         // This task owns the native playback guard; cancellation and task abort
@@ -933,7 +892,8 @@ pub async fn connect_with(
     }
     // Route before either transport can block. Every worker is session-owned.
     let (reliable_tx, reliable_rx) = mpsc::channel(128);
-    let moves = input_socket.map(|(socket, address)| {
+    let moves = {
+        let (socket, address) = input_socket;
         let (tx, mut rx) = tokio::sync::watch::channel(Vec::new());
         let end = end.clone();
         tasks.push(tokio::spawn(async move {
@@ -948,8 +908,8 @@ pub async fn connect_with(
                 _=tokio::time::timeout(Duration::from_millis(5),socket.send_to(&bytes,address))=>{}}
             }
         }));
-        tx
-    });
+        Some(tx)
+    };
     {
         let end = end.clone();
         let input_token = bind_token.clone();
@@ -1019,7 +979,9 @@ pub async fn connect_with(
         let clock = clock.clone();
         let session = welcome.session_id;
         tasks.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            // Keep a 50 ms path sample for pacing/FEC feedback. QUIC's own RTT
+            // remains authoritative; this probe captures application delay too.
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
             loop {
                 tokio::select! {
                     biased;
@@ -1054,50 +1016,54 @@ pub async fn connect_with(
         let recent_rtt = recent_rtt.clone();
         let media_generation = media_generation.clone();
         tasks.push(tokio::spawn(async move {
-            let mut receiver = receiver;
-            if let Some(receiver) = &mut receiver { receiver.set_recovery_sender(control_tx.clone()); }
+            receiver.set_recovery_sender(control_tx.clone());
             let mut fec_telemetry=feedback::FecTelemetry::default();
-            let mut feedback = feedback::ReceiveWindow::new(tokio::time::Instant::now(), receiver.as_ref().map_or(0, |r| r.stats.lost_frames));
+            let mut feedback = feedback::ReceiveWindow::new(tokio::time::Instant::now(), receiver.stats.lost_frames);
             let mut windows=std::collections::HashMap::<u32,feedback::ReceiveWindow>::new();
             let mut screen_last=std::collections::HashMap::<u32,tokio::time::Instant>::new();
             let mut screen_generations=std::collections::HashMap::<u32,u32>::new();
             let mut cursor_modes=std::collections::HashMap::new();
             let mut screen_requests=std::collections::HashMap::<u32,tokio::time::Instant>::new();
-            let mut received_video = false;
             let mut observed_generation = 0;
             let mut last_udp_diagnostic = tokio::time::Instant::now();
             let mut previous_reassembly = vnt_proto::udp::ReassemblyStats::default();
+            let mut diagnostic_writer: Option<tokio::task::JoinHandle<()>> = None;
 
             loop {
                 let now = tokio::time::Instant::now();
                 if now.duration_since(last_udp_diagnostic) >= Duration::from_secs(5) {
-                    if let Some(receiver) = &receiver {
-                        let stats = receiver.stats;
-                        tracing::info!(session_id = sid,
-                            lost_frames = stats.lost_frames.wrapping_sub(previous_reassembly.lost_frames),
-                            timed_out_frames = stats.timed_out_frames.wrapping_sub(previous_reassembly.timed_out_frames),
-                            late_fragments = stats.late_frags.wrapping_sub(previous_reassembly.late_frags),
-                            "UDP 全局重组诊断（5 秒窗口）");
-                        for (route, recovery) in receiver.recovery_diagnostics() {
-                            tracing::info!(session_id = sid, stream_id = route.stream, generation = route.generation,
-                                nack_requests = recovery.nack_requests, recovered_frames = recovery.recovered_frames,
-                                observed_missing_fragments = recovery.observed_missing_fragments,
-                                observed_missing_whole_frames = recovery.observed_missing_whole_frames,
-                                timed_out_frames = recovery.timed_out_frames, lost_frames = recovery.lost_frames,
-                                skipped_frames = recovery.skipped_frames, idr_requests = recovery.idr_requests,
-                                idr_missing_reference = recovery.idr_missing_reference,
-                                idr_unknown_dependencies = recovery.idr_unknown_dependencies,
-                                "UDP 恢复诊断（累计）");
-                        }
-                        previous_reassembly = stats;
+                    // A synchronous log sink can stall for hundreds of ms. Keep just
+                    // one owned snapshot in flight, never the socket or its locks.
+                    let stats = receiver.stats;
+                    if diagnostic_writer.as_ref().is_none_or(|task| task.is_finished()) {
+                        let streams = receiver.recovery_diagnostics();
+                        diagnostic_writer = Some(tokio::task::spawn_blocking(move || {
+                            tracing::info!(session_id = sid,
+                                lost_frames = stats.lost_frames.wrapping_sub(previous_reassembly.lost_frames),
+                                timed_out_frames = stats.timed_out_frames.wrapping_sub(previous_reassembly.timed_out_frames),
+                                late_fragments = stats.late_frags.wrapping_sub(previous_reassembly.late_frags),
+                                "QUIC 全局重组诊断（5 秒窗口）");
+                            for (route, recovery) in streams {
+                                tracing::info!(session_id = sid, stream_id = route.stream, generation = route.generation,
+                                    nack_requests = recovery.nack_requests, recovered_frames = recovery.recovered_frames,
+                                    observed_missing_fragments = recovery.observed_missing_fragments,
+                                    observed_missing_whole_frames = recovery.observed_missing_whole_frames,
+                                    timed_out_frames = recovery.timed_out_frames, lost_frames = recovery.lost_frames,
+                                    skipped_frames = recovery.skipped_frames, idr_requests = recovery.idr_requests,
+                                    idr_early_retries = recovery.idr_early_retries,
+                                    idr_missing_reference = recovery.idr_missing_reference,
+                                    idr_unknown_dependencies = recovery.idr_unknown_dependencies,
+                                    "QUIC 恢复诊断（累计）");
+                            }
+                        }));
                     }
-
+                    previous_reassembly = stats;
                     last_udp_diagnostic = now;
                 }
                 let rtt = recent_rtt.lock().unwrap().filter(|(at, _)| now.duration_since(*at) <= Duration::from_secs(4)).map(|(_, ms)| ms);
-                if let Some(receiver) = &mut receiver { receiver.set_rtt(rtt); }
-                if let Some(mut report) = feedback.report(now, receiver.as_ref().map_or(0, |r| r.stats.lost_frames), rtt) {
-                    if let Some(r)=receiver.as_mut(){report.fec=r.fec_reports(None);}
+                receiver.set_rtt(rtt);
+                if let Some(mut report) = feedback.report(now, receiver.stats.lost_frames, rtt) {
+                    report.fec=receiver.fec_reports(None);
                     if let Some(value)=fec_telemetry.update(sid,&report.fec){end.sink.emit_json("client://fec",value.to_string());}
                     // Telemetry cannot consume the reliable input/heartbeat reserve.
                     if control_tx.capacity() > 16 {
@@ -1107,59 +1073,44 @@ pub async fn connect_with(
                 {
                     let state=screen_state.lock().unwrap().clone();
                     let ids:Vec<_>=state.screens.iter().map(|s|s.stream_id).collect();
-                    if let Some(receiver)=receiver.as_mut(){receiver.retain_screens(&ids);}
+                    receiver.retain_screens(&ids);
                     windows.retain(|id,_|ids.contains(id));screen_last.retain(|id,_|ids.contains(id));
                     for screen in &state.screens {
-                        let lost=receiver.as_ref().map_or(0,|r|r.screen_lost(screen.stream_id));
+                        let lost=receiver.screen_lost(screen.stream_id);
                         if screen_generations.insert(screen.stream_id,screen.generation)!=Some(screen.generation){if let Some(window)=windows.get_mut(&screen.stream_id){window.reset_generation(now,lost);}screen_last.remove(&screen.stream_id);}
                         let window=windows.entry(screen.stream_id).or_insert_with(||feedback::ReceiveWindow::new(now,lost));
-                        if let Some(mut report)=window.report(now,lost,rtt){if let Some(r)=receiver.as_mut(){report.fec=r.fec_reports(Some(screen.stream_id));}
+                        let recovery = receiver.recovery_stats(screen.stream_id);
+                        window.observe_skipped(recovery.skipped_frames, recovery.skipped_bytes);
+                        if let Some(mut report)=window.report(now,lost,rtt){report.fec=receiver.fec_reports(Some(screen.stream_id));
                                 if let Some(value)=fec_telemetry.update(sid,&report.fec){end.sink.emit_json("client://fec",value.to_string());}let _=control_tx.try_send(vnt_proto::screen::wrap(screen.stream_id,screen.generation,ControlMessage::LinkFeedback(report)));}
                         if screen.available && !screen_last.contains_key(&screen.stream_id) && screen_requests.get(&screen.stream_id).is_none_or(|last|now.duration_since(*last)>=Duration::from_secs(1)) {
-                            screen_requests.insert(screen.stream_id,now);
-                            let _=control_tx.try_send(vnt_proto::screen::wrap(screen.stream_id,screen.generation,ControlMessage::RequestKeyframe));
+                            let request = vnt_proto::screen::wrap(screen.stream_id, screen.generation, ControlMessage::RequestKeyframe);
+                            if control_tx.try_send(request).is_ok() {
+                                screen_requests.insert(screen.stream_id, now);
+                            }
                         }
                     }
                 }
                 let current_generation = media_generation.load(Ordering::Acquire);
                 if current_generation != observed_generation {
                     observed_generation = current_generation;
-                    if transport == vnt_proto::Transport::Quic {
-                        if let Some(receiver) = receiver.as_mut() { receiver.set_session(sid); }
-                    }
-                    while tcp_video_rx.try_recv().is_ok() {}
-                    received_video = false;
-                }
-                if !received_video {
-                    if let Some(receiver) = receiver.as_mut() {
-                        let _ = receiver.send_bind(sid, &bind_token).await;
-                    }
+                    receiver.set_session(sid);
+                    screen_last.clear();
                 }
                 let frame = tokio::select! {
                     biased;
                     _ = end.cancel.cancelled() => break,
-                    result = tokio::time::timeout(Duration::from_millis(200), async {
-                        if let Some(receiver) = receiver.as_mut() {
-                            receiver.recv_screen_frame().await.map(|f| f.map(|(id,generation,f)| (id,generation,pb::VideoFrame { dependencies: f.dependencies, keyframe: f.keyframe, pts_ms: f.pts_ms, data: f.data },f.trace)))
-                        } else {
-                            Ok(tcp_video_rx.recv().await.map(|(id,generation,f): (u32,u32,pb::VideoFrame)| {
-                                let now = vnt_proto::transport::now_us();
-                                let trace = vnt_proto::timing::FrameTrace { cursor_embedded:f.dependencies.as_ref().is_none_or(|d|d.cursor_embedded),host:f.dependencies.as_ref().and_then(|d|d.timing),
-                                    first_received_us:now,assembled_us:now,clock:None, ..Default::default() };
-                                (id,generation,f,trace)
-                            }))
-                        }
-                    }) => result,
+                    result = tokio::time::timeout(Duration::from_millis(200), receiver.recv_screen_frame()) => result,
                 };
                 match frame {
-                    Ok(Ok(Some((stream_id,generation,f,mut trace)))) => {
+                    Ok(Ok(Some((stream_id, generation, f)))) => {
+                        let mut trace = f.trace;
                         if stream_id==0{continue;}
                         {
                             let valid=screen_state.lock().unwrap().screens.iter().any(|s|s.stream_id==stream_id && s.generation==generation && s.available);
                             if !valid{continue;}
                             let now=tokio::time::Instant::now();screen_last.insert(stream_id,now);
                             if let Some(window)=windows.get_mut(&stream_id){window.received(now,f.data.len());}
-                            received_video = true;
                             trace.clock = clock.lock().unwrap().estimate(vnt_proto::transport::now_us());
                             if cursor_modes.insert((stream_id,generation),trace.cursor_embedded)!=Some(trace.cursor_embedded){
                                 cursor_modes.retain(|(id,epoch),_|*id!=stream_id||*epoch==generation);
@@ -1193,9 +1144,6 @@ pub async fn connect_with(
             let mut reader = reader;
             let mut rtt_ms = 0;
             let mut clipboard_before_switch = false;
-            let mut source_audio_generation = 0;
-            let mut playback_generation = 0u32;
-            let mut reset_audio_generation = true;
             let mut previous_desktop_ready = true;
             let mut input_metrics=std::collections::HashMap::<(u32,u32),vnt_proto::timing::InputMetrics>::new();
             let reason = loop {
@@ -1240,13 +1188,10 @@ pub async fn connect_with(
                                 let json=serde_json::json!({"type":"cursor","streamId":packet.stream_id,"generation":packet.generation,"x":cursor.x,"y":cursor.y,"sourceWidth":cursor.source_width,"sourceHeight":cursor.source_height,"visible":cursor.visible,"shapeId":cursor.shape_id.to_string(),"shape":shape});
                                 let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
                             }
-                            ControlMessage::VideoFrame(frame)=>{
-                                if transport!=vnt_proto::Transport::Tcp {break "混合模式收到 TCP 视频".into();}
-                                if tcp_video_tx.send((packet.stream_id,packet.generation,frame)).await.is_err(){break "视频接收任务已结束".into();}
-                            }
+                            ControlMessage::VideoFrame(_) => break "控制流不能承载视频".into(),
                             ControlMessage::StreamReset(reset)=>{
                                 if !vnt_proto::validation::valid_stream_reset(&reset) || !params.accepts_format(reset.video_format){break "无效的屏幕流参数".into();}
-                                let json=serde_json::json!({"type":"streamInfo","streamId":packet.stream_id,"generation":packet.generation,"codec":vnt_proto::Codec::from_proto(reset.codec()).map(|c|c.as_str()).unwrap_or("h264"),"videoFormat":reset.video_format,"videoFormatReason":reset.video_format_reason,"epoch":reset.epoch,"hardware":screen.hardware,"width":reset.width,"height":reset.height,"fps":reset.fps,"decoderConfig":reset.decoder_config});
+                                let json=serde_json::json!({"type":"streamInfo","streamId":packet.stream_id,"generation":packet.generation,"codec":vnt_proto::Codec::from_proto(reset.codec()).map(|c|c.as_str()).unwrap_or("h264"),"videoFormat":reset.video_format,"videoFormatReason":reset.video_format_reason,"epoch":reset.epoch,"hardware":screen.hardware,"width":reset.width,"height":reset.height,"fps":reset.fps,"decoderConfig":reset.decoder_config,"videoCapabilities":reset.video_capabilities});
                                 screens::cache_stream(&stream_cache,packet.stream_id,json.clone());let _=bridge_tx.send(BridgeMsg::Text(json.to_string()));
                             }
                             ControlMessage::DesktopState(state)=>{
@@ -1276,7 +1221,7 @@ pub async fn connect_with(
                                     session_id: info.session_id, generation: state.generation, state_revision: state.state_revision, ..Default::default()
                                 })).await;
                             }
-                            if state.available && transport != vnt_proto::Transport::Tcp { media_generation.fetch_add(1, Ordering::AcqRel); }
+                            if state.available { media_generation.fetch_add(1, Ordering::AcqRel); }
                             control_available.store(state.available, Ordering::Release);
                             clipboard.control_changed(clipboard_key, state.available);
                         }
@@ -1284,7 +1229,6 @@ pub async fn connect_with(
                         if state.kind == 2 {
                             media_generation.fetch_add(1, Ordering::AcqRel);
                             if !state.available {
-                                reset_audio_generation = true;
                                 audio_state_tx.send_replace(pb::AudioState { reason: "音视频通道恢复中".into(), ..Default::default() });
                             }
                         }
@@ -1305,24 +1249,11 @@ pub async fn connect_with(
                     ControlMessage::VideoFrame(_) | ControlMessage::StreamReset(_) | ControlMessage::StatsReport(_) => {
                         break "收到未指定屏幕的视频消息".into();
                     }
-                    ControlMessage::AudioState(mut state) if audio_enabled => {
-                        if transport == vnt_proto::Transport::Tcp {
-                            if reset_audio_generation || source_audio_generation != state.generation {
-                                source_audio_generation = state.generation;
-                                playback_generation = playback_generation.wrapping_add(1).max(1);
-                                reset_audio_generation = false;
-                            }
-                            state.generation = playback_generation;
-                        }
+                    ControlMessage::AudioState(state) if audio_enabled => {
                         audio_state_tx.send_replace(state);
                         continue;
                     }
-                    ControlMessage::AudioFrame(mut frame) if audio_enabled && transport == vnt_proto::Transport::Tcp => {
-                        if reset_audio_generation || frame.generation != source_audio_generation { continue; }
-                        frame.generation = playback_generation;
-                        let _ = audio_tx.try_send(frame);
-                        continue;
-                    }
+                    ControlMessage::AudioFrame(_) => break "控制流不能承载音频".into(),
                     ControlMessage::ClockSync(p) if p.session_id == info.session_id => {
                         if let Some(estimate) = clock.lock().unwrap().observe(&p,vnt_proto::transport::now_us()) {
                             let _ = bridge_tx.send(BridgeMsg::Text(serde_json::json!({"type":"clockEstimate","estimate":estimate}).to_string()));
@@ -1433,17 +1364,8 @@ pub async fn send_input(tx: &mpsc::Sender<ControlMessage>, ev: InputArg) -> Resu
         .map_err(|_| "输入通道已关闭".to_string())
 }
 
-pub fn validate_fec(
-    enabled: bool,
-    transport: vnt_proto::Transport,
-    confirmed: u32,
-) -> Result<(), String> {
-    let expected = if enabled && transport != vnt_proto::Transport::Tcp {
-        vnt_net::fec::VERSION
-    } else {
-        0
-    };
-    if confirmed != expected {
+pub fn validate_fec(confirmed: u32) -> Result<(), String> {
+    if confirmed != vnt_net::fec::VERSION {
         return Err("对端返回无效的 FEC 协商结果".into());
     }
     Ok(())
@@ -1495,7 +1417,7 @@ pub fn validate_welcome(
     {
         return Err("服务端返回了无效的多屏参数".into());
     }
-    if vnt_proto::Transport::from_wire(welcome.transport)? != transport {
+    if transport != vnt_proto::Transport::Quic || welcome.transport != pb::Transport::Quic as i32 {
         return Err("服务端确认的通信协议与请求不一致".into());
     }
     if !matches!(
@@ -1505,9 +1427,7 @@ pub fn validate_welcome(
         return Err("服务端返回了无效的被控版本类型".into());
     }
     let codec = vnt_proto::Codec::from_proto(welcome.codec()).ok_or("未知编码")?;
-    if welcome.session_id == 0
-        || (transport != vnt_proto::Transport::Tcp && welcome.bind_token.len() != 16)
-    {
+    if welcome.session_id == 0 || welcome.bind_token.len() != 16 {
         return Err("服务端返回了无效的会话凭证".into());
     }
     if !codecs.iter().any(|offered| offered == codec.as_str()) {

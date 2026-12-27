@@ -3,6 +3,18 @@
 #include "cuda_input.hpp"
 namespace {
 void check(NVENCSTATUS result,const char *op){if(result!=NV_ENC_SUCCESS)throw std::runtime_error(std::string(op)+": "+std::to_string(result));}
+
+void set_color_description(NV_ENC_CONFIG_H264_VUI_PARAMETERS &vui, bool hdr) {
+    // The colour description is nested inside video_signal_type in the SPS.
+    vui.videoSignalTypePresentFlag = 1;
+    vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+    vui.videoFullRangeFlag = 0;
+    vui.colourDescriptionPresentFlag = 1;
+    vui.colourPrimaries = hdr ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020 : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    vui.transferCharacteristics = hdr ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084 : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    vui.colourMatrix = hdr ? NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL : NV_ENC_VUI_MATRIX_COEFFS_BT709;
+}
+
 struct Nv:Backend {
     HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api={};void *session=nullptr;
     NV_ENC_INITIALIZE_PARAMS init={};NV_ENC_CONFIG config={};
@@ -58,10 +70,25 @@ struct Nv:Backend {
             config.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;config.rcParams.averageBitRate=p.kbps*1000;config.rcParams.maxBitRate=p.kbps*1000;
             config.rcParams.vbvBufferSize=std::max(1u,p.kbps*1000/p.fps);config.rcParams.vbvInitialDelay=config.rcParams.vbvBufferSize;
             config.rcParams.enableLookahead=0;config.rcParams.zeroReorderDelay=1;config.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
-            if(codec==1){auto &c=config.encodeCodecConfig.h264Config;c.idrPeriod=p.gop;c.repeatSPSPPS=1;c.maxNumRefFrames=1;c.h264VUIParameters.colourDescriptionPresentFlag=1;c.h264VUIParameters.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;c.h264VUIParameters.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;c.h264VUIParameters.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;c.h264VUIParameters.videoFullRangeFlag=0;}
-            if(codec==2){auto &c=config.encodeCodecConfig.hevcConfig;c.idrPeriod=p.gop;c.repeatSPSPPS=1;c.maxNumRefFramesInDPB=1;c.hevcVUIParameters.colourDescriptionPresentFlag=1;c.hevcVUIParameters.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;c.hevcVUIParameters.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;c.hevcVUIParameters.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;c.hevcVUIParameters.videoFullRangeFlag=0;}
-            if(p.hdr){auto &v=config.encodeCodecConfig.hevcConfig.hevcVUIParameters;
-                v.colourPrimaries=static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(9);v.transferCharacteristics=static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(16);v.colourMatrix=static_cast<NV_ENC_VUI_MATRIX_COEFFS>(9);}
+            if(p.atlas_qp) {
+                config.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;
+                config.rcParams.constQP={p.atlas_qp,p.atlas_qp,p.atlas_qp};
+                config.rcParams.vbvBufferSize=config.rcParams.vbvInitialDelay=0;
+            }
+            if (codec == 1) {
+                auto &c = config.encodeCodecConfig.h264Config;
+                c.idrPeriod = p.gop;
+                c.repeatSPSPPS = 1;
+                c.maxNumRefFrames = 1;
+                set_color_description(c.h264VUIParameters, false);
+            }
+            if (codec == 2) {
+                auto &c = config.encodeCodecConfig.hevcConfig;
+                c.idrPeriod = p.gop;
+                c.repeatSPSPPS = 1;
+                c.maxNumRefFramesInDPB = 1;
+                set_color_description(c.hevcVUIParameters, p.hdr != 0);
+            }
             if(codec==3){auto &c=config.encodeCodecConfig.av1Config;c.idrPeriod=p.gop;c.repeatSeqHdr=1;c.colorPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;c.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;c.matrixCoefficients=NV_ENC_VUI_MATRIX_COEFFS_BT709;c.colorRange=0;}
             init.encodeWidth=init.darWidth=p.width;init.encodeHeight=init.darHeight=p.height;init.maxEncodeWidth=p.width;init.maxEncodeHeight=p.height;
             init.frameRateNum=p.fps;init.frameRateDen=1;init.enablePTD=1;init.enableEncodeAsync=0;init.encodeConfig=&config;

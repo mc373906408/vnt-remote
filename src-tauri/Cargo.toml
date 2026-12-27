@@ -57,6 +57,15 @@ env_logger = "0.11"
 socket2 = "0.6"
 tokio = { workspace = true, features = ["test-util"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+vnt-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 vnt-macos = { path = "../crates/vnt-macos" }
 gpui_platform_apple = { version = "=0.3.0", features = ["runtime_shaders"] }

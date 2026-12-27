@@ -5,8 +5,6 @@ const device = {
   name: 'PC',
   addr: '127.0.0.1:29875',
   password: 'pw',
-  transport: 'tcp',
-  fecEnabled: false,
   protocol: 'auto',
   fps: 30,
   bitrateKbps: 8000,
@@ -25,15 +23,44 @@ describe('device storage', () => {
     expect(parseDevices(null)).toEqual([]);
     expect(parseDevices(encode(device))).toEqual([device]);
   });
+  it('keeps the selected VNT device but removes legacy network settings', () => {
+    const target = { ...device, addr: '123456', serverNodeId: 'node-1' };
+    expect(parseDevices(encode({ ...target, transport: 'vnt', fecEnabled: false }))).toEqual([
+      target,
+    ]);
+  });
+  it('strips legacy network settings while preserving current device preferences', () => {
+    const target = {
+      ...device,
+      addr: '123456',
+      serverNodeId: 'node-1',
+      hdr: true,
+      chromaSampling: '444' as const,
+    };
+    const parsed = parseDevices(encode({ ...target, transport: 'hybrid', fecEnabled: true }));
+    expect(parsed).toEqual([target]);
+    let raw: string | null = null;
+    writeDevices(
+      {
+        setItem: (_key, value) => {
+          raw = value;
+        },
+      },
+      parsed,
+    );
+    expect(raw).not.toContain('transport');
+    expect(raw).not.toContain('fecEnabled');
+    expect(parseDevices(raw)).toEqual([target]);
+  });
   it('rejects malformed records and missing preferences', () => {
     for (const raw of ['{}', '{', JSON.stringify({ formatVersion: 2, devices: [] })])
       expect(() => parseDevices(raw)).toThrow();
-    for (const key of ['colorDepth', 'fecEnabled', 'showWallpaper', 'audioPlaybackDevice']) {
+    for (const key of ['colorDepth', 'showWallpaper', 'audioPlaybackDevice']) {
       const incomplete: Record<string, unknown> = { ...device };
       delete incomplete[key];
       expect(() => parseDevices(encode(incomplete))).toThrow();
     }
-    expect(() => parseDevices(encode({ ...device, fps: 120 }))).toThrow();
+    expect(() => parseDevices(encode({ ...device, fps: 121 }))).toThrow();
   });
 });
 
@@ -88,11 +115,11 @@ it.each(['192.168.1.10:', 'example.com:', 'host:65536', 'https://example.com'])(
   },
 );
 it('preserves overlay connection IDs', () => {
-  const saved = { ...device, addr: '123456', transport: 'vnt', serverNodeId: 'node-1' };
+  const saved = { ...device, addr: '123456', serverNodeId: 'node-1' };
   expect(parseDevices(encode(saved))).toEqual([saved]);
 });
 
-it.each([90, 144])('preserves %s fps and independent chroma/HDR device preferences', (fps) => {
+it.each([90, 120, 144])('preserves %s fps and independent chroma/HDR device preferences', (fps) => {
   for (const chromaSampling of ['420', '444'])
     for (const hdr of [false, true]) {
       const saved = { ...device, fps, chromaSampling, hdr };

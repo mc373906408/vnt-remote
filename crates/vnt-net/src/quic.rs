@@ -1,16 +1,15 @@
 //! Password-pinned direct QUIC. This endpoint never uses the VNT overlay.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     fmt,
     future::Future,
-    io::{self, IoSliceMut},
+    io,
     net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -34,6 +33,10 @@ const DEFAULT_PASSWORD: &str = "vnt-desk/direct-quic/passwordless/v1";
 const SALT: &[u8] = b"vnt-desk/direct-quic/tls-key/v1";
 const NAME: &str = "vnt-direct.invalid";
 const HANDSHAKE: Duration = Duration::from_secs(8);
+const SOCKET_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+// An explicit service shutdown ends the logical session. A transport loss or
+// a transient connection replacement still uses normal session recovery.
+const HOST_STOPPED: u32 = 1;
 
 fn err(error: impl fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
@@ -71,7 +74,7 @@ fn identity(password: &str) -> io::Result<(rcgen::KeyPair, Vec<u8>)> {
 
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
-    config.datagram_receive_buffer_size(Some(16 * 1024 * 1024));
+    config.datagram_receive_buffer_size(Some(SOCKET_BUFFER_BYTES));
     config.datagram_send_buffer_size(64 * 1024);
     config.max_concurrent_bidi_streams(16u32.into());
     config.max_concurrent_uni_streams(0u32.into());
@@ -81,7 +84,6 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 
 pub type Password = Arc<dyn Fn() -> io::Result<String> + Send + Sync>;
-pub type ValidateBind = Arc<dyn Fn(u32, &[u8], SocketAddr) -> bool + Send + Sync>;
 
 fn server_config(password: &str) -> io::Result<quinn::ServerConfig> {
     let (key, _) = identity(password)?;
@@ -218,8 +220,13 @@ impl Media {
         })
     }
     pub(crate) fn replace(&self, other: &Self) {
-        self.connection
-            .send_replace(other.connection.borrow().clone());
+        // A new control stream can reuse this QUIC connection. In that case
+        // taking a watch write lock while borrowing the same sender deadlocks.
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let connection = other.connection.borrow().clone();
+        self.connection.send_replace(connection);
     }
     pub fn packet_limit(&self) -> usize {
         self.connection
@@ -349,6 +356,12 @@ struct Client {
     dialing: tokio::sync::Mutex<()>,
 }
 impl Peer {
+    pub(crate) fn host_stopped(&self) -> bool {
+        matches!(self.0.media.connection.borrow().close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code == quinn::VarInt::from_u32(HOST_STOPPED))
+    }
+
     pub async fn open_stream(&self) -> io::Result<BoxStream> {
         let _guard = self.0.dialing.lock().await;
         let old = self.0.media.connection.borrow().clone();
@@ -378,6 +391,29 @@ async fn dial(endpoint: &Endpoint, address: SocketAddr) -> io::Result<Connection
     }
     Ok(connection)
 }
+
+fn configure_receive_buffer(socket: &socket2::Socket) {
+    // Quinn's DATAGRAM queue only covers packets already drained from the OS.
+    // A single desktop keyframe can exceed the Windows default socket buffer.
+    if let Err(error) = socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES) {
+        log::warn!("direct QUIC receive buffer: {error}");
+    }
+}
+
+fn client_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
+    if local.is_ipv6() {
+        // Match Endpoint::client's best-effort dual-stack behavior.
+        if let Err(error) = socket.set_only_v6(false) {
+            log::debug!("direct QUIC dual stack unavailable: {error}");
+        }
+    }
+    socket.bind(&local.into())?;
+    configure_receive_buffer(&socket);
+    Ok(socket.into())
+}
+
 pub async fn connect(
     address: SocketAddr,
     password: String,
@@ -390,7 +426,13 @@ pub async fn connect(
     } else {
         "[::]:0"
     };
-    let mut endpoint = Endpoint::client(local.parse().unwrap())?;
+    let socket = client_socket(local.parse().unwrap())?;
+    let mut endpoint = Endpoint::new(
+        Default::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(config);
     let connection = dial(&endpoint, address).await?;
     let media = Media::new(connection, endpoint.local_addr()?, address);
@@ -402,134 +444,6 @@ pub async fn connect(
     }));
     let channel = crate::session::connect_with(Dialer::Quic(peer)).await?;
     Ok((channel, Datagram::Quic(media)))
-}
-
-/// Native UDP compatibility side of the single physical socket.
-pub struct SharedUdp {
-    socket: Arc<dyn AsyncUdpSocket>,
-    packets: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
-}
-impl SharedUdp {
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
-    }
-    pub async fn send(&self, packet: &[u8], target: SocketAddr) -> io::Result<usize> {
-        let mut poller = self.socket.clone().create_io_poller();
-        let transmit = quinn::udp::Transmit {
-            destination: target,
-            ecn: None,
-            contents: packet,
-            segment_size: None,
-            src_ip: None,
-        };
-        loop {
-            match self.socket.try_send(&transmit) {
-                Ok(()) => return Ok(packet.len()),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (packet, peer) = self
-            .packets
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| err("UDP listener closed"))?;
-        if packet.len() > buffer.len() {
-            return Err(err("UDP buffer too small"));
-        }
-        buffer[..packet.len()].copy_from_slice(&packet);
-        Ok((packet.len(), peer))
-    }
-}
-
-struct DemuxState {
-    buffer: Vec<u8>,
-    pending: VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>,
-}
-struct DemuxSocket {
-    socket: Arc<dyn AsyncUdpSocket>,
-    state: Mutex<DemuxState>,
-    native: mpsc::Sender<(Vec<u8>, SocketAddr)>,
-    validate: ValidateBind,
-}
-impl fmt::Debug for DemuxSocket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DirectQuicDemux")
-    }
-}
-impl AsyncUdpSocket for DemuxSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.socket.clone().create_io_poller()
-    }
-    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
-        self.socket.try_send(transmit)
-    }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
-    }
-    fn max_transmit_segments(&self) -> usize {
-        self.socket.max_transmit_segments()
-    }
-    fn may_fragment(&self) -> bool {
-        self.socket.may_fragment()
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let mut state = self.state.lock().unwrap();
-        for _ in 0..64 {
-            if let Some((packet, metadata)) = state.pending.pop_front() {
-                if packet.len() > bufs[0].len() {
-                    return Poll::Ready(Err(err("QUIC receive buffer too small")));
-                }
-                bufs[0][..packet.len()].copy_from_slice(&packet);
-                meta[0] = metadata;
-                return Poll::Ready(Ok(1));
-            }
-            let mut metadata = [quinn::udp::RecvMeta::default()];
-            let mut buffer = [IoSliceMut::new(&mut state.buffer)];
-            match self.socket.poll_recv(cx, &mut buffer, &mut metadata) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => continue,
-                Poll::Ready(Ok(_)) => {}
-            }
-            let metadata = metadata[0];
-            // Split GRO batches before classification, preserving per-packet metadata.
-            let stride = metadata.stride.max(1);
-            for offset in (0..metadata.len).step_by(stride) {
-                let packet = state.buffer[offset..(offset + stride).min(metadata.len)].to_vec();
-                let native = vnt_proto::control::decode_udp_bind_frame(&packet)
-                    .is_some_and(|(id, token)| (self.validate)(id, &token, metadata.addr))
-                    || vnt_proto::input::datagram_identity(&packet)
-                        .is_some_and(|(id, token)| (self.validate)(id, token, metadata.addr));
-                if native {
-                    let _ = self.native.try_send((packet, metadata.addr));
-                } else {
-                    let len = packet.len();
-                    state.pending.push_back((
-                        packet,
-                        quinn::udp::RecvMeta {
-                            len,
-                            stride: len,
-                            ..metadata
-                        },
-                    ));
-                }
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
 }
 
 pub struct Accepted {
@@ -575,61 +489,40 @@ impl Listener {
         socket: tokio::net::UdpSocket,
         initial: String,
         password: Password,
-        validate: ValidateBind,
-    ) -> io::Result<(Self, Datagram)> {
+    ) -> io::Result<Self> {
         let value = initial.clone();
         let config = Arc::new(
             tokio::task::spawn_blocking(move || server_config(&value))
                 .await
                 .map_err(err)??,
         );
-        for result in [
-            socket2::SockRef::from(&socket).set_send_buffer_size(16 * 1024 * 1024),
-            socket2::SockRef::from(&socket).set_recv_buffer_size(16 * 1024 * 1024),
-        ] {
-            if let Err(error) = result {
-                log::warn!("direct UDP socket buffer: {error}");
-            }
+        let sock = socket2::SockRef::from(&socket);
+        configure_receive_buffer(&sock);
+        if let Err(error) = sock.set_send_buffer_size(SOCKET_BUFFER_BYTES) {
+            log::warn!("direct QUIC send buffer: {error}");
         }
         let raw = socket.into_std()?;
         let socket = quinn::TokioRuntime.wrap_udp_socket(raw)?;
-        let (native, packets) = mpsc::channel(128);
-        let shared = Datagram::Shared(SharedUdp {
-            socket: socket.clone(),
-            packets: tokio::sync::Mutex::new(packets),
-        });
-        let demux = Arc::new(DemuxSocket {
-            socket,
-            native,
-            validate,
-            state: Mutex::new(DemuxState {
-                buffer: vec![0; 65536],
-                pending: VecDeque::new(),
-            }),
-        });
         let drivers = TaskTracker::new();
         let endpoint = Endpoint::new_with_abstract_socket(
             Default::default(),
             Some((*config).clone()),
-            demux,
+            socket,
             Arc::new(ListenerRuntime(drivers.clone())),
         )?;
         let cancel = CancellationToken::new();
         let (sender, accepted) = mpsc::channel(16);
-        Ok((
-            Self {
-                endpoint,
-                drivers,
-                password,
-                cached: Arc::new(tokio::sync::Mutex::new((initial, config))),
-                sessions: SessionListener::scoped(cancel.clone()),
-                tasks: Default::default(),
-                sender,
-                accepted,
-                cancel,
-            },
-            shared,
-        ))
+        Ok(Self {
+            endpoint,
+            drivers,
+            password,
+            cached: Arc::new(tokio::sync::Mutex::new((initial, config))),
+            sessions: SessionListener::scoped(cancel.clone()),
+            tasks: Default::default(),
+            sender,
+            accepted,
+            cancel,
+        })
     }
 
     /// The spawned drivers own the UDP socket until their futures are dropped.
@@ -654,7 +547,7 @@ impl Listener {
                     let cancel = self.cancel.clone();
                     let local = self.endpoint.local_addr().ok()?;
                     self.tasks.spawn(async move {
-                        // Keep accept cancellation-safe when the host selects TCP or shutdown.
+                        // Keep accept cancellation-safe when the host selects a VNT connection or shutdown.
                         // Disk reads and the KDF run off the async executor and are serialized.
                         let mut cache = cached.lock().await;
                         let configured = match tokio::task::spawn_blocking(move || password()).await {
@@ -708,7 +601,7 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.endpoint.close(0u32.into(), b"host stopped");
+        self.endpoint.close(HOST_STOPPED.into(), b"host stopped");
         self.tasks.abort_all();
     }
 }

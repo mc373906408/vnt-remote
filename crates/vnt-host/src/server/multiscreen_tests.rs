@@ -74,10 +74,10 @@ async fn native_full_display_and_region_stream_concurrently() {
     )
     .await
     .unwrap();
-    let (mut client, welcome) =
-        connect(host.port, &saved.password, vnt_proto::Transport::Tcp).await;
+    let (mut client, welcome, mut receiver) = connect(host.port, &saved.password, 16).await;
+    let feedback = feedback_task(&client, &mut receiver);
     assert_eq!(welcome.screens.len(), 2);
-    collect_tcp(&mut client, &[1, 2]).await;
+    collect(&mut receiver, &[1, 2]).await;
     client
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
             action: 0,
@@ -97,7 +97,7 @@ async fn native_full_display_and_region_stream_concurrently() {
     })
     .await
     .unwrap();
-    collect_tcp(&mut client, &[1, 2]).await;
+    collect(&mut receiver, &[1, 2]).await;
     client
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
             action: 1,
@@ -118,55 +118,33 @@ async fn native_full_display_and_region_stream_concurrently() {
     })
     .await
     .unwrap();
-    collect_tcp(&mut client, &[2]).await;
+    collect(&mut receiver, &[2]).await;
     host.stop().await;
+    feedback.abort();
 }
 
 async fn connect(
     port: u16,
     password: &str,
-    transport: vnt_proto::Transport,
-) -> (vnt_net::session::SessionChannel, pb::Welcome) {
-    connect_fec(port, password, transport, false).await
-}
-
-async fn connect_fec(
-    port: u16,
-    password: &str,
-    transport: vnt_proto::Transport,
-    fec: bool,
-) -> (vnt_net::session::SessionChannel, pb::Welcome) {
-    let (client, welcome, _) = connect_media(port, password, transport, fec).await;
-    (client, welcome)
-}
-async fn connect_media(
-    port: u16,
-    password: &str,
-    transport: vnt_proto::Transport,
-    fec: bool,
+    depth: u32,
 ) -> (
     vnt_net::session::SessionChannel,
     pb::Welcome,
-    Option<UdpSocket>,
+    vnt_net::udp::UdpVideoReceiver,
 ) {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let (mut client, media) = if transport == vnt_proto::Transport::Quic {
-        let (client, media) = vnt_net::quic::connect(address, password.to_string())
-            .await
-            .unwrap();
-        (client, Some(media))
-    } else {
-        (vnt_net::session::connect(address).await.unwrap(), None)
-    };
+    let (mut client, media) = vnt_net::quic::connect(address, password.to_owned())
+        .await
+        .unwrap();
     client
         .send(&ControlMessage::Hello(pb::Hello {
             system: vnt_proto::system::local() as i32,
             desktop_effects: Some(Default::default()),
-            color_depth: if fec { 15 } else { 16 },
+            color_depth: depth,
             capabilities: vnt_proto::platform_capabilities(),
-            fec_version: u32::from(fec),
+            fec_version: vnt_net::fec::VERSION,
             proto_ver: vnt_proto::PROTO_VER,
-            transport: transport.to_proto() as i32,
+            transport: vnt_proto::Transport::Quic.to_proto() as i32,
             codecs: vec![pb::Codec::H264 as i32],
             fps: 15,
             bitrate_kbps: 2000,
@@ -180,46 +158,27 @@ async fn connect_media(
         ControlMessage::Welcome(w) => w,
         other => panic!("{other:?}"),
     };
-    assert_eq!(welcome.color_depth, if fec { 15 } else { 16 });
-    (client, welcome, media)
+    assert_eq!(welcome.color_depth, depth);
+    assert_eq!(welcome.fec_version, vnt_net::fec::VERSION);
+    let mut receiver = vnt_net::udp::UdpVideoReceiver::from_socket(media, address).unwrap();
+    receiver.set_session(welcome.session_id);
+    receiver.set_fec(true);
+    (client, welcome, receiver)
 }
 
-async fn collect_tcp(client: &mut vnt_net::session::SessionChannel, expected: &[u32]) {
+async fn collect(receiver: &mut vnt_net::udp::UdpVideoReceiver, expected: &[u32]) {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut seen = HashSet::new();
         while !expected.iter().all(|id| seen.contains(id)) {
-            match client.recv().await.unwrap().expect("session ended") {
-                ControlMessage::ScreenPacket(packet)
-                    if vnt_proto::screen::is_video(&ControlMessage::ScreenPacket(
-                        packet.clone(),
-                    )) =>
-                {
-                    seen.insert(packet.stream_id);
-                }
-                ControlMessage::SessionEnd(end) => panic!("{}", end.reason),
-                _ => {}
-            }
+            let (id, _, _) = receiver.recv_screen_frame().await.unwrap().unwrap();
+            seen.insert(id);
         }
     })
     .await
     .expect("all screens must transmit without selecting them");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multiscreen_streams_unviewed_targets_and_closes_only_one_session_subscription() {
-    exercise(vnt_proto::Transport::Tcp, false).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multiscreen_hybrid_keeps_independent_streams_and_closure() {
-    exercise(vnt_proto::Transport::Hybrid, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multiscreen_fec_protects_video_and_audio_and_preserves_other_connections() {
-    exercise(vnt_proto::Transport::Hybrid, true).await;
-}
-
-async fn exercise(transport: vnt_proto::Transport, fec: bool) {
+async fn exercise(depth: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     let saved = AppConfig {
@@ -269,56 +228,33 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
     )
     .await
     .unwrap();
-    let (mut first, welcome, media) =
-        connect_media(host.port, &saved.password, transport, fec).await;
-    assert_eq!(welcome.fec_version, u32::from(fec));
+    let (mut first, welcome, mut receiver) = connect(host.port, &saved.password, depth).await;
     assert_eq!(welcome.screens.len(), 2);
     assert_eq!(
         (welcome.screens[1].width, welcome.screens[1].height),
         (320, 240)
     );
-    let (mut second, _) = connect(host.port, &saved.password, vnt_proto::Transport::Tcp).await;
-    collect_tcp(&mut second, &[1, 2]).await;
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(64);
-    let mut feedback = None;
-    let mut receiver = if transport != vnt_proto::Transport::Tcp {
-        let address = SocketAddr::from(([127, 0, 0, 1], host.port));
-        let mut receiver = if let Some(media) = media {
-            vnt_net::udp::UdpVideoReceiver::from_socket(media, address).unwrap()
-        } else {
-            vnt_net::udp::UdpVideoReceiver::bind(address).await.unwrap()
-        };
-        receiver.set_session(welcome.session_id);
-        receiver.set_fec(fec);
-        receiver.set_audio_sender(audio_tx);
-        feedback = Some(feedback_task(&first, &mut receiver));
-        receiver
-            .send_bind(welcome.session_id, &welcome.bind_token)
-            .await
-            .unwrap();
-        Some(receiver)
-    } else {
-        None
-    };
-    if let Some(receiver) = receiver.as_mut() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut seen = HashSet::new();
-            while seen.len() < 2 {
-                let (id, _, _) = receiver.recv_screen_frame().await.unwrap().unwrap();
-                seen.insert(id);
+    receiver.set_audio_sender(audio_tx);
+    let feedback = feedback_task(&first, &mut receiver);
+    let (second, _, mut other) = connect(host.port, &saved.password, 16).await;
+    let other_feedback = feedback_task(&second, &mut other);
+    // Both QUIC clients need recovery from the first datagram. Waiting for
+    // one before draining the other can discard its initial reference frame.
+    tokio::join!(
+        collect(&mut receiver, &[1, 2]),
+        collect(&mut other, &[1, 2])
+    );
+    let sample = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                Some(frame)=audio_rx.recv()=>break frame.timestamp_samples,
+                result=receiver.recv_screen_frame()=>{result.unwrap();}
             }
-        })
-        .await
-        .unwrap();
-    } else {
-        collect_tcp(&mut first, &[1, 2]).await;
-    }
-    if fec {
-        assert!(
-            audio_rx.try_recv().is_ok(),
-            "FEC audio must share the UDP socket without entering video reassembly"
-        );
-    }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         portable.captures.lock().unwrap().len(),
         1,
@@ -345,7 +281,7 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
     .unwrap();
     assert_eq!(state.active_stream_id, 2);
     assert_eq!(state.screens[0].stream_id, 2);
-    collect_tcp(&mut second, &[1, 2]).await;
+    collect(&mut other, &[1, 2]).await;
     first
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
             action: 1,
@@ -369,22 +305,19 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
     })
     .await
     .unwrap();
-    if transport == vnt_proto::Transport::Tcp {
-        let sample = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Some(ControlMessage::AudioFrame(frame)) = first.recv().await.unwrap() {
-                    break frame.timestamp_samples;
-                }
+    portable.capture_available.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                Some(frame)=audio_rx.recv()=>if frame.timestamp_samples >= sample+9600 {break},
+                result=receiver.recv_screen_frame()=>{result.unwrap();}
             }
-        })
-        .await
-        .unwrap();
-        portable.capture_available.store(false, Ordering::Release);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        tokio::time::timeout(Duration::from_secs(3),async{loop{if let Some(ControlMessage::AudioFrame(frame))=first.recv().await.unwrap(){if frame.timestamp_samples>=sample+9600{break;}}}}).await.expect("closing the control owner's video must preserve audio even when its capture becomes unavailable");
-        portable.capture_available.store(true, Ordering::Release);
-    }
-    if let Some(receiver) = receiver.as_mut() {
+        }
+    })
+    .await
+    .expect("closing the control owner's video must preserve audio");
+    portable.capture_available.store(true, Ordering::Release);
+    {
         // Packets already in flight before the close acknowledgment can arrive;
         // drain them before proving that no new packets for stream one are sent.
         let until = tokio::time::Instant::now() + Duration::from_millis(300);
@@ -401,26 +334,14 @@ async fn exercise(transport: vnt_proto::Transport, fec: bool) {
                     .unwrap();
             assert_eq!(id, 2);
         }
-    } else {
-        collect_tcp(&mut first, &[2]).await;
     }
     host.stop().await;
-    if let Some(task) = feedback {
-        task.abort();
-    }
+    feedback.abort();
+    other_feedback.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn background_throttle_tcp_preserves_other_screens_and_sessions_and_restores() {
-    exercise_background_throttle(vnt_proto::Transport::Tcp).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn background_throttle_hybrid_preserves_other_screens_and_sessions_and_restores() {
-    exercise_background_throttle(vnt_proto::Transport::Hybrid).await;
-}
-
-async fn exercise_background_throttle(transport: vnt_proto::Transport) {
+async fn background_throttle_quic_preserves_other_screens_and_sessions_and_restores() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.json");
     let saved = AppConfig {
@@ -472,32 +393,10 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
     )
     .await
     .unwrap();
-    let (first, welcome) = connect(host.port, &saved.password, transport).await;
-    let mut feedback = None;
-    let mut receiver = if transport != vnt_proto::Transport::Tcp {
-        let mut rx =
-            vnt_net::udp::UdpVideoReceiver::bind(SocketAddr::from(([127, 0, 0, 1], host.port)))
-                .await
-                .unwrap();
-        rx.set_session(welcome.session_id);
-        feedback = Some(feedback_task(&first, &mut rx));
-        rx.send_bind(welcome.session_id, &welcome.bind_token)
-            .await
-            .unwrap();
-        Some(rx)
-    } else {
-        None
-    };
-    let udp_task = tokio::spawn(async move {
-        if let Some(receiver) = receiver.as_mut() {
-            loop {
-                if receiver.recv_screen_frame().await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    let (second, _) = connect(host.port, &saved.password, vnt_proto::Transport::Tcp).await;
+    let (first, _, mut receiver) = connect(host.port, &saved.password, 16).await;
+    let feedback = feedback_task(&first, &mut receiver);
+    let udp_task = tokio::spawn(async move { while receiver.recv_screen_frame().await.is_ok() {} });
+    let (second, _, _) = connect(host.port, &saved.password, 16).await;
     let (mut read, mut write) = first.into_split();
     let (mut other_read, mut other_write) = second.into_split();
     let (stats_tx, mut stats_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -628,16 +527,14 @@ async fn exercise_background_throttle(transport: vnt_proto::Transport) {
     first_task.abort();
     second_task.abort();
     udp_task.abort();
-    if let Some(task) = feedback {
-        task.abort();
-    }
+    feedback.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quic_streams_all_screens_and_audio() {
-    exercise(vnt_proto::Transport::Quic, false).await;
+async fn quic_streams_all_screens_and_audio_16_bit() {
+    exercise(16).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quic_streams_all_screens_and_audio_with_fec() {
-    exercise(vnt_proto::Transport::Quic, true).await;
+async fn quic_streams_all_screens_and_audio_15_bit() {
+    exercise(15).await;
 }

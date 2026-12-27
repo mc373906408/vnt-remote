@@ -1,0 +1,12 @@
+[package]
+name = "vnt-regions"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+description = "UHR2/UHR3 region update planning and wire format for vnt-remote"
+
+[dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+
+[target.'cfg(windows)'.dependencies]
+rayon = "1.12"

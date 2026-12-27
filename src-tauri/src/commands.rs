@@ -439,6 +439,23 @@ pub async fn server_status(
 }
 
 #[tauri::command]
+pub async fn desktop_update_idle(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if !cfg!(windows) || !crate::config::INSTALLED {
+        return Ok(false);
+    }
+    // Include connecting windows opened by the agent as well as the UI.
+    let status = host_status(&app, &state).await?;
+    Ok(status.installed
+        && status.error.is_none()
+        && matches!(status.state.as_str(), "running" | "stopped")
+        && status.sessions.is_empty()
+        && state.client.lock().unwrap().is_empty())
+}
+
+#[tauri::command]
 pub async fn desktop_update_handoff(app: tauri::AppHandle, preparing: bool) -> Result<(), String> {
     #[cfg(not(windows))]
     let _ = (app, preparing);
@@ -567,7 +584,7 @@ pub(crate) async fn connect_control(
         biased;
         _ = cancel.cancelled() => Err("连接已取消".to_string()),
         result = async {
-            let prepared = if params.transport == vnt_proto::Transport::Vnt {
+            let prepared = if params.server_node_id.is_some() {
                 let node = params.server_node_id.clone().ok_or("请选择服务端在线设备")?;
                 let config_id = params.server_config_id.clone().ok_or("请选择设备所属的服务端配置")?;
                 let target = vnt_host::link::LinkTarget { config_id, network_code: params.server_network_code.clone(), node };
@@ -585,7 +602,9 @@ pub(crate) async fn connect_control(
                 };
                 params.host = prepared.peer.ip().to_string(); params.port = prepared.peer.port();
                 Some(prepared)
-            } else { None };
+            } else {
+                None
+            };
             crate::client::connect_with_media(sink, params, clipboard, prepared, Some(media)).await
         } => result,
     };

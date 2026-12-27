@@ -80,6 +80,51 @@ pub const MAX_MEMORY: usize = 32 * 1024 * 1024;
 pub const MAX_PENDING: usize = 16;
 pub const POLL: Duration = Duration::from_millis(2);
 
+/// One earlier retry after a quiet period, still at most two requests (or
+/// responses on the host) in any half-open second. A burst of repeated
+/// requests must not turn the entire stream into keyframes.
+#[derive(Default)]
+pub struct IdrPacer {
+    previous: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl IdrPacer {
+    const EARLIEST: Duration = Duration::from_millis(150);
+    const REGULAR: Duration = Duration::from_millis(500);
+
+    pub fn due(&self, now: Instant, allow_retry: bool) -> bool {
+        let spacing = if allow_retry {
+            Self::EARLIEST
+        } else {
+            Self::REGULAR
+        };
+        self.due_after(now, spacing)
+    }
+
+    fn due_after(&self, now: Instant, retry_after: Duration) -> bool {
+        let Some(last) = self.last else {
+            return true;
+        };
+        let window = Duration::from_secs(1);
+        if self
+            .previous
+            .is_some_and(|t| now.saturating_duration_since(t) < window)
+        {
+            return false;
+        }
+        let quiet = self
+            .previous
+            .is_none_or(|t| last.saturating_duration_since(t) >= window);
+        let interval = if quiet { retry_after } else { Self::REGULAR };
+        now.saturating_duration_since(last) >= interval
+    }
+
+    pub fn record(&mut self, now: Instant) {
+        self.previous = self.last.replace(now);
+    }
+}
+
 /// Namespace encoder-local epochs across Broker worker restarts. Reference IDs
 /// stay encoder-local; only the epoch changes when a producer is replaced.
 #[derive(Default)]
@@ -119,6 +164,12 @@ pub fn valid_dependencies(d: &pb::VideoDependencies) -> bool {
     d.epoch != 0
         && d.timing.as_ref().is_none_or(crate::timing::valid)
         && d.frame_id != 0
+        && (!d.region
+            || (!d.independent
+                && !d.unknown
+                && d.base_frame_id != 0
+                && d.frame_id.checked_sub(1) == Some(d.base_frame_id)
+                && d.references == [d.base_frame_id]))
         && d.references.len() <= MAX_REFERENCES
         && !(d.independent && (d.unknown || !d.references.is_empty()))
         && d.references.iter().all(|&r| r != 0 && r < d.frame_id)
@@ -181,8 +232,11 @@ pub struct Stats {
     pub timed_out_frames: u64,
     pub lost_frames: u64,
     pub skipped_frames: u64,
+    /// Complete payloads suppressed because their references were missing.
+    pub skipped_bytes: u64,
     pub late_fragments: u64,
     pub idr_requests: u64,
+    pub idr_early_retries: u64,
     pub idr_missing_reference: u64,
     pub idr_unknown_dependencies: u64,
 }
@@ -251,7 +305,9 @@ struct Stream {
     history_overflow: bool,
     pending: BTreeMap<u64, Pending>,
     broken: Option<BreakReason>,
-    last_idr: Option<Instant>,
+    idr: IdrPacer,
+    last_skipped: Option<Instant>,
+    reset_expired: bool,
     stats: Stats,
 }
 impl Stream {
@@ -265,10 +321,29 @@ impl Stream {
             history_overflow: false,
             pending: BTreeMap::new(),
             broken: None,
-            last_idr: None,
+            idr: IdrPacer::default(),
+            last_skipped: None,
+            reset_expired: false,
             stats: Stats::default(),
         }
     }
+
+    fn retry_after(&self, now: Instant, rtt: Option<u32>) -> Duration {
+        // A known reset missed its deadline. Otherwise allow a round trip,
+        // another for jitter, and a frame repair window before asking again.
+        if self.reset_expired {
+            return IdrPacer::EARLIEST;
+        }
+        if let (Some(ms), Some(skipped)) = (rtt, self.last_skipped) {
+            let wait = budget(rtt);
+            if now.saturating_duration_since(skipped) <= wait {
+                return (Duration::from_millis(2 * u64::from(ms)) + wait)
+                    .clamp(IdrPacer::EARLIEST, IdrPacer::REGULAR);
+            }
+        }
+        IdrPacer::REGULAR
+    }
+
     fn fail(&mut self, id: u64) {
         self.retired = self.retired.max(id);
         if self.failed.len() < 4096 {
@@ -314,6 +389,30 @@ impl Receiver {
     }
     pub fn pop(&mut self) -> Option<(Route, ReassembledFrame)> {
         self.ready.pop_front()
+    }
+
+    /// An original from a retired FEC group may only fill an existing hole.
+    /// The normal push path still validates the fragment and enforces expiry.
+    pub fn needs_fragment(
+        &self,
+        route: Route,
+        meta: &pb::VideoDependencies,
+        index: u16,
+        now: Instant,
+    ) -> bool {
+        let Some(frame) = self
+            .streams
+            .get(&route)
+            .and_then(|stream| stream.pending.get(&meta.frame_id))
+        else {
+            return false;
+        };
+        frame.meta.as_ref() == Some(meta)
+            && frame.deadline.is_none_or(|end| now < end)
+            && frame
+                .fragments
+                .get(index as usize)
+                .is_some_and(Option::is_none)
     }
 
     pub fn frame_end(&mut self, marker: FrameEnd, now: Instant) {
@@ -386,6 +485,7 @@ impl Receiver {
             || (route.stream == 0) != (route.generation == 0)
             || h.frag_count == 0
             || h.frag_idx >= h.frag_count
+            || (meta.region && h.is_keyframe())
             || (meta.independent && !h.is_keyframe())
         {
             return;
@@ -416,9 +516,11 @@ impl Receiver {
         }
         if meta.epoch > s.epoch {
             self.ready.retain(|(ready_route, _)| *ready_route != route);
-            let stats = s.stats;
-            *s = Stream::new(meta.epoch);
-            s.stats = stats;
+            *s = Stream {
+                stats: s.stats,
+                idr: std::mem::take(&mut s.idr),
+                ..Stream::new(meta.epoch)
+            };
         }
         let id = meta.frame_id;
         if id <= s.retired {
@@ -602,6 +704,9 @@ impl Receiver {
                     if p.deadline.is_none_or(|deadline| now < deadline) {
                         break;
                     }
+                    if s.broken.is_some() && p.meta.as_ref().is_some_and(|d| d.independent) {
+                        s.reset_expired = true;
+                    }
                     s.pending.remove(&id);
                     s.stats.timed_out_frames += 1;
                     s.fail(id);
@@ -632,7 +737,9 @@ impl Receiver {
                 };
                 if let Some(reason) = reason {
                     s.broken = Some(reason);
+                    s.last_skipped = Some(p.last_progress);
                     s.stats.skipped_frames += 1;
+                    s.stats.skipped_bytes += p.bytes as u64;
                     s.fail(id);
                     // The transport delivered this frame intact. Keep decoder
                     // suppression separate from the network-loss feedback.
@@ -644,7 +751,9 @@ impl Receiver {
                     s.failed.clear();
                     s.history_overflow = false;
                     s.broken = None;
-                    s.last_idr = None;
+                    // A usable reset repairs references, not the per-screen quota.
+                    s.last_skipped = None;
+                    s.reset_expired = false;
                 }
                 if p.repaired {
                     s.stats.recovered_frames += 1;
@@ -656,6 +765,9 @@ impl Receiver {
                     *route,
                     ReassembledFrame {
                         trace: crate::timing::FrameTrace {
+                            epoch: d.epoch,
+                            frame_id: d.frame_id,
+                            region_base: d.region.then_some(d.base_frame_id),
                             cursor_embedded: d.cursor_embedded,
                             host: d.timing,
                             first_received_us: p.first_received_us,
@@ -733,25 +845,47 @@ impl Receiver {
         out
     }
     pub fn idrs(&mut self, now: Instant) -> Vec<(Route, BreakReason)> {
+        let mut requests = Vec::new();
+        self.try_send_idrs(now, |route, reason| {
+            requests.push((route, reason));
+            true
+        });
+        requests
+    }
+
+    /// Charge the screen only when its request enters the control queue.
+    pub fn try_send_idrs(
+        &mut self,
+        now: Instant,
+        mut send: impl FnMut(Route, BreakReason) -> bool,
+    ) {
         self.advance(now);
-        self.streams
-            .iter_mut()
-            .filter_map(|(r, s)| {
-                let reason = s.broken?;
-                if s.last_idr.is_some_and(|last| {
-                    now.saturating_duration_since(last) < Duration::from_millis(500)
-                }) {
-                    return None;
-                }
-                s.last_idr = Some(now);
-                s.stats.idr_requests += 1;
-                match reason {
-                    BreakReason::MissingReference => s.stats.idr_missing_reference += 1,
-                    BreakReason::UnknownDependencies => s.stats.idr_unknown_dependencies += 1,
-                }
-                Some((*r, reason))
-            })
-            .collect()
+        for (&route, s) in &mut self.streams {
+            let Some(reason) = s.broken else { continue };
+            if s.pending
+                .values()
+                .any(|p| p.meta.as_ref().is_some_and(|d| d.independent))
+            {
+                continue;
+            }
+            if !s.idr.due_after(now, s.retry_after(now, self.rtt)) || !send(route, reason) {
+                continue;
+            }
+            if s.idr
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < IdrPacer::REGULAR)
+            {
+                s.stats.idr_early_retries += 1;
+            }
+            s.idr.record(now);
+            s.last_skipped = None;
+            s.reset_expired = false;
+            s.stats.idr_requests += 1;
+            match reason {
+                BreakReason::MissingReference => s.stats.idr_missing_reference += 1,
+                BreakReason::UnknownDependencies => s.stats.idr_unknown_dependencies += 1,
+            }
+        }
     }
 }
 
@@ -760,6 +894,8 @@ mod tests {
     use super::*;
     fn meta(id: u64, refs: &[u64]) -> pb::VideoDependencies {
         pb::VideoDependencies {
+            region: false,
+            base_frame_id: 0,
             cursor_embedded: false,
             timing: None,
             epoch: 1,
@@ -790,6 +926,25 @@ mod tests {
         fragment(&mut r, 1, &[], 0, 1, now);
         assert!(r.pop().is_some());
         r
+    }
+
+    fn reset_fragment(r: &mut Receiver, id: u64, index: u16, now: Instant) {
+        let mut reset = meta(id, &[]);
+        reset.independent = true;
+        r.push(
+            Route::default(),
+            FragHeader {
+                session_id: 7,
+                frame_seq: id as u16,
+                frag_idx: index,
+                frag_count: 2,
+                flags: 1,
+                pts_ms: id as u32,
+            },
+            reset,
+            &[1; 16],
+            now,
+        );
     }
     #[test]
     fn mapped_format_epochs_follow_configuration_and_reject_old_producers() {
@@ -947,6 +1102,97 @@ mod tests {
         assert_eq!(r.stats(0).lost_frames, 1);
         assert!(r.idrs(t + Duration::from_secs(1)).is_empty());
     }
+    #[test]
+    fn missing_reset_on_a_short_path_gets_one_early_retry() {
+        let t = Instant::now();
+        let mut r = started(t);
+        r.set_rtt(Some(4));
+        fragment(&mut r, 3, &[2], 0, 1, t);
+        let first = t + Duration::from_millis(30);
+        assert_eq!(r.idrs(first).len(), 1);
+        assert_eq!(r.stats(0).lost_frames, 1);
+        assert_eq!(r.stats(0).skipped_frames, 1);
+        assert_eq!(r.stats(0).skipped_bytes, 16);
+        assert!(r.pop().is_none());
+        assert!(r.idrs(first + Duration::from_millis(150)).is_empty());
+        fragment(&mut r, 4, &[3], 0, 1, first + Duration::from_millis(151));
+        assert_eq!(r.idrs(first + Duration::from_millis(151)).len(), 1);
+        fragment(&mut r, 5, &[4], 0, 1, first + Duration::from_millis(250));
+        assert!(r.idrs(first + Duration::from_millis(999)).is_empty());
+        assert_eq!(r.idrs(first + Duration::from_secs(1)).len(), 1);
+        assert!(r.idrs(first + Duration::from_millis(1499)).is_empty());
+        assert_eq!(r.idrs(first + Duration::from_millis(1500)).len(), 1);
+    }
+
+    #[test]
+    fn relay_retry_tracks_rtt_while_undecodable_frames_keep_arriving() {
+        for (rtt, expected_ms) in [
+            (50, 150),
+            (51, 152),
+            (60, 170),
+            (100, 250),
+            (188, 426),
+            (390, 500),
+            (u32::MAX, 500),
+        ] {
+            let t = Instant::now();
+            let mut r = started(t);
+            r.set_rtt(Some(rtt));
+            fragment(&mut r, 3, &[2], 0, 1, t);
+            let first = t + Duration::from_millis(50);
+            assert_eq!(r.idrs(first).len(), 1);
+            let retry = first + Duration::from_millis(expected_ms);
+            let before = retry - Duration::from_millis(1);
+            fragment(&mut r, 4, &[3], 0, 1, before);
+            assert!(r.idrs(before).is_empty(), "RTT {rtt}");
+            assert_eq!(r.idrs(retry).len(), 1, "RTT {rtt}");
+            assert!(r.idrs(first + Duration::from_millis(999)).is_empty());
+            assert_eq!(r.stats(0).idr_requests, 2);
+            assert_eq!(r.stats(0).idr_early_retries, u64::from(expected_ms < 500));
+        }
+    }
+
+    #[test]
+    fn old_skips_and_a_reset_in_progress_do_not_trigger_retries() {
+        let t = Instant::now();
+        let mut r = started(t);
+        r.set_rtt(Some(4));
+        fragment(&mut r, 3, &[2], 0, 1, t);
+        let first = t + Duration::from_millis(20);
+        assert_eq!(r.idrs(first).len(), 1);
+        fragment(&mut r, 4, &[3], 0, 1, first + Duration::from_millis(10));
+        assert!(r.idrs(first + Duration::from_millis(150)).is_empty());
+        reset_fragment(&mut r, 5, 0, first + Duration::from_millis(490));
+        assert!(r.idrs(first + Duration::from_millis(500)).is_empty());
+        reset_fragment(&mut r, 5, 1, first + Duration::from_millis(505));
+        assert_eq!(r.pop().unwrap().1.frame_seq, 5);
+        assert!(r.idrs(first + Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn expired_reset_gets_one_fast_retry_and_success_does_not_refill_quota() {
+        let t = Instant::now();
+        let mut r = started(t);
+        r.set_rtt(Some(100));
+        fragment(&mut r, 3, &[2], 0, 1, t);
+        let first = t + Duration::from_millis(50);
+        assert_eq!(r.idrs(first).len(), 1);
+        let arrival = first + Duration::from_millis(120);
+        reset_fragment(&mut r, 4, 0, arrival);
+        r.frame_end(end(4, 2), arrival);
+        assert!(r.idrs(first + Duration::from_millis(169)).is_empty());
+        assert_eq!(r.idrs(first + Duration::from_millis(170)).len(), 1);
+        assert_eq!(r.stats(0).idr_early_retries, 1);
+        let restored = first + Duration::from_millis(300);
+        reset_fragment(&mut r, 5, 0, restored);
+        reset_fragment(&mut r, 5, 1, restored);
+        assert_eq!(r.pop().unwrap().1.frame_seq, 5);
+        fragment(&mut r, 7, &[6], 0, 1, restored);
+        assert!(r.idrs(first + Duration::from_millis(350)).is_empty());
+        assert!(r.idrs(first + Duration::from_millis(999)).is_empty());
+        assert_eq!(r.idrs(first + Duration::from_secs(1)).len(), 1);
+    }
+
     #[test]
     fn broken_chain_is_gated_retried_and_reset_is_used_before_requesting_idr() {
         let t = Instant::now();
