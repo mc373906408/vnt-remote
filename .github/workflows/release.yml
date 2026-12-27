@@ -47,7 +47,7 @@ jobs:
             # A separate distribution repository can create its own tag on RELEASE_TARGET.
             if [[ "${RELEASE_REPOSITORY,,}" == "${GITHUB_REPOSITORY,,}" ]]; then options+=(--verify-tag); fi
             if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then options+=(--prerelease --latest=false); fi
-            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装版。macOS 14+ Apple Silicon 提供 DMG 安装版。Windows 与 macOS 应用内均可检查、下载和安装更新。Windows 安装包和 macOS 更新归档用于应用内更新。主控与被控端请一同升级到本版本。'
+            gh release create "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --target "$RELEASE_TARGET" --draft "${options[@]}" --title "VNT Remote $RELEASE_TAG" --notes 'Windows x64 提供 Inno Setup 安装包，macOS 14+ Apple Silicon 提供 DMG，Ubuntu 24.04 x64 提供 DEB。三端均提供 C SDK 和 C++ 示例。Windows 与 macOS 可在应用内检查并安装签名更新，Ubuntu 使用 DEB 更新。'
           fi
           echo "release_id=$(gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" --json databaseId --jq '.databaseId')" >> "$GITHUB_OUTPUT"
   windows:

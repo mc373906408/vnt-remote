@@ -14,6 +14,8 @@ native_quic_region_delivery 在 VNT_DIAGNOSTIC_ACCEPT=1080p 下要求 1920×1080
 
 ## Verification
 
+2026-12-28 在 Ubuntu 24.04 解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52177268932)。Xvfb 发送 1920×1080，Weston 的 XWayland 窗口接收，使用 RTX 4070、NVENC、NVDEC、wgpu 和 QUIC 回环。H.264 与 HEVC 各测 60 秒，均提交 3600 个独立采集时间戳，分别为 59.998 与 60.000 fps。两组各有 59 个 RTT 样本，最大值按整毫秒记录为 0。全窗采集至提交 P95/P99 分别为 11.052/11.663 和 10.494/11.145 ms，最近 600 张分别为 11.085/11.624 和 10.649/11.132 ms。停顿和逐帧记录丢弃均为零。4K HEVC 单独测 YUV 取帧，60 秒交付 2807 张，46.783 fps。原始统计在本机 `target/verify030-resume/ci521772-rtx4070.json`。跨机 RTT 由双机测试核对。
+
 2026-12-28，Linux 虚拟桌面经 QUIC 直连 Windows 隐藏窗口，RTX 4070 NVENC 编码、D3D11VA 解码。两次 1080p 稳态各测 60 秒。按采集时间去重并校正时钟偏移，H.264 提交 3583 张，59.717 fps，最高 RTT 2 ms，P95/P99 为 11.827/19.389 ms，停顿 1 次。HEVC 提交 3591 张，59.850 fps，最高 RTT 0 ms，P95/P99 为 11.119/17.397 ms，停顿 0 次。两组流水线最近 600 个样本的 P95/P99 分别为 9.240/10.281 ms 和 10.993/14.938 ms，逐帧记录无丢弃。统计与逐帧记录位于本地 `target/verify030-resume/lin-win-*-60-*`。两组数据覆盖提交返回，物理显示延迟仍需单独测量。
 
 原生窗口预热 3 秒，随后在 60 秒内对成功 Present 的非零 `capture_start_us` 去重。每次测试同时校验独立画面的采集至 Present 返回耗时、流水线 `captureToSubmit` 两组分位，各需至少 100 个样本，P95 ≤ 50 ms、P99 ≤ 80 ms。

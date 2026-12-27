@@ -28,6 +28,10 @@ VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和�
 
 ## Testing
 
+[C++ 示例](../../../../sdk/example.cpp)在首帧直接按有符号步长读取各平面，对比同一租约的紧密副本。只检查副本长度会漏过色度行偏移或行尾填充错误。NV12 和 P010 的 UV 平面交错，I420 的 U、V 分离，奇数尺寸的色度宽高分别向上取整。Ubuntu 24.04 用 5×3 的六种格式分别检查带填充的正、负步长，修改每组副本最后一个可见字节，12 组都能识别差异。示例在校验或复制出错时也要释放帧，避免后续断开返回忙。
+
+从 [Checks 52177268932](https://github.com/mc373906408/vnt-remote/actions/runs/52177268932) 解压两端 SDK。Windows 主控通过 QUIC 收到 Linux 的 1280×720 NV12，X11 测试窗口收到 (320, 180) 处的移动、按下、释放和键码 38 的按下与释放。反向连接收到 Windows 的 1920×1080 I420，测试窗口在 (360, 230) 收到按下、释放和左 Shift 的完整按键，位置误差 0 像素。双方交还帧后持有数都是零。Windows 0.2.0 被控与上述 Ubuntu SDK 另测 H.264 和 HEVC，反向 D3D11VA 收到 149 张独立画面。记录在本机 `target/verify030-resume/ci521772-input.json`、`ci521772-020-host.json` 与 `ci521772-020-view/result.json`。
+
 Windows UHD 630（驱动 31.0.101.2140）的探针通过 HEVC Main10，强制 4:4:4 硬解未通过。用解压后的 0.3.0 SDK 请求 HEVC、HDR 与 4:4:4，允许硬解时协商到 HDR 4:2:0，D3D11VA 回读 1920×1080 P010，每帧 6220800 字节。关闭硬解时协商到 SDR 4:2:0，FFmpeg 输出 I420，每帧 3110400 字节。两轮结束均无未释放帧，见本地 `target/verify030-resume/windows-format-fallback.json`。
 
 用 `Frame::output_pixels` 检查 SDK 与合成窗口消费的同一张图。矩阵测试将 4:4:4 梯度帧分别按 BT.601、BT.709、BT.2020 的有限和全范围采样，比较逐平面换算与 BGRA 读回。HDR 测试检查 PQ、原色、矩阵、位对齐和亮度带顺序。区域测试比较补丁内、移动后和原样保留的像素，防止窗口能显示但 SDK 只收到补丁或前一帧。

@@ -17,7 +17,7 @@ cmake --build build --config Release
 { "host": "192.168.1.20", "port": 29875, "password": "", "codecs": ["h264", "hevc"] }
 ```
 
-- `frames` 获取默认 YUV 帧并演示逐平面复制。`bgra` 请求 BGRA 8 位输出。
+- `frames` 获取默认 YUV 帧，`bgra` 请求 BGRA 8 位输出。两种模式都会用 [verify_planes](example.cpp) 直接读取首帧的各个平面，按有符号步长逐行核对 `vnt_frame_read` 的紧密副本。后续帧仅复制可见像素。宿主直接上传纹理时可以在释放前使用各平面的指针与步长。
 - `view` 演示绑定 HWND、CAMetalLayer 或 Xlib 窗口，并在窗口所属线程调用尺寸更新和呈现。SDK 的 `VNT_WAYLAND` 可绑定宿主的 `wl_display` 和 `wl_surface`。
 - `host` 启动被控。参数包括 `port`、`password`、`monitorIndex`、`allowControl`、`clipboard`、`audio` 和 `hardwareEncode`。在 Wayland 中先完成系统共享授权。
 

@@ -2,6 +2,7 @@
 #[path = "support/quic_peer.rs"]
 mod quic_peer;
 use std::{sync::Arc, time::Duration};
+use vnt_client::bridge::BridgeMsg;
 use vnt_net::udp::UdpVideoReceiver;
 use vnt_proto::{control::ControlMessage, pb, Transport};
 use vnt_remote_lib::{server, NoopEventSink};
@@ -100,7 +101,9 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
         let mut ping_seen = false;
         loop {
             tokio::select! {
-                _=&mut stop_rx=>break,
+                // The audio notification and heartbeat run on different tasks.
+                // Keep serving the stream until we have answered a real Ping.
+                _ = &mut stop_rx, if ping_seen => break,
                 _=interval.tick()=>{
                     seq += 1;
                     let message = ControlMessage::VideoFrame(pb::VideoFrame {
@@ -114,14 +117,14 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
                     };
                     video.send_screen_frame(&accepted.media, accepted.peer, 42, seq, &packet, 8000).await.unwrap();
                 }
-                message=reader.recv()=>{
-                    if let Some(ControlMessage::Ping(ping))=message.unwrap() {
-                        ping_seen=true;writer.send(&ControlMessage::Pong(pb::Pong {timestamp_ms:ping.timestamp_ms})).await.unwrap();
+                message = reader.recv() => {
+                    if let ControlMessage::Ping(ping) = message.unwrap().expect("controller disconnected") {
+                        writer.send(&ControlMessage::Pong(pb::Pong { timestamp_ms: ping.timestamp_ms })).await.unwrap();
+                        ping_seen = true;
                     }
                 }
             }
         }
-        assert!(ping_seen, "audio failure blocked reliable control messages");
         writer
             .send(&ControlMessage::SessionEnd(pb::SessionEnd {
                 reason: "audio test finished".into(),
@@ -170,7 +173,8 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
     .await
     .unwrap();
     assert!(info.audio_enabled && info.view_only);
-    tokio::time::timeout(Duration::from_secs(4), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    tokio::time::timeout_at(deadline, async {
         loop {
             let observed = {
                 let events = events.0.lock().unwrap();
@@ -187,8 +191,21 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
     })
     .await
     .expect("capture failure was not reported independently of desktop status");
+    // Subscribe after the failure so an earlier frame cannot satisfy the check.
+    let mut media = client.bridge.sender.subscribe();
+    tokio::time::timeout_at(deadline, async {
+        while !matches!(
+            media.recv().await.unwrap(),
+            BridgeMsg::Video { stream_id: 1, .. }
+        ) {}
+    })
+    .await
+    .expect("audio failure blocked video");
     stop_tx.send(()).unwrap();
-    server.await.unwrap();
+    tokio::time::timeout_at(deadline, server)
+        .await
+        .expect("audio failure blocked reliable control messages")
+        .unwrap();
     client.disconnect();
 }
 
