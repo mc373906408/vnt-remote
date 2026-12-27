@@ -246,6 +246,7 @@ struct Worker {
     closing: bool,
     background: bool,
     full_chroma_disabled: bool,
+    cursor: Option<pb::CursorUpdate>,
     retry: tokio::time::Instant,
     rect: Option<Rect>,
     opening: Option<tokio::task::JoinHandle<Result<Backend, String>>>,
@@ -284,6 +285,7 @@ impl Worker {
             closing: false,
             background: false,
             full_chroma_disabled: false,
+            cursor: None,
             rect: None,
             opening: None,
             last_media_activity: tokio::time::Instant::now(),
@@ -295,6 +297,7 @@ impl Worker {
     }
 
     fn stop_backend(&mut self) {
+        self.cursor = None;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -309,6 +312,44 @@ impl Worker {
         self.outgoing = None;
         self.video_tx = None;
     }
+
+    fn remember_cursor(&mut self, update: &pb::CursorUpdate) {
+        let mut latest = update.clone();
+        if latest.shape.is_none() {
+            latest.shape = self
+                .cursor
+                .take()
+                .filter(|old| old.shape_id == latest.shape_id)
+                .and_then(|old| old.shape);
+        }
+        self.cursor = Some(latest);
+    }
+
+    fn reset_stream(&mut self, reset: &pb::StreamReset) -> Option<Msg> {
+        let info = &mut self.target.info;
+        if info.video_format != 0 && reset.video_format == 0 {
+            self.full_chroma_disabled = true;
+        }
+        info.width = reset.width;
+        info.height = reset.height;
+        info.fps = reset.fps;
+        info.codec = reset.codec;
+        info.video_format = reset.video_format;
+        info.video_format_reason
+            .clone_from(&reset.video_format_reason);
+        info.epoch = reset.epoch;
+        info.generation = info.generation.wrapping_add(1).max(1);
+
+        // Cursor updates can overtake the reset on the backend's control lane.
+        // The new generation needs the full shape even for a stationary pointer.
+        let cursor = self.cursor.as_ref()?;
+        Some(screen::wrap(
+            info.stream_id,
+            info.generation,
+            Msg::CursorUpdate(cursor.clone()),
+        ))
+    }
+
     fn send(&self, msg: Msg) {
         if let Some(tx) = &self.outgoing {
             if tx.try_send(msg).is_err() {
@@ -893,10 +934,18 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         w.last_media_activity=tokio::time::Instant::now();
                         if stats.applied_bitrate_kbps>0{w.send_bitrate.store(stats.applied_bitrate_kbps,Ordering::Release);}
                     }
-                    if let Msg::StreamReset(reset)=&msg {if w.target.info.video_format!=0 && reset.video_format==0 {w.full_chroma_disabled=true;}w.target.info.width=reset.width;w.target.info.height=reset.height;w.target.info.fps=reset.fps;w.target.info.codec=reset.codec;w.target.info.video_format=reset.video_format;w.target.info.video_format_reason=reset.video_format_reason.clone();w.target.info.epoch=reset.epoch;w.target.info.generation=w.target.info.generation.wrapping_add(1).max(1);}
+                    if let Msg::CursorUpdate(update) = &msg {
+                        if !w.target.info.available {continue;}
+                        w.remember_cursor(update);
+                    }
+                    let reset_cursor = match &msg {
+                        Msg::StreamReset(reset) => w.reset_stream(reset),
+                        _ => None,
+                    };
                     let route_changed = changes_screen_route(&msg);
                     if let Msg::DesktopState(status) = &msg {
                         if route_changed {
+                            w.cursor = None;
                             w.target.info.available = status.ready;
                             w.target.info.reason.clone_from(&status.reason);
                             if status.ready {
@@ -924,6 +973,9 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         if route_changed {
                             revision += 1;
                             writer.send_owned(state(&workers,active,revision)).await.map_err(|e|e.to_string())?;
+                            if let Some(cursor) = reset_cursor {
+                                writer.send_owned(cursor).await.map_err(|e|e.to_string())?;
+                            }
                         }
                     }
                 } else if let Msg::SessionEnd(end)=msg {
@@ -981,6 +1033,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
 }
 
 fn finish_close(workers: &mut [Worker], i: usize, active: &mut u32, revision: &mut u64) {
+    workers[i].cursor = None;
     workers[i].open = false;
     workers[i].closing = false;
     if *active == workers[i].target.info.stream_id {
@@ -1066,6 +1119,55 @@ mod tests {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);
         let config = AppConfig::initial(std::slice::from_ref(&monitor));
         Worker::new(targets(&config, &[monitor]).unwrap().remove(0), 8000)
+    }
+
+    #[test]
+    fn stream_reset_replays_the_current_pointer_and_shape_only_from_this_backend() {
+        let mut worker = test_worker();
+        let mut cursor = pb::CursorUpdate {
+            source_width: 800,
+            source_height: 600,
+            visible: true,
+            shape_id: 7,
+            shape: Some(pb::CursorShape {
+                id: 7,
+                width: 2,
+                height: 1,
+                hotspot_x: 1,
+                rgba: vec![255; 8],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        worker.remember_cursor(&cursor);
+        let shape = cursor.shape.take();
+        cursor.x = 370;
+        cursor.y = 299;
+        worker.remember_cursor(&cursor);
+
+        let reset = pb::StreamReset {
+            width: 400,
+            height: 300,
+            ..Default::default()
+        };
+        let Msg::ScreenPacket(packet) = worker.reset_stream(&reset).unwrap() else {
+            panic!("expected a screen packet");
+        };
+        assert_eq!((packet.stream_id, packet.generation), (1, 2));
+        let Some(Msg::CursorUpdate(replayed)) = screen::unwrap(&packet) else {
+            panic!("expected a cursor");
+        };
+        let mut expected = cursor.clone();
+        expected.shape = shape;
+        assert_eq!(replayed, expected);
+
+        cursor.visible = false;
+        cursor.shape_id = 0;
+        worker.remember_cursor(&cursor);
+        let hidden = worker.reset_stream(&reset).unwrap();
+        assert_eq!(screen::inner(&hidden), Some(Msg::CursorUpdate(cursor)));
+        worker.stop_backend();
+        assert!(worker.reset_stream(&reset).is_none());
     }
 
     #[tokio::test]
