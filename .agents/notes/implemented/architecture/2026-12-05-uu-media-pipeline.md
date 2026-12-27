@@ -70,7 +70,7 @@ QSV 的 H.264 CBR 输出在原生层复制前裁剪 Annex B 最后一段连续�
 
 Android 的 MediaCodec 错误按 renderer revision 隔离：Surface 销毁或替换后，旧实例返回的错误必须在状态锁内确认归属，过期结果不修改新代次的队列、失败标记或停滞次数。当前代次的真实错误继续按原规则恢复，不能在每次队列恢复重建时清零计数，否则连续三次停滞的回退失效。`abandoned_surface_error_cannot_fail_the_replacement_or_spend_its_retry` 回归覆盖旧错误隔离与当前错误恢复。
 
-Android 保留 3 帧、16 MiB、100 ms 的压缩队列上限。模拟器连续缩放时，两次“解码输入积压”后均创建了新 MediaCodec，主机在这段时间只发送过初始配置。队列的重置次数与 renderer revision 独立。积压只使旧参考链失效。解码线程丢弃待提交帧，清理时间戳并在锁外对用过的同步解码器调用 `AMediaCodec_flush`。首个输出或格式通知前刷新时，需在新关键帧之前重新提交配置数据。[Android MediaCodec 刷新约束](https://developer.android.com/reference/android/media/MediaCodec#flush())
+Android 保留 3 帧、16 MiB、100 ms 的压缩队列上限。模拟器连续缩放时，两次“解码输入积压”后均创建了新 MediaCodec，主机在这段时间只发送过初始配置。队列的重置次数与 renderer revision 独立。积压只使旧参考链失效。解码线程丢弃待提交帧，清理时间戳并在锁外对用过的同步解码器调用 `AMediaCodec_flush`。首个输出或格式通知前刷新时，需在新关键帧之前重新提交配置数据。[Android MediaCodec 刷新约束](https://developer.android.com/reference/android/media/MediaCodec#flush%28%29)
 
 队首过期时保留后续新鲜关键帧及其依赖帧。没有可用起点时，前台有效窗口按既有 500 ms 间隔请求关键帧，收到当前流、当前代次的关键帧后停止。实际取不到输入缓冲才开始计算解码器停滞时间。Surface、屏幕或流配置变化仍按 renderer revision 重建。`input_overflow_requests_a_keyframe_without_replacing_the_codec` 检查队列溢出、迟到的旧关键帧以及恢复后解码器代次。
 
