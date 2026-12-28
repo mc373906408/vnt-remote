@@ -11,8 +11,8 @@ on:
       macos_runner:
         description: macOS runner for arm64 (Intel cross-compiles only)
         type: choice
-        default: macos-15
-        options: [macos-15, macos-26, macos-15-intel]
+        default: macos-26
+        options: [macos-26, macos-15, macos-15-intel]
 jobs:
   checks:
     if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'windows'
@@ -133,7 +133,7 @@ jobs:
 
   macos:
     if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:

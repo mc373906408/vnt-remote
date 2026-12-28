@@ -8,7 +8,9 @@ Status: implemented
 
 ## Decision
 
-Checks 同时监听 `pull_request` 和 `workflow_dispatch`。PR 覆盖 Windows、macOS 与 Linux。手动入口可指定分支，按 `platform` 选择单个平台或全部。Apple Silicon 默认用 `macos-15`，手动运行也可指定 `macos_runner=macos-26`。两个镜像都检查 arm64，按 macOS 14 部署目标构建，并验证解包后的 SDK、签名和 C++ 示例版本。
+Checks 同时监听 `pull_request` 和 `workflow_dispatch`。PR 覆盖 Windows、macOS 与 Linux。手动入口可指定分支，按 `platform` 选择单个平台或全部。Apple Silicon 默认用 `macos-26`，手动检查也可指定 `macos_runner=macos-15`。两个镜像都检查 arm64，按 macOS 14 部署目标构建，并验证解包后的 SDK、签名和 C++ 示例版本。
+
+[Release](../../../../.github/workflows/release.yml) 与 PR 默认使用同一版 Apple Silicon 镜像。旧标签的任务重跑时仍会使用原工作流。需更换镜像时，手动选择包含新工作流的分支，`tag` 填原有的版本标签。所有构建步骤从该标签检出源码。核验时分别记录工作流提交、标签对应的提交和实际运行器，重新核对草稿中的安装包、SDK 和[更新签名](2026-12-22-signed-in-app-updates.md)。
 
 手动指定 `macos_runner=macos-15-intel` 时，在 Intel Mac 上运行原生会话测试，交叉编译 Apple Silicon 应用、依赖和 SDK。每个库和示例均须通过架构与代码签名检查，示例还须链接包内的动态库。Intel 机器无法运行这些 ARM64 目标文件，Rust 测试和示例加载版本的验收留给 ARM64 运行器。[macOS 打包](2026-12-09-macos-dmg.md)
 
@@ -33,6 +35,8 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 - 每次 push 自动检查：省去手动启动，但完整原生依赖编译和双平台构建会在每次推送时运行；当前按需验证使用手动入口，已有 PR 自动检查继续有效。
 
 ## Testing
+
+2026-12-28，[PR 检查](https://github.com/vnt-dev/vnt-remote/actions/runs/52283950796/job/161690702445)和[标签发布](https://github.com/vnt-dev/vnt-remote/actions/runs/52280961047/job/161681035812)的 `macos-15` 作业均在等待 15 分钟后取消。两者都没有运行器名称或执行步骤，GitHub 注释显示 ARM64 容量不足。相同 PR 提交的[手动检查](https://github.com/mc373906408/vnt-remote/actions/runs/52284113269/job/161691264522)在 `macos-26` 获得机器并进入编译。运行器分配与测试结果分开核对。
 
 手动执行后核对 `event`、`headSha`、运行器标签和所选平台的实际步骤。Windows 的[原位升级](2026-12-22-signed-in-app-updates.md)只在手动任务的干净托管环境执行。Linux 用打包后的 SDK 运行 X11 集成用例。macOS 的 [Checks 52162208555](https://github.com/mc373906408/vnt-remote/actions/runs/52162208555) 在 15 分钟内未获分配，运行器注释记录了 ARM64 容量不足。
 

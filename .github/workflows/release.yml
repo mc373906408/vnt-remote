@@ -117,7 +117,7 @@ jobs:
 
   macos:
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
