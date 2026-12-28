@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import console from 'node:console';
 import {
   copyFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -39,10 +38,6 @@ export function stageInnoPayload({ root, version }) {
   }
 
   stageVideoLicenses(join(runtimeDirectory, 'licenses'), join(stageDirectory, 'licenses'));
-  cpSync(resolve(root, 'desktop/licenses'), join(stageDirectory, 'licenses'), {
-    recursive: true,
-    force: true,
-  });
 
   for (const [source, name] of [
     ['crates/vnt-regions/LICENSE', 'uulan-LICENSE.txt'],

@@ -3,7 +3,6 @@ import console from 'node:console';
 import {
   copyFileSync,
   existsSync,
-  cpSync,
   writeFileSync,
   mkdirSync,
   mkdtempSync,
@@ -88,7 +87,6 @@ export function buildMacosApp(debug = false) {
   const libraries = stageVideoRuntime(resolve(app, 'Contents/Frameworks'), {
     licensesDestination: licenses,
   });
-  cpSync('desktop/licenses', licenses, { recursive: true });
   copyFileSync('vendor/vnt-core/LICENSE', join(licenses, 'vnt-core-LICENSE.txt'));
   copyFileSync('crates/vnt-regions/LICENSE', join(licenses, 'uulan-LICENSE.txt'));
   copyFileSync('vendor/opus/COPYING', join(licenses, 'opus-COPYING.txt'));

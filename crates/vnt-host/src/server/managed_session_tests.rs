@@ -852,7 +852,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     let mut original = portable_connect(host.port, &saved.password).await;
     assert!(
         matches!(original.next().await.unwrap(), Some(ControlMessage::Welcome(w))
-        if !w.view_only && w.audio_enabled && !w.hardware)
+        if !w.view_only && w.audio_enabled && w.hardware == cfg!(target_os = "macos"))
     );
     // Wait for the original session's clipboard registration and desktop readiness.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -871,7 +871,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     let mut restricted = portable_connect(host.port, &saved.password).await;
     assert!(
         matches!(restricted.next().await.unwrap(), Some(ControlMessage::Welcome(w))
-        if w.view_only && !w.audio_enabled && !w.hardware)
+        if w.view_only && !w.audio_enabled && w.hardware == cfg!(target_os = "macos"))
     );
     original
         .send(&ControlMessage::ClipboardText(pb::ClipboardText {
@@ -1481,6 +1481,7 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             4 => hello.system = 0,
             5 => hello.system = 999,
             6 => hello.encoder_mode = 999,
+            _ if cfg!(target_os = "macos") => hello.encoder_mode = pb::EncoderMode::Software as i32,
             _ => hello.encoder_mode = pb::EncoderMode::Hardware as i32,
         }
         let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "handshake").await;
@@ -1494,14 +1495,19 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             panic!("invalid handshake case {case} was not denied");
         };
         if case == 7 {
-            assert!(denied.reason.contains("被控端已关闭硬件编码"));
+            let expected = if cfg!(target_os = "macos") {
+                "macOS 被控端仅支持 VideoToolbox 硬件编码"
+            } else {
+                "被控端已关闭硬件编码"
+            };
+            assert!(denied.reason.contains(expected), "{}", denied.reason);
         }
     }
     host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn software_only_session_uses_software_with_host_hardware_enabled() {
+async fn explicit_encoder_mode_is_enforced_with_host_hardware_enabled() {
     assert!(matches!(
         vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Hevc, pb::EncoderMode::Software),
         Err(vnt_codec::EncodeError::Unsupported)
@@ -1553,12 +1559,22 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     let Some(ControlMessage::Denied(denied)) = av1_client.next().await.unwrap() else {
         panic!("software AV1 request was not denied");
     };
-    assert!(denied.reason.contains("AV1 需要硬件编码"));
+    let expected = if cfg!(target_os = "macos") {
+        "macOS 被控端仅支持 VideoToolbox 硬件编码"
+    } else {
+        "AV1 需要硬件编码"
+    };
+    assert!(denied.reason.contains(expected), "{}", denied.reason);
 
+    let mode = if cfg!(target_os = "macos") {
+        pb::EncoderMode::Hardware
+    } else {
+        pb::EncoderMode::Software
+    };
     let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "encoder-mode").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
-            encoder_mode: pb::EncoderMode::Software as i32,
+            encoder_mode: mode as i32,
             system: vnt_proto::system::local() as i32,
             proto_ver: vnt_proto::PROTO_VER,
             desktop_effects: Some(Default::default()),
@@ -1577,11 +1593,15 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         .await
         .unwrap();
     let Some(ControlMessage::Welcome(welcome)) = client.next().await.unwrap() else {
-        panic!("software-only negotiation did not succeed");
+        panic!("{mode:?} negotiation did not succeed");
     };
-    assert_eq!(welcome.encoder_mode(), pb::EncoderMode::Software);
-    assert!(!welcome.hardware);
-    assert!(welcome.screens.iter().all(|screen| !screen.hardware));
+    let hardware = mode == pb::EncoderMode::Hardware;
+    assert_eq!(welcome.encoder_mode(), mode);
+    assert_eq!(welcome.hardware, hardware);
+    assert!(welcome
+        .screens
+        .iter()
+        .all(|screen| screen.hardware == hardware));
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut video = false;
         let mut stats_received = false;
@@ -1590,8 +1610,8 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
                 ControlMessage::VideoFrame(frame) => video = !frame.data.is_empty(),
                 ControlMessage::StatsReport(report) => {
                     if let Some(encoder) = report.encoder {
-                        assert!(!encoder.hardware, "{}", encoder.name);
-                        let expected = if cfg!(windows) { "x264" } else { "openh264" };
+                        assert_eq!(encoder.hardware, hardware, "{}", encoder.name);
+                        let expected = if hardware { "VideoToolbox" } else { "x264" };
                         assert_eq!(encoder.name, expected);
                         stats_received = true;
                     }
@@ -1602,7 +1622,7 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         }
     })
     .await
-    .expect("software-encoded video and runtime encoder metadata");
+    .expect("video and runtime encoder metadata");
     drop(client);
     host.stop().await;
 }

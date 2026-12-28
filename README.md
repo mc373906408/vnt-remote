@@ -16,7 +16,7 @@
 
 Android 7.0 及以上的 64 位手机和平板可以控制电脑。大多数手机请选择 `arm64-v8a` APK，x86_64 设备和模拟器请选择 `x86_64` APK。安卓端接收 SDR 4:2:0 画面，每次显示一块屏幕。
 
-Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码时，被控端自动从 MSYS2 下载并校验固定版本的 x264 运行库，后续使用本地缓存。独立的 `vnt-x264-worker.exe` 通过管道交付编码帧，安装包随附该工具的源码和 GPL 许可。[x264 编码进程](tools/x264-worker/README.md)
+macOS 被控端仅使用 VideoToolbox 硬件编码，连接 Mac 时请选择自动或硬件编码。Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码时，被控端自动从 MSYS2 下载并校验固定版本的 x264 运行库，后续使用本地缓存。独立的 `vnt-x264-worker.exe` 通过管道交付编码帧，安装包随附该工具的源码和 GPL 许可。[x264 编码进程](tools/x264-worker/README.md)
 
 应用采用 CPUI 主界面与 GPUI 远控窗口。开发构建见 [原生视频构建说明](docs/native-video.md)，应用集成见 [C SDK 与 C++ 示例](sdk/README.md)。
 

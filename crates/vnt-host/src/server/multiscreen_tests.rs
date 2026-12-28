@@ -142,6 +142,7 @@ async fn connect(
             desktop_effects: Some(Default::default()),
             color_depth: depth,
             capabilities: vnt_proto::platform_capabilities(),
+            video_capabilities: vnt_proto::VIDEO_CAP_ALL_SDR,
             fec_version: vnt_net::fec::VERSION,
             proto_ver: vnt_proto::PROTO_VER,
             transport: vnt_proto::Transport::Quic.to_proto() as i32,
@@ -160,6 +161,15 @@ async fn connect(
     };
     assert_eq!(welcome.color_depth, depth);
     assert_eq!(welcome.fec_version, vnt_net::fec::VERSION);
+    let expected_caps = vnt_proto::system::video_capabilities(
+        vnt_proto::system::local() as i32,
+        vnt_proto::VIDEO_CAP_ALL_SDR,
+    );
+    assert_eq!(welcome.video_capabilities, expected_caps);
+    assert!(welcome
+        .screens
+        .iter()
+        .all(|screen| screen.video_capabilities == expected_caps));
     let mut receiver = vnt_net::udp::UdpVideoReceiver::from_socket(media, address).unwrap();
     receiver.set_session(welcome.session_id);
     receiver.set_fec(true);

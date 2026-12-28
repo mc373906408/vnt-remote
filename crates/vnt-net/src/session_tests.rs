@@ -313,6 +313,26 @@ async fn queued_rejection_reaches_peer_when_application_drops_immediately() {
     server.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn final_rejection_survives_a_slow_control_writer() {
+    let (server, client) = tokio::io::duplex(1);
+    let endpoint = start(Wire::new(Box::new(server)), None, None, false, None);
+    let mut peer = Wire::new(Box::new(client));
+    endpoint
+        .send(Msg::Denied(pb::Denied {
+            reason: "unsupported encoder".into(),
+        }))
+        .await
+        .unwrap();
+    drop(endpoint);
+    // The one-byte pipe forces the send to wait until the peer reads.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        receive(&mut peer).await.unwrap(),
+        Msg::Denied(reason) if reason.reason == "unsupported encoder"
+    ));
+}
+
 async fn next_server(channel: &mut SessionChannel, predicate: impl Fn(&Msg) -> bool) -> Msg {
     next_inner(channel, predicate, false).await
 }

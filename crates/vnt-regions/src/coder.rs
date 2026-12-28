@@ -655,10 +655,31 @@ impl RegionCoder {
         if self.chooser.mode != Mode::Plain {
             return;
         }
-        self.compared(plan.as_ref(), cur, now_us);
+        self.compared(plan.as_ref(), Some(cur), now_us);
     }
 
-    fn compared(&mut self, plan: Option<&Plan>, cur: BiPlanar, now_us: u64) {
+    /// GPU-backed pictures keep their planes on the device. The chooser uses
+    /// their compact comparison result and can send moves, atlases or full AUs.
+    pub fn plan_gpu(
+        &mut self,
+        plan: Option<Plan>,
+        force_key: bool,
+        kbps: u32,
+        now_us: u64,
+        busy: bool,
+    ) -> Step {
+        match self.begin(plan.is_some(), force_key, kbps, now_us, busy) {
+            Some(step) => {
+                if matches!(&step, Step::Encode(job) if job.estimate) {
+                    self.compared(plan.as_ref(), None, now_us);
+                }
+                step
+            }
+            None => self.decide_inner(plan, None, kbps, now_us, None),
+        }
+    }
+
+    fn compared(&mut self, plan: Option<&Plan>, cur: Option<BiPlanar>, now_us: u64) {
         self.guess(plan, cur, self.base.unwrap_or(0));
         self.seen(plan);
         let Some(plan) = plan.filter(|p| p.route != Route::Still) else {
@@ -669,7 +690,9 @@ impl RegionCoder {
             let packet = match plan.route {
                 Route::Full => None,
                 Route::Moves => Some(plan.header(base, self.w, self.h).len()),
-                _ => regions::inline(plan, cur, base).map(|b| b.len()),
+                _ => cur
+                    .and_then(|image| regions::inline(plan, image, base))
+                    .map(|b| b.len()),
             };
             let cost = self.cost(plan, packet, now_us);
             let fits =
@@ -688,7 +711,7 @@ impl RegionCoder {
 
     /// What region updates would send for the change a plain picture carries: counted for
     /// [`Chooser`].
-    fn guess(&mut self, plan: Option<&Plan>, cur: BiPlanar, base: u32) {
+    fn guess(&mut self, plan: Option<&Plan>, cur: Option<BiPlanar>, base: u32) {
         let canvas_px = self.w as u64 * self.h as u64;
         let (bytes, whole, region_px) =
             plan.map_or((0, true, canvas_px), |p| self.shadow(p, cur, base));
@@ -725,6 +748,17 @@ impl RegionCoder {
         now_us: u64,
         prior: Option<&Job>,
     ) -> Step {
+        self.decide_inner(plan, Some(cur), kbps, now_us, prior)
+    }
+
+    fn decide_inner(
+        &mut self,
+        plan: Option<Plan>,
+        cur: Option<BiPlanar>,
+        kbps: u32,
+        now_us: u64,
+        prior: Option<&Job>,
+    ) -> Step {
         let video = self.chooser.mode == Mode::Plain;
         let (Some(base), false, Some(plan)) = (self.base, self.full_key, plan) else {
             return Step::Encode(Job {
@@ -744,7 +778,7 @@ impl RegionCoder {
             }
             Route::Full => None,
             Route::Moves => Some(plan.header(base, self.w, self.h)),
-            _ => regions::inline(&plan, cur, base),
+            _ => cur.and_then(|image| regions::inline(&plan, image, base)),
         };
         if self.canvas.blurred == 0 || !self.near() {
             self.canvas.drift = 0;
@@ -1010,6 +1044,16 @@ impl RegionCoder {
     /// result and the steps after it are as [`plan`](Self::plan)'s; the platform asks again after
     /// [`refine_due`](Self::refine_due).
     pub fn refine(&mut self, cur: BiPlanar, kbps: u32, now_us: u64, busy: bool) -> Step {
+        self.refine_picture(Some(cur), kbps, now_us, busy)
+    }
+
+    pub fn refine_picture(
+        &mut self,
+        cur: Option<BiPlanar>,
+        kbps: u32,
+        now_us: u64,
+        busy: bool,
+    ) -> Step {
         self.sent();
         let (Some(base), false) = (self.base, self.full_key) else {
             return Step::Still;
@@ -1044,7 +1088,7 @@ impl RegionCoder {
         self.canvas.more = blocks.len() >= most;
         let plan = regions::refinement(&blocks, self.w, self.h, self.chroma_444);
         if plan.route == Route::Atlas {
-            if let Some(bytes) = regions::inline(&plan, cur, base) {
+            if let Some(bytes) = cur.and_then(|image| regions::inline(&plan, image, base)) {
                 self.stats.add(Route::Inline as u8, bytes.len());
                 self.stats.refined.0 += 1;
                 self.stats.refined.1 += bytes.len() as u64;
@@ -1146,13 +1190,15 @@ impl RegionCoder {
 
     /// What region updates would send for `plan` (sent as a plain picture instead): bytes,
     /// whether a whole capture is part of it, and the encoded ASIC picture area in pixels.
-    fn shadow(&self, plan: &Plan, cur: BiPlanar, base: u32) -> (u64, bool, u64) {
+    fn shadow(&self, plan: &Plan, cur: Option<BiPlanar>, base: u32) -> (u64, bool, u64) {
         let canvas_px = self.w as u64 * self.h as u64;
         let header = 18 + 12 * (plan.moves.len() + plan.copies.len()) as u64;
         match plan.route {
             Route::Still => (0, false, 0),
             Route::Moves => (header, false, 0),
-            Route::Atlas | Route::Masked => match regions::inline(plan, cur, base) {
+            Route::Atlas | Route::Masked => match cur
+                .and_then(|image| regions::inline(plan, image, base))
+            {
                 Some(bytes) => (bytes.len() as u64, false, 0),
                 None if plan.route == Route::Atlas => {
                     let area = plan

@@ -28,6 +28,11 @@ pub fn load_from(path: &Path) -> anyhow::Result<AppConfig> {
 pub fn load_existing_from(path: &Path) -> anyhow::Result<AppConfig> {
     let data = std::fs::read(path)?;
     let mut saved: Stored = serde_json::from_slice(&data)?;
+    // Older Mac profiles could disable hardware encoding.
+    #[cfg(target_os = "macos")]
+    {
+        saved.config.hardware_encode = true;
+    }
     anyhow::ensure!(
         saved.config.password.is_empty() && saved.config.server_secrets_clear(),
         "配置文件不允许存储明文密码"

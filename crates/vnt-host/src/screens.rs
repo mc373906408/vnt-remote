@@ -660,11 +660,6 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
-    // Windows captures GPU textures for whole-frame encoding. Only a Mac
-    // sender needs atlas references and a persistent canvas at the receiver.
-    if !cfg!(target_os = "macos") {
-        hello.video_capabilities = 0;
-    }
     let mut workers: Vec<_> = targets
         .into_iter()
         .map(|target| Worker::new(target, hello.bitrate_kbps))

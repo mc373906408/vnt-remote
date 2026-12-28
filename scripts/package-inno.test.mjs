@@ -22,7 +22,6 @@ function makeRepositoryFixture() {
   write('desktop/native-runtime/licenses/x264-worker/COPYING', 'x264 worker license');
   write('desktop/native-runtime/licenses/VPL.txt', 'VPL license');
   write('desktop/native-runtime/licenses/x265-COPYING.txt', 'x265 license');
-  write('desktop/licenses/openh264-LICENSE.txt', 'OpenH264 license');
   write('vendor/vnt-core/LICENSE', 'vnt license');
   write('crates/vnt-regions/LICENSE', 'uulan license');
   write('vendor/opus/COPYING', 'opus license');
@@ -73,9 +72,6 @@ describe('Inno Setup packaging', () => {
     );
     expect(readFileSync(join(result.stageDirectory, 'licenses/VPL.txt'), 'utf8')).toBe(
       'VPL license',
-    );
-    expect(readFileSync(join(result.stageDirectory, 'licenses/openh264-LICENSE.txt'), 'utf8')).toBe(
-      'OpenH264 license',
     );
     expect(readFileSync(join(result.stageDirectory, 'licenses/vnt-core-LICENSE.txt'), 'utf8')).toBe(
       'vnt license',

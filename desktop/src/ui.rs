@@ -678,6 +678,7 @@ impl Desktop {
                 ui.checkbox(&mut self.cfg.clipboard, "同步剪贴板")
                     .disabled(!self.cfg.allow_control);
                 ui.checkbox(&mut self.cfg.audio, "共享系统声音");
+                #[cfg(not(target_os = "macos"))]
                 ui.checkbox(&mut self.cfg.hardware_encode, "硬件编码");
                 #[cfg(windows)]
                 ui.checkbox(&mut self.cfg.capture_border, "采集边框");

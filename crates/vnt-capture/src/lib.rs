@@ -24,6 +24,8 @@ use macos::{Monitor, ScreenGrabber};
 #[cfg(target_os = "macos")]
 use screencap::PixelFormat;
 #[cfg(target_os = "linux")]
+pub use vnt_linux::NativeFrame;
+#[cfg(target_os = "linux")]
 use vnt_linux::{Monitor, ScreenGrabber};
 
 #[cfg(windows)]
@@ -75,7 +77,7 @@ pub fn synthetic_monitor(index: u32, width: u32, height: u32) -> MonitorInfo {
     }
 }
 
-/// 一帧 BGRA 捕获：Windows 原生 GPU 纹理或自上而下的 CPU 像素。
+/// 一帧桌面捕获，使用平台原生资源或自上而下的 BGRA 像素。
 ///
 /// 刻意不实现 `Clone`：一帧是满屏缓冲（4K 下约 33MB），帧级克隆是一次
 /// 无声的全帧 memcpy。需要多持有者时用 `Arc<CapturedFrame>` 共享
@@ -83,7 +85,6 @@ pub fn synthetic_monitor(index: u32, width: u32, height: u32) -> MonitorInfo {
 #[derive(Debug)]
 pub struct CapturedFrame {
     pub cursor_embedded: bool,
-    #[cfg(any(windows, target_os = "macos"))]
     /// 有值时 bgra 为空；只有显式调用 pixels() 才会回读并缓存 CPU 像素。
     pub native: Option<Arc<NativeFrame>>,
     /// Native source identity before cropping/scaling; absent for synthetic frames.
@@ -101,7 +102,6 @@ pub struct CapturedFrame {
 }
 impl CapturedFrame {
     pub fn pixels(&self) -> Result<&[u8], CaptureError> {
-        #[cfg(any(windows, target_os = "macos"))]
         if let Some(native) = &self.native {
             return native
                 .cpu_pixels()
@@ -161,7 +161,6 @@ mod capture_buffer_tests {
     use super::*;
     fn frame(bgra: Vec<u8>) -> CapturedFrame {
         CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,
@@ -282,6 +281,13 @@ fn enumerate_monitors(probe_capture: bool) -> Result<Vec<MonitorInfo>, CaptureEr
                         #[cfg(target_os = "linux")]
                         {
                             let mut grabber = open_grabber(m)?;
+                            if grabber
+                                .next_native_frame()
+                                .map_err(|e| CaptureError::Grab(e.to_string()))?
+                                .is_some()
+                            {
+                                return Ok(());
+                            }
                             let mut pixels = vec![0; w as usize * h as usize * 4];
                             grabber
                                 .read(&mut pixels)
@@ -838,9 +844,12 @@ fn capture_loop(
         let need = mw as usize * mh as usize * 4;
         #[cfg(windows)]
         let native = grabber.next_native_frame_wait(pacer.capture_timeout_ms());
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
+        if tx.0.snapshot_requested.swap(false, Ordering::AcqRel) {
+            grabber.request_snapshot();
+        }
+        #[cfg(unix)]
         let native = grabber.next_native_frame();
-        #[cfg(any(windows, target_os = "macos"))]
         let native = match native {
             Ok(native) => native,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -849,23 +858,20 @@ fn capture_loop(
             }
             Err(e) => return Err(CaptureError::Grab(e.to_string())),
         };
-        #[cfg(any(windows, target_os = "macos"))]
         let need = if native.is_some() { 0 } else { need };
         let mut buf = buffer.pixels(need);
 
-        #[cfg(any(windows, target_os = "macos"))]
         let grabbed = if let Some(native) = &native {
             Ok((0, native.width, native.height))
         } else {
-            grabber.next_frame_region_format(&mut buf, None, PixelFormat::BGRA)
-        };
-        #[cfg(target_os = "linux")]
-        let grabbed = {
-            // Damage-driven sources can remain quiet across a new subscription or IDR.
-            if tx.0.snapshot_requested.swap(false, Ordering::AcqRel) {
-                grabber.request_snapshot();
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                grabber.next_frame_region_format(&mut buf, None, PixelFormat::BGRA)
             }
-            grabber.read(&mut buf)
+            #[cfg(target_os = "linux")]
+            {
+                grabber.read(&mut buf)
+            }
         };
         #[cfg(target_os = "linux")]
         let captured_at = t_frame_start;
@@ -918,7 +924,6 @@ fn capture_loop(
         // 移交抓取缓冲，所有订阅只共享 Arc，不复制像素。
         buf.truncate(len);
         let frame = buffer.share(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native,
             source_monitor: Some(MonitorInfo {
                 index: monitor_index,
@@ -987,7 +992,6 @@ fn spawn_capture_synthetic(
                 }
             }
             let frame = CapturedFrame {
-                #[cfg(any(windows, target_os = "macos"))]
                 native: None,
                 source_monitor: Some(synthetic_monitor(0, width, height)),
                 desktop_generation: 0,
@@ -1052,4 +1056,6 @@ mod lifecycle_tests {
 mod cursor;
 pub use cursor::{CursorObserver, CursorSample};
 mod cursor_image;
+#[cfg(any(windows, target_os = "linux"))]
+pub use cursor_image::frame_cursor;
 pub use cursor_image::{embed_cursor, CursorImageObserver};

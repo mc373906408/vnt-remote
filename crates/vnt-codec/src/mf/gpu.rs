@@ -3,6 +3,7 @@ use super::*;
 use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
 
 pub(super) struct GpuInput {
+    source: (u32, u32),
     device: ID3D11Device,
     video: ID3D11VideoDevice,
     context: ID3D11DeviceContext,
@@ -34,8 +35,8 @@ impl GpuInput {
                         Numerator: p.fps,
                         Denominator: 1,
                     },
-                    InputWidth: p.width,
-                    InputHeight: p.height,
+                    InputWidth: frame.width,
+                    InputHeight: frame.height,
                     OutputFrameRate: DXGI_RATIONAL {
                         Numerator: p.fps,
                         Denominator: 1,
@@ -86,6 +87,7 @@ impl GpuInput {
             set_frame_layout(&media, p, true)?;
             allocator.InitializeSampleAllocatorEx(2, 4, &attrs, &media)?;
             Ok(Self {
+                source: (frame.width, frame.height),
                 device,
                 video,
                 context,
@@ -98,6 +100,9 @@ impl GpuInput {
         }
     }
     pub fn same_device(&self, frame: &screencap::NativeFrame) -> bool {
+        if self.source != (frame.width, frame.height) {
+            return false;
+        }
         unsafe {
             ID3D11Texture2D::from_raw_borrowed(&frame.texture_ptr())
                 .and_then(|t| t.GetDevice().ok())
@@ -107,6 +112,7 @@ impl GpuInput {
     pub fn sample(
         &self,
         frame: &screencap::NativeFrame,
+        crop: [u32; 4],
         pts: u64,
         p: &EncodeParams,
         first: bool,
@@ -180,6 +186,36 @@ impl GpuInput {
                         "GPU processor output view ({desc:?}, index={index}): {e}"
                     ))
                 })?;
+            use windows::Win32::Foundation::RECT;
+            let source = RECT {
+                left: crop[0] as i32,
+                top: crop[1] as i32,
+                right: (crop[0] + crop[2]) as i32,
+                bottom: (crop[1] + crop[3]) as i32,
+            };
+            let destination = RECT {
+                left: 0,
+                top: 0,
+                right: p.width as i32,
+                bottom: p.height as i32,
+            };
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &self.processor,
+                0,
+                true,
+                Some(&source),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &self.processor,
+                0,
+                true,
+                Some(&destination),
+            );
+            self.video_context.VideoProcessorSetOutputTargetRect(
+                &self.processor,
+                true,
+                Some(&destination),
+            );
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(iv),
@@ -222,7 +258,10 @@ mod tests {
         };
         let p = EncodeParams::new(frame.width, frame.height, 60, 8000);
         let gpu = GpuInput::new(&frame, &p).unwrap();
-        let sample = gpu.sample(&frame, 0, &p, true).unwrap().unwrap();
+        let sample = gpu
+            .sample(&frame, [0, 0, frame.width, frame.height], 0, &p, true)
+            .unwrap()
+            .unwrap();
         assert!(!frame.has_cpu_pixels());
         unsafe {
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0).unwrap().cast().unwrap();

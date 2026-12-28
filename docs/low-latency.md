@@ -6,13 +6,13 @@
 
 Windows 采集优先 DXGI，WGC/GDI 按能力兜底。BGRA 纹理通过四槽池发布，GPU 完成裁剪、缩放和 BT.709 limited NV12 转换。编码器在同适配器的独立 D3D11 设备打开共享纹理，以 keyed mutex 协调读取，避免采集等待阻塞编码上下文；不支持共享时明确记录搬运或 CPU 回退。
 
-编码按适配器选择 NVENC、AMF 或 QSV，失败回退 MF 和同格式软件编码。QSV 使用 VPL Dispatcher。能力探测必须产出真实码流，缓存按 GPU、驱动和后端版本失效。重配结果区分热应用、未变和重建，替代实例失败时保留可用实例，不把不支持的参数报告为已应用。
+Windows 按适配器选择 NVENC、AMF 或 QSV，兼容路径使用硬件 MF。自动档的 H.264 可回退 x264。QSV 使用 VPL Dispatcher。能力探测必须产出真实码流，缓存按 GPU、驱动和后端版本失效。重配结果区分热应用、未变和重建，替代实例失败时保留可用实例，不把不支持的参数报告为已应用。
 
 Windows 使用 FFmpeg D3D11VA、GPUI 的 D3D11 设备和受保护上下文。独立四槽展示池隔离解码参考纹理。同设备的硬解展示纹理由解码池按 D3D11 fence 完成值回收，池满时跳过展示候选并维护压缩参考链。解码积压超过 8 帧或 100 ms 时优先保留可解码的最新关键帧及后继。仍缺参考时，解码线程清理旧参考后请求一次关键帧。窗口化、最大化和全屏均使用同一条 HWND flip-model 路径。[展示租约和恢复时序](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)
 
-macOS 使用 ScreenCaptureKit、VideoToolbox 和 Metal，与 Windows 共用 GPUI 窗口和 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧。GPUI 取得 drawable 后选取最新帧，在同一命令缓冲内绘制视频和界面。键鼠和窗口生命周期在 AppKit 主线程处理，后台释放网络和解码任务。早期 Metal 链路的测试见 [2026-12-06 本机验证](macos-validation-20261206.md)。Android 使用原生媒体路径。
+Windows 与 macOS 的原生硬编在 GPU 完成区域比较和图集拼装，CPU 读取块标记并安排变化区域。macOS 使用 ScreenCaptureKit、VideoToolbox 硬件编码和 Metal，与 Windows 共用 GPUI 窗口和 Rust 显示接口。采集和解码分别用四槽 GPU 复制池隔离系统帧与参考帧。GPUI 取得 drawable 后选取最新帧，在同一命令缓冲内绘制视频和界面。键鼠和窗口生命周期在 AppKit 主线程处理，后台释放网络和解码任务。早期 Metal 链路的测试见 [2026-12-06 本机验证](macos-validation-20261206.md)。Android 使用原生媒体路径。
 
-Linux 在 X11 使用 XRandR 与 XCB，在 Wayland 使用 Portal 和 PipeWire。采集可读取线性 DMA-BUF 和共享内存。FFmpeg 尝试 VA-API 或 NVIDIA 硬件编解码，软件 H.264 编码使用 OpenH264。wgpu 在远控窗口对 NV12 或 I420 做着色器转换。当前 Linux 硬解输出经 FFmpeg 下载至系统内存，再上传 YUV 平面绘制。
+Linux 在 X11 使用 XRandR 与 XCB，在 Wayland 使用 Portal 和 PipeWire。VA-API 或 CUDA 直接导入线性 DMA-BUF，兼容路径从共享内存上传一次原始 RGB。FFmpeg 使用 VA-API 或 NVIDIA 硬件编解码，软件 H.264 编码使用 libx264。wgpu 在远控窗口对 NV12 或 I420 做着色器转换。当前 Linux 硬解输出经 FFmpeg 下载至系统内存，再上传 YUV 平面绘制。
 
 ## 网络、画质与输入
 
@@ -67,6 +67,6 @@ Windows 有线主验收以 1080p60、12 Mbps、最高 RTT ≤ 5 ms 为基准。�
 
 RTX 4070 的 NVENC 到 Windows D3D11VA 和 Mac M1 Pro 的 VideoToolbox / Metal 均有原尺寸 4K 双机记录。Mac 覆盖 HEVC HDR 4:2:0、HDR 4:4:4 和 SDR 4:4:4。公网 IPv4 直连、QUIC 中继和 TLS/TCP 中继均有 1080p 的 60 秒记录。中继时延随时段波动。[4K 采集与跨机格式](../.agents/notes/implemented/testing/2026-12-18-independent-4k-qsv-benchmark.md) · [公网路由与恢复](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)
 
-Mac 完整交互及系统生命周期、AMF、双显卡、Android 设备、双机可控网络损伤、物理输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性仍待验收。物理输入到显示须有对应的显示时间戳或高速摄影证据。
+Mac 系统生命周期、双显卡切换、双机可控网络损伤、物理输入到显示 P95/P99、干净系统安装及长期内存/显存稳定性需单独验证。物理输入到显示须有对应的显示时间戳或高速摄影证据。
 
 当前决定分别由[媒体](../.agents/notes/implemented/architecture/2026-12-05-uu-media-pipeline.md)、[网络](../.agents/notes/implemented/architecture/2026-12-05-uu-network-control.md)、[输入](../.agents/notes/implemented/feature/2026-12-05-uu-input-cursor.md)和[Metal](../.agents/notes/proposed/architecture/2026-12-05-native-metal-cleanup.md)笔记记录。Metal 笔记保留 proposed，待双机交互、系统生命周期及长期资源验证补齐后再迁移状态。

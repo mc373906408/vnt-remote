@@ -11,6 +11,7 @@ fn main() {
         "xcb-xfixes",
         "xtst",
         "x11",
+        "libdrm",
         "libpipewire-0.3",
         "libsecret-1",
     ] {

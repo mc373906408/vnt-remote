@@ -398,9 +398,10 @@ fn encoder(rejections: usize, asynchronous: bool) -> (MfEncoder, Arc<Mutex<Scrip
             configuration_serial: 0,
             wait_timer: WaitTimer::default(),
             gpu: None,
-            gpu_disabled: false,
+            upload: Default::default(),
             codec: vnt_proto::Codec::H264,
-            hardware: asynchronous,
+            // This in-memory transform has an optional event generator and no DXGI manager.
+            hardware: false,
             name: "scripted MFT".into(),
             transform: SendPtr(transform),
             codec_api: None,

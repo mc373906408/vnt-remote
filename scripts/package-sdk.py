@@ -58,7 +58,6 @@ def package():
         for source, dest in [
             ('LICENSE', 'VNT-Remote.txt'), ('crates/vnt-regions/LICENSE', 'uulan.txt'),
             ('vendor/vnt-core/LICENSE', 'vnt-core.txt'), ('vendor/opus/COPYING', 'opus.txt'),
-            ('desktop/licenses/openh264-LICENSE.txt', 'openh264.txt'),
         ]:
             shutil.copy2(ROOT / source, licenses / dest)
         cmake_target = ['-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0'] if mac else []

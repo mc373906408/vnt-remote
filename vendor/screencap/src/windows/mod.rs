@@ -12,4 +12,4 @@ pub use monitor::*;
 
 pub(crate) mod common;
 mod native;
-pub use native::{DesktopDamage, NativeFrame};
+pub use native::{DesktopDamage, FrameWriter, NativeFrame};

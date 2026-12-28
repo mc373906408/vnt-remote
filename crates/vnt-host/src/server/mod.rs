@@ -39,7 +39,7 @@ pub struct ServerConfig {
     pub region: Option<vnt_capture::ScreenRegion>,
     pub fps: u32,
     pub bitrate_kbps: u32,
-    /// 硬件编码开关：关闭后能力探测只上报软件编码，会话用纯软件后端。
+    /// Windows、Linux 可关闭硬件编码。macOS 始终要求硬件编码。
     pub hardware_encode: bool,
     pub audio: bool,
     /// 仅共享屏幕（观看模式）：忽略客户端输入事件，剪贴板同步强制关闭。
@@ -49,6 +49,25 @@ pub struct ServerConfig {
     /// 测试用：合成帧源代替真实抓屏（无人值守桌面 WGC 无新帧时保证可测）。
     #[doc(hidden)]
     pub synthetic: bool,
+}
+
+impl ServerConfig {
+    fn encoder_mode(&self, requested: pb::EncoderMode) -> Result<pb::EncoderMode, &'static str> {
+        use pb::EncoderMode::{Auto, Hardware, Software};
+        if cfg!(target_os = "macos") {
+            return match requested {
+                Software => Err("macOS 被控端仅支持 VideoToolbox 硬件编码，请选择自动或硬件编码"),
+                Auto | Hardware => Ok(Hardware),
+            };
+        }
+        match requested {
+            Hardware if !self.hardware_encode => {
+                Err("被控端已关闭硬件编码，请在被控端开启硬件编码或更改主控端的编码方式")
+            }
+            Auto if !self.hardware_encode => Ok(Software),
+            _ => Ok(requested),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -958,18 +977,16 @@ async fn handle_channel<
         return Ok(());
     }
     let requested_encoder_mode = hello.encoder_mode();
-    if requested_encoder_mode == pb::EncoderMode::Hardware && !cfg.hardware_encode {
-        let _ = channel
-            .send(&ControlMessage::Denied(pb::Denied {
-                reason: "被控端已关闭硬件编码，请在被控端开启硬件编码或更改主控端的编码方式".into(),
-            }))
-            .await;
-        return Ok(());
-    }
-    let encoder_mode = if cfg.hardware_encode {
-        requested_encoder_mode
-    } else {
-        pb::EncoderMode::Software
+    let encoder_mode = match cfg.encoder_mode(requested_encoder_mode) {
+        Ok(mode) => mode,
+        Err(reason) => {
+            let _ = channel
+                .send(&ControlMessage::Denied(pb::Denied {
+                    reason: reason.into(),
+                }))
+                .await;
+            return Ok(());
+        }
     };
     let transport = match vnt_proto::Transport::from_wire(hello.transport) {
         Ok(mode) if mode == vnt_proto::Transport::Tcp || udp.is_some() => mode,
@@ -1147,7 +1164,7 @@ async fn handle_channel<
         {
             "AV1 需要硬件编码，请启用硬件编码或选择 H.264"
         } else {
-            match requested_encoder_mode {
+            match encoder_mode {
                 pb::EncoderMode::Auto => "无共同支持的编解码",
                 pb::EncoderMode::Hardware => "被控端无兼容的硬件编码器",
                 pb::EncoderMode::Software => "被控端无兼容的软件编码器",
@@ -2471,6 +2488,10 @@ fn pipeline_loop(
     let mut cropper = crate::region::Cropper::default();
     let mut scaler = crate::resolution::Scaler::new(scale_target);
     let mut colors = crate::color_depth::Quantizer::new(color_depth);
+    #[cfg(windows)]
+    let mut desktop_input = vnt_codec::native::DesktopInput::default();
+    #[cfg(target_os = "macos")]
+    let mut upload = vnt_macos::BgraUpload::default();
     let mut region_encoder: Option<vnt_codec::RegionEncoder> = None;
     let mut region_cursor = true;
     let mut last_region_pts = None::<u64>;
@@ -2528,15 +2549,6 @@ fn pipeline_loop(
             params.hdr = hdr;
             region_encoder =
                 vnt_codec::RegionEncoder::new(params, codec, encoder_mode, video_capabilities);
-            #[cfg(windows)]
-            subscription.cancel_handle().set_stage_bgra(
-                region_encoder.is_some()
-                    && !full_chroma
-                    && !hdr
-                    && color_depth == 24
-                    && region.is_none()
-                    && scale_target.is_none(),
-            );
         }};
     }
     macro_rules! deliver {
@@ -3312,7 +3324,14 @@ fn pipeline_loop(
         {
             continue;
         }
-        if !cursor_composition {
+        let gpu_input = encoder.runtime_capabilities().gpu_transform;
+        #[cfg(any(windows, target_os = "linux"))]
+        let gpu_cursor = if gpu_input && !cursor_composition {
+            vnt_capture::frame_cursor(&source_frame)
+        } else {
+            None
+        };
+        if !cursor_composition && !gpu_input {
             match vnt_capture::embed_cursor(&source_frame) {
                 Ok(Some(embedded)) => {
                     if !cursor_cpu_fallback_logged {
@@ -3344,6 +3363,9 @@ fn pipeline_loop(
         if frame_timings.len() >= 32 {
             frame_timings.pop_front();
         }
+        let embedded = source_frame.cursor_embedded;
+        #[cfg(any(windows, target_os = "linux"))]
+        let embedded = embedded || gpu_cursor.is_some();
         frame_timings.push_back((
             pts_ms,
             pb::FrameTiming {
@@ -3354,53 +3376,89 @@ fn pipeline_loop(
                 encode_start_us,
                 ..Default::default()
             },
-            source_frame.cursor_embedded,
+            embedded,
             fresh_capture,
         ));
         output_permits.insert(pts_ms, (permit, Instant::now()));
         let encode_result = (|| -> Result<bool, vnt_codec::EncodeError> {
-            let force = keyframe_gate.due(now) || source_frame.cursor_embedded != region_cursor;
-            #[cfg(any(windows, target_os = "macos"))]
-            let mut planned = false;
+            let force = keyframe_gate.due(now) || embedded != region_cursor;
             #[cfg(target_os = "linux")]
-            let planned = false;
+            if gpu_input {
+                return encoder.encode_linux(
+                    vnt_codec::LinuxInput {
+                        native: source_frame.native.as_deref(),
+                        bgra: &source_frame.bgra,
+                        width: source_frame.width,
+                        height: source_frame.height,
+                        crop: frame.crop,
+                        depth: color_depth,
+                        cursor: gpu_cursor.as_ref(),
+                    },
+                    pts_ms,
+                    &mut packets,
+                );
+            }
             if let Some(regions) = &mut region_encoder {
                 regions.set_rate(cur_fps, cur_bitrate);
             }
             #[cfg(any(windows, target_os = "macos"))]
-            if color_depth == 24 || hdr {
-                if let Some(native) = &source_frame.native {
-                    if let Some(regions) = &mut region_encoder {
-                        match regions.native(&mut *encoder, native, frame.crop) {
-                            Ok(true) => match regions.plan(pts_ms, encode_start_us, force)? {
-                                vnt_codec::RegionAction::Skip => return Ok(false),
-                                vnt_codec::RegionAction::Ready(p) => {
-                                    packets.push(p);
-                                    return Ok(true);
-                                }
-                                vnt_codec::RegionAction::Full { keyframe } => {
-                                    if keyframe {
-                                        encoder.force_keyframe()?;
-                                    }
-                                    planned = true;
-                                }
-                            },
-                            Ok(false) if !full_chroma && !hdr => {}
-                            other => {
-                                tracing::warn!(?other, "采集平面不可用，当前代次退至整屏编码");
-                                #[cfg(windows)]
-                                subscription.cancel_handle().set_stage_bgra(false);
-                                region_encoder = None;
-                                encoder.force_keyframe()?;
+            if gpu_input {
+                #[cfg(windows)]
+                let (native, crop) = desktop_input.prepare(
+                    vnt_codec::native::DesktopSource {
+                        native: source_frame.native.as_ref(),
+                        bgra: &source_frame.bgra,
+                        size: [source_frame.width, source_frame.height],
+                        crop: frame.crop,
+                        depth: if hdr { 32 } else { color_depth },
+                        cursor: gpu_cursor.as_ref(),
+                    },
+                    [frame.width, frame.height],
+                )?;
+                #[cfg(target_os = "macos")]
+                let (native, crop) = {
+                    encoder.set_color_depth(if hdr { 32 } else { color_depth });
+                    let image = match &source_frame.native {
+                        Some(frame) => Arc::clone(frame),
+                        None => Arc::new(
+                            upload
+                                .frame(&source_frame.bgra, source_frame.width, source_frame.height)
+                                .map_err(vnt_codec::EncodeError::Encode)?,
+                        ),
+                    };
+                    (image, frame.crop)
+                };
+                if let Some(regions) = &mut region_encoder {
+                    match regions.native(&mut *encoder, &native, crop) {
+                        Ok(true) => match regions.plan(pts_ms, encode_start_us, force)? {
+                            vnt_codec::RegionAction::Skip => return Ok(false),
+                            vnt_codec::RegionAction::Ready(p) => {
+                                packets.push(p);
+                                return Ok(true);
                             }
+                            vnt_codec::RegionAction::Full { keyframe } => {
+                                if keyframe {
+                                    encoder.force_keyframe()?;
+                                }
+                            }
+                        },
+                        other => {
+                            tracing::warn!(?other, "采集平面不可用，当前代次退至整屏编码");
+                            region_encoder = None;
+                            encoder.force_keyframe()?;
                         }
                     }
-                    if (planned || region_encoder.is_none())
-                        && encoder.encode_native_region(native, frame.crop, pts_ms, &mut packets)?
-                    {
-                        return Ok(true);
-                    }
                 }
+                if encoder.encode_native_region(&native, crop, pts_ms, &mut packets)? {
+                    return Ok(true);
+                }
+                if encoder.is_hardware() {
+                    return Err(vnt_codec::EncodeError::Encode(
+                        "硬件编码器无法接收 GPU 输入".into(),
+                    ));
+                }
+                // A backend change invalidates both the pending GPU job and its atlas tracks.
+                region_encoder = None;
             }
             if hdr && require_hdr_capture {
                 return Err(vnt_codec::EncodeError::Encode(
@@ -3417,19 +3475,17 @@ fn pipeline_loop(
                 .pixels()
                 .map_err(|e| vnt_codec::EncodeError::Encode(e.to_string()))?;
             let pixels = colors.process(pixels);
-            if !planned {
-                if let Some(regions) = &mut region_encoder {
-                    regions.bgra(pixels)?;
-                    match regions.plan(pts_ms, encode_start_us, force)? {
-                        vnt_codec::RegionAction::Skip => return Ok(false),
-                        vnt_codec::RegionAction::Ready(p) => {
-                            packets.push(p);
-                            return Ok(true);
-                        }
-                        vnt_codec::RegionAction::Full { keyframe } => {
-                            if keyframe {
-                                encoder.force_keyframe()?;
-                            }
+            if let Some(regions) = &mut region_encoder {
+                regions.bgra(pixels)?;
+                match regions.plan(pts_ms, encode_start_us, force)? {
+                    vnt_codec::RegionAction::Skip => return Ok(false),
+                    vnt_codec::RegionAction::Ready(p) => {
+                        packets.push(p);
+                        return Ok(true);
+                    }
+                    vnt_codec::RegionAction::Full { keyframe } => {
+                        if keyframe {
+                            encoder.force_keyframe()?;
                         }
                     }
                 }
@@ -4317,7 +4373,7 @@ impl AgentHost {
     pub fn new(cfg: ServerConfig) -> Self {
         let caps = vnt_codec::probe_caps()
             .into_iter()
-            .filter(|c| cfg.hardware_encode || !c.hardware)
+            .filter(|c| cfg!(target_os = "macos") || cfg.hardware_encode || !c.hardware)
             .collect();
         Self {
             targets: Default::default(),

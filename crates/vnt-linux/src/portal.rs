@@ -1,5 +1,5 @@
 //! The server owns the authorization. Capture and input workers can only borrow it.
-use super::{Monitor, ScreenInfo};
+use super::{Monitor, NativeFrame, ScreenInfo};
 use anyhow::{ensure, Context, Result};
 use ashpd::desktop::{
     clipboard::{Clipboard, SetSelectionOptions},
@@ -29,11 +29,21 @@ unsafe extern "C" {
     fn vnt_pw_open(fd: i32, node: u32, dma: bool) -> *mut c_void;
     fn vnt_pw_close(video: *mut c_void);
     fn vnt_pw_size(video: *mut c_void, width: *mut u32, height: *mut u32) -> bool;
-    fn vnt_pw_read(video: *mut c_void, dest: *mut u8, size: usize, last: *mut u64) -> i32;
+    fn vnt_pw_read(
+        video: *mut c_void,
+        frame: *mut *mut c_void,
+        last: *mut u64,
+        width: *mut u32,
+        height: *mut u32,
+        fourcc: *mut u32,
+        dma: *mut bool,
+    ) -> i32;
+    fn vnt_pw_request_shared_memory(video: *mut c_void);
     fn vnt_pw_cursor(video: *mut c_void, meta: *mut i32, pixels: *mut u32, capacity: usize)
         -> bool;
 }
-struct Video(NonNull<c_void>);
+#[derive(Debug)]
+pub(crate) struct Video(NonNull<c_void>);
 // PipeWire owns the loop thread. Its callbacks and these accessors share a native mutex.
 unsafe impl Send for Video {}
 unsafe impl Sync for Video {}
@@ -42,11 +52,16 @@ impl Drop for Video {
         unsafe { vnt_pw_close(self.0.as_ptr()) }
     }
 }
+impl Video {
+    pub(crate) fn request_shared_memory(&self) {
+        unsafe { vnt_pw_request_shared_memory(self.0.as_ptr()) }
+    }
+}
 struct Source {
     node: u32,
     position: (i32, i32),
     logical: Option<(i32, i32)>,
-    video: Video,
+    video: Arc<Video>,
 }
 struct Input {
     node: u32,
@@ -237,7 +252,7 @@ async fn open_streams<T: IsScreencastSession>(
             node,
             position: stream.position().unwrap_or_default(),
             logical: stream.size(),
-            video: video.context("PipeWire 未交付有效桌面帧")?,
+            video: Arc::new(video.context("PipeWire 未交付有效桌面帧")?),
         });
     }
     Ok(sources)
@@ -362,19 +377,26 @@ impl Binding {
     pub fn embedded(&self) -> bool {
         self.access().is_ok_and(|s| s.embedded)
     }
-    pub fn read(
-        &self,
-        bytes: &mut [u8],
-        size: (u32, u32),
-        last: &mut u64,
-    ) -> io::Result<(usize, u32, u32)> {
+    pub fn read(&self, size: (u32, u32), last: &mut u64) -> io::Result<NativeFrame> {
         let access = self.access()?;
         let src = self.source(&access)?;
         if src.size()? != size {
             return Err(io::Error::other("PipeWire 显示模式已变化"));
         }
-        let rc =
-            unsafe { vnt_pw_read(src.video.0.as_ptr(), bytes.as_mut_ptr(), bytes.len(), last) };
+        let mut handle = std::ptr::null_mut();
+        let (mut width, mut height, mut fourcc) = (0, 0, 0);
+        let mut dma = false;
+        let rc = unsafe {
+            vnt_pw_read(
+                src.video.0.as_ptr(),
+                &mut handle,
+                last,
+                &mut width,
+                &mut height,
+                &mut fourcc,
+                &mut dma,
+            )
+        };
         if rc < 0 {
             // A resize can change the native buffer size between the two calls.
             if src.size().is_err() {
@@ -382,13 +404,24 @@ impl Binding {
             }
             return Err(denied());
         }
-        if !access.active.load(Ordering::Acquire) {
-            return Err(denied());
-        }
         if rc == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok((bytes.len(), size.0, size.1))
+        let handle = NonNull::new(handle).ok_or_else(denied)?;
+        let frame = NativeFrame::new(
+            handle,
+            Arc::downgrade(&src.video),
+            (width, height),
+            dma,
+            fourcc,
+        );
+        if !access.active.load(Ordering::Acquire) {
+            return Err(denied());
+        }
+        if (width, height) != size {
+            return Err(io::Error::other("PipeWire 显示模式已变化"));
+        }
+        Ok(frame)
     }
     pub fn cursor(&self, meta: &mut [i32; 7], pixels: &mut [u32]) -> bool {
         let Ok(access) = self.access() else {

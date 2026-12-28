@@ -87,6 +87,15 @@ impl CursorImageObserver {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub fn frame_cursor(frame: &crate::CapturedFrame) -> Option<pb::CursorUpdate> {
+    if frame.cursor_embedded {
+        return None;
+    }
+    let monitor = frame.source_monitor.as_ref()?;
+    sample(&monitor.name, None).filter(|u| u.visible && u.shape.is_some())
+}
+
 /// Explicit CPU fallback for peers without independent cursor composition.
 /// DXGI may expose the pointer as a separate plane even when WGC embeds it.
 pub fn embed_cursor(
@@ -94,13 +103,7 @@ pub fn embed_cursor(
 ) -> Result<Option<crate::CapturedFrame>, crate::CaptureError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        if frame.cursor_embedded {
-            return Ok(None);
-        }
-        let Some(monitor) = frame.source_monitor.as_ref() else {
-            return Ok(None);
-        };
-        let Some(update) = sample(&monitor.name, None).filter(|u| u.visible) else {
+        let Some(update) = frame_cursor(frame) else {
             return Ok(None);
         };
         let Some(shape) = update.shape else {
@@ -133,7 +136,6 @@ pub fn embed_cursor(
             }
         }
         Ok(Some(crate::CapturedFrame {
-            #[cfg(windows)]
             native: None,
             cursor_embedded: true,
             source_monitor: frame.source_monitor.clone(),

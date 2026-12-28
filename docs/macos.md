@@ -45,9 +45,9 @@ ad-hoc 签名的应用身份绑定到具体构建。修改代码并重新打包�
 
 ## 功能边界
 
-支持多屏和区域共享、屏幕拆分窗口、TCP / TCP+UDP / QUIC / VNT、H.264 / HEVC 硬件编码、H.264 软件兜底、文本/图片双向剪贴板和系统音频。主控通过 FFmpeg VideoToolbox / 软件解码和 Metal 纹理导入的真实样本探测能力，H.264 是互通基线。Mac 被控端不提供 AV1 编码。
+支持多屏和区域共享、屏幕拆分窗口、QUIC 直连和 VNT 组网、H.264 / HEVC 硬件编码、文本/图片双向剪贴板和系统音频。主控通过 FFmpeg VideoToolbox / 软件解码和 Metal 纹理导入的真实样本探测能力，H.264 是互通基线。Mac 被控端仅使用 VideoToolbox 硬件编码。主控请选「自动」或「硬件」。选择「软件」时握手会返回原因。
 
-ScreenCaptureKit 通过四槽 GPU 复制池发布原生帧，慢消费者不持有系统采集缓冲。Metal 完成裁剪、缩放和 BT.709 limited NV12 转换，再提交 VideoToolbox；软件编码按需回读。码率更新仅在 VideoToolbox 接受设置时报告热应用；尺寸、GOP 或画质变更先建立替代实例，失败保留当前实例。编码样本成功才上报能力。
+ScreenCaptureKit 通过四槽 GPU 复制池发布原生帧，慢消费者不持有系统采集缓冲。Metal 完成裁剪、缩放、色彩转换、变化检测和区域图集拼装，直接向 VideoToolbox 提交像素缓冲。创建编码器时强制使用硬件加速，在准备完成后再次核验硬件状态。码率更新仅在 VideoToolbox 接受设置时报告热应用；尺寸、GOP 或画质变更先建立替代实例，失败保留当前实例。编码样本成功才上报能力。
 
 显示使用原生 Metal，与 Windows 共用 Rust 生命周期接口。四槽展示纹理独立于解码参考帧，取得 drawable 后选择最新帧；三 drawable 池配合单个 GPU 未完成的提交，保留垂直同步，以 drawable 可用性控制后续提交，不等待呈现通知回调。关闭远程窗口时后台停止展示和解码，主线程保持响应，随后移除原生视图并销毁窗口。提交完成和屏幕实际显示保持不同统计语义。设备错误走原有恢复及同格式软解路径，已移除 wgpu。Apple M1 Pro 上的目标编译、Metal 离屏渲染、VideoToolbox 编解码和真实采集回归已通过，具体结果及待验收范围见[本机验证记录](macos-validation-20261206.md)。
 
@@ -63,7 +63,7 @@ macOS 被控由当前用户进程提供，不提供开机服务或登录界面�
 
 ## 本地构建
 
-需要 Apple Silicon Mac、Xcode Command Line Tools、Rust stable，以及 Node 22.13+（22.x）或 24+。Opus 使用上游 portable 源码清单经系统 C 编译器静态构建，macOS 不要求安装 CMake；OpenH264 随 Rust 依赖静态构建。
+需要 Apple Silicon Mac、Xcode Command Line Tools、Rust stable，以及 Node 22.13+（22.x）或 24+。Opus 使用上游 portable 源码清单经系统 C 编译器静态构建。打包 SDK 时使用 CMake 构建 C++ 示例。
 
 ```sh
 npm ci

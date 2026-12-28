@@ -6,8 +6,7 @@
 //! - `x264`：按需获取运行库的独立 H.264 编码进程
 //!
 //! 协商入口 [`probe_caps`] 输出本机编码能力，供服务端与客户端解码列表求交集；
-//! 被控端关闭硬件编码时由上层过滤掉 `hardware` 能力并用
-//! [`create_encoder`] 的 `hardware = false` 走纯软件路径。
+//! Windows 和 Linux 可以关闭硬件编码。macOS 仅提供经过验证的 VideoToolbox 硬件编码。
 
 pub mod color;
 pub mod dependencies;
@@ -24,15 +23,19 @@ pub mod native;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod openh264_enc;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxInput;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
 use vnt_proto::negotiate::EncoderCap;
 
 #[cfg(windows)]
+pub use native::RegionImage;
+#[cfg(windows)]
 pub use screencap::NativeFrame;
+#[cfg(target_os = "macos")]
+pub use videotoolbox::RegionImage;
 #[cfg(target_os = "macos")]
 pub use vnt_macos::NativeFrame;
 
@@ -144,21 +147,50 @@ pub enum EncodeError {
 
 /// 视频编码器。实现方保证 `Send`；调用方应固定在单线程使用（COM 线程模型）。
 pub trait VideoEncoder: Send {
+    #[cfg(target_os = "macos")]
+    fn set_color_depth(&mut self, _depth: u32) {}
+
+    /// Transform the original Linux desktop on the encoder GPU. A stale
+    /// PipeWire lease is skipped before it can reach the codec reference chain.
+    #[cfg(target_os = "linux")]
+    fn encode_linux(
+        &mut self,
+        _input: LinuxInput<'_>,
+        _pts_ms: u64,
+        _out: &mut Vec<EncodedPacket>,
+    ) -> Result<bool, EncodeError> {
+        Err(EncodeError::Unsupported)
+    }
+
     /// Apply a per-picture QP on an existing constant-QP atlas encoder.
     /// Backends with session-only QP settings need a new IDR instead.
     fn set_atlas_qp(&mut self, _qp: u8) -> bool {
         false
     }
-    /// Prepare the exact cropped encoder surface for region comparison. A
-    /// following native encode may consume that surface without another blit.
     #[cfg(any(windows, target_os = "macos"))]
-    fn region_pixels(
+    fn region_image(
         &mut self,
         _frame: &NativeFrame,
         _crop: [u32; 4],
-        _pixels: &mut Vec<u8>,
+        _current: &mut RegionImage,
+        _previous: Option<&RegionImage>,
+        _mask: &mut Vec<u32>,
     ) -> Result<bool, EncodeError> {
         Ok(false)
+    }
+    #[cfg(windows)]
+    fn atlas_device(&self) -> usize {
+        0
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn encode_atlas(
+        &mut self,
+        _image: &RegionImage,
+        _plan: &vnt_regions::Plan,
+        _pts: u64,
+        _out: &mut Vec<EncodedPacket>,
+    ) -> Result<(), EncodeError> {
+        Err(EncodeError::Unsupported)
     }
     /// Enable independently delivered output. Synchronous backends need no wakeup.
     fn independent_output(&self) -> bool {
@@ -333,16 +365,6 @@ pub fn probe_caps() -> Vec<EncoderCap> {
                 });
             }
         }
-        if openh264_enc::OpenH264Encoder::new().is_ok_and(|mut e| sample_support(&mut e)) {
-            caps.push(EncoderCap {
-                hevc_hdr: false,
-                hevc_hdr444: false,
-                hevc444: false,
-                codec: vnt_proto::Codec::H264,
-                hardware: false,
-                name: "openh264".into(),
-            });
-        }
     }
     if caps
         .iter()
@@ -442,18 +464,10 @@ pub fn create_encoder_for_mode(
     }
     #[cfg(target_os = "macos")]
     {
-        if mode != EncoderMode::Software {
-            match videotoolbox::VtEncoder::new(codec) {
-                Ok(e) => return Ok(Box::new(e)),
-                Err(error) if mode == EncoderMode::Hardware => return Err(error),
-                Err(_) => {}
-            }
+        if mode == EncoderMode::Software {
+            return Err(EncodeError::Unsupported);
         }
-        if codec == vnt_proto::Codec::H264 {
-            Ok(Box::new(openh264_enc::OpenH264Encoder::new()?))
-        } else {
-            Err(EncodeError::Unsupported)
-        }
+        Ok(Box::new(videotoolbox::VtEncoder::new(codec)?))
     }
     #[cfg(target_os = "linux")]
     {
@@ -610,6 +624,24 @@ mod parameter_tests {
 
 #[cfg(test)]
 mod software_encoder_policy_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_only_advertises_and_creates_hardware_encoders() {
+        for codec in [vnt_proto::Codec::H264, vnt_proto::Codec::Hevc] {
+            assert!(matches!(
+                super::create_encoder(codec, false),
+                Err(super::EncodeError::Unsupported)
+            ));
+        }
+        for cap in super::probe_caps() {
+            assert!(cap.hardware);
+            assert_eq!(cap.name, "VideoToolbox");
+            let encoder = super::create_encoder(cap.codec, true).unwrap();
+            assert!(encoder.is_hardware());
+            assert_eq!(encoder.name(), "VideoToolbox");
+        }
+    }
+
     #[test]
     fn av1_has_no_software_encoder() {
         assert!(matches!(

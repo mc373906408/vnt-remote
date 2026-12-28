@@ -528,6 +528,11 @@ struct Link {
     cancel: CancellationToken,
     generation: u64,
 }
+
+fn ends_session(msg: &Msg) -> bool {
+    matches!(msg, Msg::SessionEnd(_) | Msg::Denied(_))
+}
+
 struct Supervisor {
     server: Option<(SessionListener, IpAddr)>,
     address: Option<Dialer>,
@@ -687,6 +692,7 @@ impl Supervisor {
                 let msg = tokio::select! { _=stop.cancelled()=>return, msg=rx.recv()=>match msg { Some(m)=>m, None=>return } };
                 let result = tokio::select! { _=stop.cancelled()=>return, result=tokio::time::timeout(Duration::from_secs(5), writer.send(&msg))=>result };
                 if !matches!(result, Ok(Ok(()))) { break; }
+                if ends_session(&msg) { return; }
             }
             let _ = events.send(Event::Down { kind, generation }).await;
         });
@@ -992,15 +998,25 @@ impl Supervisor {
                 self.pending[FILES] = None;
             }
         }
-        let ending = matches!(msg, Msg::SessionEnd(_) | Msg::Denied(_));
-        match self.links[kind].as_ref().unwrap().tx.try_send(msg) {
+        let tx = &self.links[kind].as_ref().unwrap().tx;
+        if ends_session(&msg) {
+            // Keep the writer alive through the final write, including queue
+            // backpressure. A stalled peer still has the normal write deadline.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                if tx.send(msg).await.is_ok() {
+                    tx.closed().await;
+                    // A QUIC write only queues bytes. Keep the endpoint alive
+                    // for the existing drain interval after the writer finishes.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            return Ok(false);
+        }
+        match tx.try_send(msg) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(msg)) => self.pending[kind] = Some(msg),
             Err(mpsc::error::TrySendError::Closed(_)) => self.down(kind)?,
-        }
-        if ending {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return Ok(false);
         }
         Ok(true)
     }
@@ -1483,7 +1499,7 @@ impl Supervisor {
                         // Preserve that reply instead of letting the biased
                         // closed branch discard it and start peer recovery.
                         while let Ok(message) = control.try_recv() {
-                            if matches!(&message, Msg::Denied(_) | Msg::SessionEnd(_)) {
+                            if ends_session(&message) {
                                 self.outgoing(message, CONTROL).await?;
                                 break;
                             }

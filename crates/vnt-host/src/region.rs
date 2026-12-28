@@ -62,7 +62,6 @@ impl Cropper {
             return None;
         }
         let out = self.output.get_or_insert_with(|| CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,
@@ -150,7 +149,6 @@ mod tests {
             height: 64,
         };
         let frame = CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: Some(vnt_capture::MonitorInfo {
                 index: 0,

@@ -7,7 +7,9 @@ use std::{
 };
 use vnt_proto::pb;
 pub mod portal;
+mod video_frame;
 pub use arboard::{Clipboard, Error as ClipboardError};
+pub use video_frame::{DmaBuf, NativeFrame};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -142,9 +144,22 @@ impl ScreenGrabber {
     pub fn cursor_embedded(&self) -> bool {
         self.monitor.source.as_ref().is_some_and(|s| s.embedded())
     }
+    pub fn next_native_frame(&mut self) -> io::Result<Option<std::sync::Arc<NativeFrame>>> {
+        self.monitor.source.as_ref().map_or(Ok(None), |source| {
+            source
+                .read(self.monitor.size()?, &mut self.last)
+                .map(std::sync::Arc::new)
+                .map(Some)
+        })
+    }
     pub fn read(&mut self, output: &mut [u8]) -> io::Result<(usize, u32, u32)> {
-        if let Some(source) = &self.monitor.source {
-            return source.read(output, self.monitor.size()?, &mut self.last);
+        if let Some(frame) = self.next_native_frame()? {
+            let pixels = frame.cpu_pixels()?;
+            if pixels.len() != output.len() {
+                return Err(io::Error::other("PipeWire 画面尺寸已变化"));
+            }
+            output.copy_from_slice(pixels);
+            return Ok((pixels.len(), frame.width, frame.height));
         }
         if self.check_at.elapsed() >= std::time::Duration::from_millis(500) {
             let current = Monitor::from_index(self.monitor.index)?;

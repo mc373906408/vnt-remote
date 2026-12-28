@@ -190,6 +190,9 @@ pub unsafe extern "C" fn vnt_host_start(engine: Option<&Engine>, options: *const
     ffi(|| {
         let engine = engine.ok_or("invalid engine")?;
         let opts: HostOptions = parse(options)?;
+        if cfg!(target_os = "macos") && !opts.hardware_encode {
+            return Err("macOS requires VideoToolbox hardware encoding".into());
+        }
         if opts.port == 0 || opts.password.len() > 1024 {
             return Err("invalid port or password length".into());
         }

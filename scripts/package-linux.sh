@@ -15,7 +15,7 @@ install -Dm644 desktop/icons/64x64.png "$stage/usr/share/icons/hicolor/64x64/app
 install -Dm644 desktop/vnt-remote.desktop "$stage/usr/share/applications/vnt-remote.desktop"
 licenses="$stage/usr/share/doc/vnt-remote"
 install -Dm644 LICENSE "$licenses/copyright"
-install -m644 vendor/gpui/LICENSE-APACHE desktop/licenses/openh264-LICENSE.txt "$licenses/"
+install -m644 vendor/gpui/LICENSE-APACHE "$licenses/"
 install -m644 vendor/vnt-core/LICENSE "$licenses/vnt-core.txt"
 install -m644 vendor/opus/COPYING "$licenses/opus.txt"
 install -m644 crates/vnt-regions/LICENSE "$licenses/uulan.txt"

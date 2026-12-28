@@ -918,6 +918,7 @@ async fn full_loop_hardware_av1_video_over_ws_bridge() {
 }
 
 /// The host chooses the independent H.264 encoder with hardware off.
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_loop_software_h264_video_over_ws_bridge() {
     video_over_ws_bridge_with_encoding(true, vec!["h264".into()], false).await;
@@ -949,6 +950,9 @@ async fn video_over_ws_bridge_with_encoding(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scaled_desktop_video_over_quic_with_software_and_hardware_encoders() {
     for hardware in [false, true] {
+        if cfg!(target_os = "macos") && !hardware {
+            continue;
+        }
         video_over_ws_bridge_with_resolution(
             false,
             vec!["h264".into()],

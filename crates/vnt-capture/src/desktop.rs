@@ -307,7 +307,6 @@ pub(crate) fn spawn(
                         orientation: 0,
                     };
                     let frame = CapturedFrame {
-                        #[cfg(any(windows, target_os = "macos"))]
                         native: None,
                         source_monitor: Some(crate::synthetic_monitor(
                             desktop.configured_monitor,
@@ -460,9 +459,8 @@ fn capture(
         let captured_at = Instant::now();
         #[cfg(windows)]
         let native = grabber.next_native_frame_wait(pacer.capture_timeout_ms());
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let native = grabber.next_native_frame();
-        #[cfg(any(windows, target_os = "macos"))]
         let native = match native {
             Ok(native) => native,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -472,17 +470,20 @@ fn capture(
             Err(e) => return Err(CaptureError::Grab(e.to_string())),
         };
         let need = w as usize * h as usize * 4;
-        #[cfg(any(windows, target_os = "macos"))]
         let need = if native.is_some() { 0 } else { need };
         let mut bgra = buffer.pixels(need);
-        #[cfg(any(windows, target_os = "macos"))]
         let grabbed = if let Some(native) = &native {
             Ok((0, native.width, native.height))
         } else {
-            grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA)
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                grabber.read(&mut bgra)
+            }
         };
-        #[cfg(target_os = "linux")]
-        let grabbed = grabber.read(&mut bgra);
         #[cfg(target_os = "linux")]
         let source_captured_at = captured_at;
         let (len, width, height) = match grabbed {
@@ -512,7 +513,6 @@ fn capture(
         #[cfg(windows)]
         let capture_ms = source_captured_at.elapsed().as_millis() as u32;
         let frame = buffer.share(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native,
             source_monitor: Some(live_monitor(&selected)?),
             desktop_generation: target.generation,
@@ -637,7 +637,6 @@ mod tests {
         d.failed(failed.generation, "retry");
         assert_eq!(d.snapshot().changed_at, failed.changed_at);
         assert!(!p.publish(Arc::new(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: old,
@@ -813,7 +812,6 @@ mod region_view_tests {
         };
         let view = DesktopCapture::region_view(base.clone(), region);
         let mut frame = CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: Some(monitor),
             desktop_generation: base.snapshot().generation,

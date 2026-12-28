@@ -10,7 +10,6 @@ thiserror = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 vnt-proto = { path = "../vnt-proto" }
-screencap = { workspace = true }
 
 [[bin]]
 name = "capture-bench"
@@ -21,12 +20,17 @@ name = "capture-motion-bench"
 path = "src/bin/capture_motion_bench.rs"
 
 [target.'cfg(windows)'.dependencies]
+screencap = { workspace = true }
 windows = { workspace = true, features = ["Win32_UI_HiDpi", "Win32_Security"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+screencap = { workspace = true }
 vnt-macos = { path = "../vnt-macos" }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 vnt-linux = {path="../vnt-linux"}
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+screencap = { workspace = true }

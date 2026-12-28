@@ -18,7 +18,7 @@ PipeWire 按顺序提交两个格式。第一个必须匹配线性 DMA-BUF 修�
 
 VA-API 和 NVDEC 仅将硬件帧交给最新画面槽。SDK 在取帧任务中按需将该画面读入独立的 NV12 池，窗口、预览和 SDK 共用同一画面的回读结果。池按硬件分配尺寸创建，公开可见尺寸和真实步长。三张外部租约之外预留当前画面、在途回读和窗口使用的空间。旧租约延迟释放时只占用主存。
 
-NVENC 调整 CBR 时在同一编码线程更新 FFmpeg 上下文的平均码率、上限和 VBV 大小。OpenH264 在初始化后调用 SetOption。仅峰值变化时 CBR 参数保持不变。VA-API 调整平均码率或编码尺寸变化时重建编码器并刷新视频代次。被控端的首次输入成功回执只确认当前桌面，桌面身份变化、暂停和重连仍使旧输入失效。
+NVENC 和 libx264 调整 CBR 时在同一编码线程更新 FFmpeg 上下文的平均码率、上限和 VBV 大小。仅峰值变化时 CBR 参数保持不变。VA-API 调整平均码率或编码尺寸变化时重建编码器并刷新视频代次。DMA-BUF 导入与共享内存上传见[编码输入](2026-12-28-gpu-encoder-input.md)。被控端的首次输入成功回执只确认当前桌面，桌面身份变化、暂停和重连仍使旧输入失效。
 
 ## 关联笔记审计
 
@@ -42,7 +42,7 @@ Ubuntu 24.04 使用 Mutter 46.2 嵌套 Wayland、发行版 GNOME Portal 46.2 与
 
 在 NVIDIA 机器上运行 vnt-render 的 linux_deferred_readback_recycles_without_pinning_decoder_surfaces，H.264 和 HEVC 均覆盖硬件表面的延迟读取、单帧多次复用、六槽用尽、归还和解码器销毁后的有效性。
 
-在 Ubuntu 24.04.5、Intel UHD 770（8086:a780）和 iHD 24.1.0 上解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52185666187)。Xvfb 的 1920×1080 移动画面经 QUIC 回环，两端实际使用 FFmpeg VA-API。每轮预热 4 秒，再交付至少 60 秒。H.264 与 HEVC 分别取得 3584、3558 张独立 NV12，交付率为 59.733、59.299 fps，准备时间 P95 为 7.977、7.841 ms。两轮显式读取并释放每张帧，结束时无租约，停顿为零。原始统计在本地 `target/verify030-resume/intel-uhd770-vaapi-1080p60.json`。AMD VA-API 实机仍待验收。
+在 Ubuntu 24.04.5、Intel UHD 770（8086:a780）和 iHD 24.1.0 上解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52185666187)。Xvfb 的 1920×1080 移动画面经 QUIC 回环，两端实际使用 FFmpeg VA-API。每轮预热 4 秒，再交付至少 60 秒。H.264 与 HEVC 分别取得 3584、3558 张独立 NV12，交付率为 59.733、59.299 fps，准备时间 P95 为 7.977、7.841 ms。两轮显式读取并释放每张帧，结束时无租约，停顿为零。原始统计在本地 `target/verify030-resume/intel-uhd770-vaapi-1080p60.json`。本次免除 AMD 实机验收。
 
 ## Consequences
 

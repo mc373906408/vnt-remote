@@ -1,6 +1,6 @@
 //! BGRA → NV12/I420 色彩转换（BT.709 limited range）。
 //!
-//! MF 编码器接受 NV12 输入，openh264 需要 I420（三平面）。
+//! MF 编码器接受 NV12 输入，x264 需要 I420（三平面）。
 //!
 //! 主路径由 `yuv` 按 CPU 特性选择 SIMD 实现，借用调用方缓冲直接写入，
 //! 无每帧分配。与标量参考计算的输出相差不超过 1 LSB。
@@ -17,6 +17,7 @@ const MATRIX: YuvStandardMatrix = YuvStandardMatrix::Bt709;
 /// 精度/速度均衡模式（`Fast` 有可感知画质损失，本场景不值得）。
 const MODE: YuvConversionMode = YuvConversionMode::Balanced;
 
+#[cfg(windows)]
 pub(crate) fn atlas_to_i420(
     nv12: &[u8],
     pixels: usize,
@@ -194,7 +195,7 @@ fn i420_scalar(bgra: &[u8], width: usize, height: usize, i420: &mut [u8]) {
     let pairs = width / 2;
     let row_bytes = width * 4;
     let (y, uv) = i420.split_at_mut(width * height);
-    // 平面尺寸约定 (h/2)*(w/2)：与 openh264 的 YUVSlices 切片一致
+    // I420 的两个色度平面各占 (h/2)*(w/2) 字节。
     let (u, v) = uv.split_at_mut((height / 2) * (width / 2));
     let mut u_rows = u.chunks_exact_mut(pairs);
     let mut v_rows = v.chunks_exact_mut(pairs);

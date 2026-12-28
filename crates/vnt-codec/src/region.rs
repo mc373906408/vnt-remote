@@ -2,7 +2,6 @@
 //! provisional encoder inputs: only the transport permit can advance the base.
 use crate::{create_encoder_for_mode, EncodeError, EncodeParams, EncodedPacket, VideoEncoder};
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use vnt_proto::{pb::EncoderMode, Codec};
 use vnt_regions::{
     coder::{Job, RegionCoder, Step},
@@ -13,60 +12,17 @@ use vnt_regions::{
 struct Picture {
     high: Vec<u8>,
     low: Vec<u8>,
-    #[cfg(windows)]
-    content_id: u64,
-    #[cfg(windows)]
-    damage: Option<screencap::DesktopDamage>,
+    #[cfg(any(windows, target_os = "macos"))]
+    gpu: Option<crate::RegionImage>,
 }
 impl Picture {
-    #[cfg(windows)]
-    fn convert_staged(&mut self, frame: &crate::NativeFrame, previous: Option<&Picture>) -> bool {
-        let Some((pixels, stride)) = frame.staged_bgra() else {
-            return false;
-        };
-        let (width, height) = (frame.width as usize, frame.height as usize);
-        let len = width * height * 3 / 2;
-        let mut area = [0, 0, frame.width, frame.height];
-        let damage = frame.damage.filter(|d| {
-            previous.is_some_and(|p| p.content_id == d.previous_id && p.high.len() == len)
-                && d.bounds[2] <= frame.width
-                && d.bounds[3] <= frame.height
-        });
-        if let (Some(delta), Some(base)) = (damage, previous) {
-            // In steady state scratch is one picture older than the committed
-            // base. Reconvert the union instead of copying an entire 4K image.
-            area = delta.bounds;
-            if let Some(older) = base.damage.filter(|d| d.previous_id == self.content_id) {
-                area[1] = area[1].min(older.bounds[1]);
-                area[3] = area[3].max(older.bounds[3]);
-            } else if self.content_id != base.content_id {
-                self.high.clone_from(&base.high);
-            }
+    fn cpu_planes(&self, p: &EncodeParams) -> Option<BiPlanar<'_>> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.gpu.is_some() {
+            return None;
         }
-        // Match the chroma phase of the whole image even for odd window edges.
-        // yuv processes complete pairs of pitched rows. Always supply full
-        // scanlines, including the last one when a window touches the bottom.
-        let y = (area[1] & !1) as usize;
-        let end = area[3].next_multiple_of(2) as usize;
-        self.high.resize(len, 0);
-        self.content_id = 0;
-        self.damage = None;
-        let (luma, uv) = self.high.split_at_mut(width * height);
-        if !crate::color::nv12_with_stride(
-            &pixels[y * stride..end * stride],
-            stride,
-            width,
-            end - y,
-            &mut luma[y * width..end * width],
-            &mut uv[y / 2 * width..end / 2 * width],
-        ) {
-            return false;
-        }
-        self.content_id = frame.content_id();
-        self.damage = damage;
-        true
+        Some(self.planes(p))
     }
-
     fn planes(&self, p: &EncodeParams) -> BiPlanar<'_> {
         let w = p.width as usize;
         let n = w * p.height as usize;
@@ -81,21 +37,6 @@ impl Picture {
             p.full_chroma,
         )
         .unwrap();
-        #[cfg(windows)]
-        let image = if let Some(damage) = self.damage {
-            let [x, y, right, bottom] = damage.bounds;
-            image.with_damage(
-                vnt_regions::Rect {
-                    x: x as u16,
-                    y: y as u16,
-                    w: (right - x) as u16,
-                    h: (bottom - y) as u16,
-                },
-                damage.motion,
-            )
-        } else {
-            image
-        };
         if p.hdr {
             let (y, uv) = self.low.split_at(n);
             image.with_low_bits(y, uv).unwrap()
@@ -123,6 +64,7 @@ impl Track {
         size: Size,
         kbps: u32,
         qp: u8,
+        #[cfg(windows)] gpu: Option<&crate::native::RegionImage>,
     ) -> Result<Self, EncodeError> {
         let mut params = EncodeParams::new(
             size.0.into(),
@@ -133,44 +75,25 @@ impl Track {
         params.gop = u16::MAX.into();
         params.hdr = stream.hdr;
         params.atlas_qp = qp;
+        #[cfg(windows)]
+        if let Some(image) = gpu {
+            return Ok(Self {
+                encoder: image.atlas_encoder(codec, &params)?,
+                qp,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        if mode == EncoderMode::Hardware {
+            let encoder = crate::videotoolbox::VtEncoder::configured(codec, params)?;
+            return Ok(Self {
+                encoder: Box::new(encoder),
+                qp,
+            });
+        }
         let mut encoder = create_encoder_for_mode(codec, mode)?;
         encoder.configure(&params)?;
         Ok(Self { encoder, qp })
     }
-}
-
-// Keep creation off the capture thread. The sender closes when the last size
-// is ready, and a discarded stream stops the worker at its next handoff.
-fn warm_atlases(
-    codec: Codec,
-    mode: EncoderMode,
-    params: EncodeParams,
-) -> Option<Receiver<(Size, Track)>> {
-    if mode == EncoderMode::Software || params.width * params.height < 512 * 384 {
-        return None;
-    }
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("region-warmup".into())
-        .spawn(move || {
-            for size in vnt_regions::atlas_sizes(true, params.width as u16, params.height as u16) {
-                let Ok(track) = Track::open(
-                    codec,
-                    mode,
-                    params,
-                    size,
-                    4000,
-                    vnt_regions::coder::ATLAS_QP,
-                ) else {
-                    break;
-                };
-                if tx.send((size, track)).is_err() {
-                    break;
-                }
-            }
-        })
-        .ok()?;
-    Some(rx)
 }
 
 pub enum RegionAction {
@@ -184,15 +107,28 @@ pub struct RegionEncoder {
     mode: EncoderMode,
     coder: RegionCoder,
     tracks: HashMap<Size, Track>,
-    warming: Option<Receiver<(Size, Track)>>,
     previous: Option<Picture>,
     pending: VecDeque<Pending>,
     scratch: Picture,
     #[cfg(any(windows, target_os = "macos"))]
-    packed: Vec<u8>,
+    tiles: Vec<u32>,
 }
 fn invalid(message: &str) -> EncodeError {
     EncodeError::Encode(message.into())
+}
+
+/// The wire rectangles point from the atlas into the desktop. The GPU gathers
+/// in the opposite direction, from desktop pixels into atlas coordinates.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn atlas_copies(plan: &vnt_regions::Plan) -> Result<Vec<[u32; 6]>, EncodeError> {
+    if plan.copies.is_empty() || plan.copies.len() > 8192 {
+        return Err(EncodeError::Unsupported);
+    }
+    Ok(plan
+        .copies
+        .iter()
+        .map(|m| [m.src_x, m.src_y, m.dst.x, m.dst.y, m.dst.w, m.dst.h].map(u32::from))
+        .collect())
 }
 impl RegionEncoder {
     pub fn new(params: EncodeParams, codec: Codec, mode: EncoderMode, caps: u32) -> Option<Self> {
@@ -207,38 +143,21 @@ impl RegionEncoder {
             return None;
         }
         params.validate().ok()?;
-        let mut coder = RegionCoder::new(params.width as u16, params.height as u16, true)
+        let coder = RegionCoder::new(params.width as u16, params.height as u16, true)
             .with_dual_atlas(caps & vnt_proto::VIDEO_CAP_DUAL_ATLAS != 0)
             .with_chroma_444(params.full_chroma);
-        let warming = warm_atlases(codec, mode, params);
-        coder.atlases_ready(warming.is_none());
         Some(Self {
             params,
             codec,
             mode,
             coder,
             tracks: HashMap::new(),
-            warming,
             previous: None,
             pending: VecDeque::new(),
             scratch: Picture::default(),
             #[cfg(any(windows, target_os = "macos"))]
-            packed: Vec::new(),
+            tiles: Vec::new(),
         })
-    }
-    fn collect_atlases(&mut self) {
-        while let Some(rx) = &self.warming {
-            match rx.try_recv() {
-                Ok((size, track)) => {
-                    self.tracks.entry(size).or_insert(track);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.warming = None;
-                    self.coder.atlases_ready(true);
-                }
-            }
-        }
     }
     pub fn reset(&mut self) {
         self.coder.reset();
@@ -258,10 +177,6 @@ impl RegionEncoder {
         if !self.pending.is_empty() {
             return None;
         }
-        self.collect_atlases();
-        if self.warming.is_some() {
-            return Some(std::time::Duration::from_millis(16));
-        }
         self.coder
             .refine_due(now)
             .map(std::time::Duration::from_micros)
@@ -273,62 +188,17 @@ impl RegionEncoder {
         frame: &crate::NativeFrame,
         crop: [u32; 4],
     ) -> Result<bool, EncodeError> {
-        let started = std::time::Instant::now();
-        #[cfg(windows)]
-        {
-            if !self.params.hdr
-                && !self.params.full_chroma
-                && crop == [0, 0, frame.width, frame.height]
-                && (frame.width, frame.height) == (self.params.width, self.params.height)
-                && self.scratch.convert_staged(frame, self.previous.as_ref())
-            {
-                if std::env::var_os("VNT_REGION_PROFILE").is_some() {
-                    eprintln!(
-                        "FAST {} {} {}",
-                        started.elapsed().as_micros(),
-                        self.scratch.damage.is_some() as u8,
-                        self.scratch.damage.is_some_and(|d| d.motion.is_some()) as u8
-                    );
-                }
-                return Ok(true);
-            }
-            self.scratch.content_id = 0;
-            self.scratch.damage = None;
-        }
-        if !encoder.region_pixels(frame, crop, &mut self.packed)? {
+        if !encoder.is_hardware() {
             return Ok(false);
         }
-        if std::env::var_os("VNT_REGION_PROFILE").is_some() {
-            eprintln!("READ {}", started.elapsed().as_micros());
-        }
-        let p = &self.params;
-        let n = p.width as usize * p.height as usize * 3 / if p.full_chroma { 1 } else { 2 };
-        if self.packed.len() != n * if p.hdr { 2 } else { 1 } {
-            return Err(invalid("区域图像平面长度错误"));
-        }
-        if p.hdr {
-            self.scratch.high.resize(n, 0);
-            self.scratch.low.resize(n, 0);
-            for ((high, low), word) in self
-                .scratch
-                .high
-                .iter_mut()
-                .zip(&mut self.scratch.low)
-                .zip(self.packed.as_chunks::<2>().0)
-            {
-                *high = word[1];
-                *low = word[0] & 0xc0;
-            }
-        } else {
-            std::mem::swap(&mut self.scratch.high, &mut self.packed);
-        }
-        Ok(true)
+        let current = self.scratch.gpu.get_or_insert_with(Default::default);
+        let previous = self.previous.as_ref().and_then(|p| p.gpu.as_ref());
+        encoder.region_image(frame, crop, current, previous, &mut self.tiles)
     }
     pub fn bgra(&mut self, bgra: &[u8]) -> Result<(), EncodeError> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            self.scratch.content_id = 0;
-            self.scratch.damage = None;
+            self.scratch.gpu = None;
         }
         let (w, h) = (self.params.width as usize, self.params.height as usize);
         if self.params.hdr || self.params.full_chroma || bgra.len() != w * h * 4 {
@@ -339,16 +209,40 @@ impl RegionEncoder {
         Ok(())
     }
     pub fn plan(&mut self, pts: u64, now: u64, force: bool) -> Result<RegionAction, EncodeError> {
-        self.collect_atlases();
         let p = &self.params;
         let busy = !self.pending.is_empty();
         if self.pending.len() >= 2 || (force && busy) {
             return Ok(RegionAction::Skip);
         }
-        let prev = self.previous.as_ref().map(|image| image.planes(p));
-        let cur = self.scratch.planes(p);
         let started = std::time::Instant::now();
-        let step = self.coder.plan(prev, cur, force, p.bitrate_kbps, now, busy);
+        let step = if let Some(cur) = self.scratch.cpu_planes(p) {
+            let prev = self.previous.as_ref().and_then(|image| image.cpu_planes(p));
+            self.coder.plan(prev, cur, force, p.bitrate_kbps, now, busy)
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                #[cfg(windows)]
+                let motion = self.scratch.gpu.as_ref().unwrap().motion;
+                #[cfg(target_os = "macos")]
+                let motion = None;
+                let plan = self
+                    .previous
+                    .as_ref()
+                    .and_then(|base| base.gpu.as_ref())
+                    .and_then(|_| {
+                        vnt_regions::analyze_tiles(
+                            p.width as u16,
+                            p.height as u16,
+                            p.full_chroma,
+                            &self.tiles,
+                            motion,
+                        )
+                    });
+                self.coder.plan_gpu(plan, force, p.bitrate_kbps, now, busy)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            unreachable!()
+        };
         if std::env::var_os("VNT_REGION_PROFILE").is_some() {
             eprintln!("PLAN {}", started.elapsed().as_micros());
         }
@@ -356,9 +250,11 @@ impl RegionEncoder {
             // An exact comparison proved that the committed pixels did not
             // change. Keep DXGI's next delta usable without advancing the wire ID.
             #[cfg(windows)]
-            if let Some(base) = &mut self.previous {
-                base.content_id = self.scratch.content_id;
-                base.damage = None;
+            if let (Some(base), Some(image)) = (
+                self.previous.as_mut().and_then(|p| p.gpu.as_mut()),
+                self.scratch.gpu.as_ref(),
+            ) {
+                base.source_id = image.source_id;
             }
             return Ok(RegionAction::Skip);
         }
@@ -366,18 +262,14 @@ impl RegionEncoder {
         self.prepare(step, image, pts, now, false)
     }
     pub fn refine(&mut self, pts: u64, now: u64) -> Result<RegionAction, EncodeError> {
-        self.collect_atlases();
-        if self.warming.is_some() {
-            return Ok(RegionAction::Skip);
-        }
         let Some(image) = self.previous.as_ref() else {
             return Ok(RegionAction::Skip);
         };
         if !self.pending.is_empty() {
             return Ok(RegionAction::Skip);
         }
-        let step = self.coder.refine(
-            image.planes(&self.params),
+        let step = self.coder.refine_picture(
+            image.cpu_planes(&self.params),
             self.params.bitrate_kbps,
             now,
             false,
@@ -403,8 +295,9 @@ impl RegionEncoder {
             }
             Step::Packet(bytes) => bytes,
             Step::Encode(mut job) => {
-                // The coder retires references after three active sizes and
-                // requires an IDR on reuse. Keep the seven fixed tiers warm.
+                for size in &job.close {
+                    self.tracks.remove(size);
+                }
                 let mut result = None;
                 if job.atlas.is_some() {
                     match self.encode_atlases(&job, &image, pts) {
@@ -487,8 +380,11 @@ impl RegionEncoder {
             .part(job, second)
             .ok_or_else(|| invalid("图集布局无效"))?;
         let started = std::time::Instant::now();
-        let bytes = vnt_regions::pack_atlas(&plan, image.planes(&self.params))
-            .ok_or_else(|| invalid("图集越界"))?;
+        #[cfg(windows)]
+        if let Some(gpu) = &image.gpu {
+            self.tracks
+                .retain(|_, track| gpu.matches(track.encoder.as_ref()));
+        }
         let restart = match self.tracks.get_mut(&size) {
             Some(track) if track.qp == job.qp => false,
             Some(track) => {
@@ -502,7 +398,27 @@ impl RegionEncoder {
         };
         if restart {
             self.tracks.remove(&size);
-            let track = Track::open(self.codec, self.mode, self.params, size, kbps, job.qp)?;
+            // Open only the tier selected by the planner. An automatic session
+            // may have fallen back since negotiation, so match its actual input.
+            let mode = if self.mode == EncoderMode::Auto {
+                if image.cpu_planes(&self.params).is_none() {
+                    EncoderMode::Hardware
+                } else {
+                    EncoderMode::Software
+                }
+            } else {
+                self.mode
+            };
+            let track = Track::open(
+                self.codec,
+                mode,
+                self.params,
+                size,
+                kbps,
+                job.qp,
+                #[cfg(windows)]
+                image.gpu.as_ref(),
+            )?;
             self.tracks.insert(size, track);
         }
         let track = self.tracks.get_mut(&size).unwrap();
@@ -511,7 +427,16 @@ impl RegionEncoder {
         }
         let mut packets = Vec::new();
         let before_encode = std::time::Instant::now();
-        track.encoder.encode(&bytes, pts, &mut packets)?;
+        if let Some(planes) = image.cpu_planes(&self.params) {
+            let bytes =
+                vnt_regions::pack_atlas(&plan, planes).ok_or_else(|| invalid("图集越界"))?;
+            track.encoder.encode(&bytes, pts, &mut packets)?;
+        } else {
+            #[cfg(any(windows, target_os = "macos"))]
+            track
+                .encoder
+                .encode_atlas(image.gpu.as_ref().unwrap(), &plan, pts, &mut packets)?;
+        }
         if std::env::var_os("VNT_REGION_PROFILE").is_some() {
             eprintln!(
                 "ATLAS {} {} {} {} {} {} {}",
@@ -540,6 +465,11 @@ impl RegionEncoder {
         p: &mut EncodedPacket,
         tracker: &mut crate::dependencies::FrameTracker,
     ) -> Result<vnt_proto::pb::VideoDependencies, EncodeError> {
+        // A replacement encoder can return its first IDR before the host
+        // announces the epoch. The new planner has no matching source lease.
+        if self.pending.is_empty() && self.previous.is_none() && p.keyframe {
+            return Ok(tracker.frame(&p.data, true));
+        }
         let pending = self
             .pending
             .front_mut()
@@ -569,5 +499,109 @@ impl RegionEncoder {
             self.scratch = old;
         }
         self.coder.commit(id as u32);
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+#[ignore = "requires a D3D11 or Metal hardware encoder"]
+fn native_region_changes_reach_hardware_without_pixel_readback() {
+    use crate::dependencies::FrameTracker;
+    const W: u32 = 640;
+    const H: u32 = 360;
+    let crop = [0, 0, W, H];
+    let mode = EncoderMode::Hardware;
+    #[cfg(windows)]
+    let mut upload = crate::native::DesktopInput::default();
+    #[cfg(target_os = "macos")]
+    let mut upload = vnt_macos::BgraUpload::default();
+    let mut picture = |pixels: &[u8]| {
+        #[cfg(windows)]
+        {
+            let input = crate::native::DesktopSource {
+                native: None,
+                bgra: pixels,
+                size: [W, H],
+                crop,
+                depth: 16,
+                cursor: None,
+            };
+            upload.prepare(input, [W, H]).unwrap().0
+        }
+        #[cfg(target_os = "macos")]
+        std::sync::Arc::new(upload.frame(pixels, W, H).unwrap())
+    };
+    for codec in [Codec::H264, Codec::Hevc] {
+        let mut pixels = vec![0u8; (W * H * 4) as usize];
+        let black = picture(&pixels);
+        let params = EncodeParams::new(W, H, 60, 8000);
+        let mut encoder = create_encoder_for_mode(codec, mode).unwrap();
+        #[cfg(windows)]
+        encoder.configure_for_source(&params, &black).unwrap();
+        #[cfg(target_os = "macos")]
+        encoder.configure(&params).unwrap();
+        #[cfg(target_os = "macos")]
+        encoder.set_color_depth(16);
+        let mut regions =
+            RegionEncoder::new(params, codec, mode, vnt_proto::VIDEO_CAP_ALL_SDR).unwrap();
+        let mut tracker = FrameTracker::new(codec);
+        tracker.reset(1);
+        let mut packets = Vec::new();
+        assert!(regions.native(&mut *encoder, &black, crop).unwrap());
+        assert!(matches!(
+            regions.plan(0, 1, true).unwrap(),
+            RegionAction::Full { keyframe: true }
+        ));
+        assert!(encoder
+            .encode_native_region(&black, crop, 0, &mut packets)
+            .unwrap());
+        let mut key = packets.pop().unwrap();
+        assert!(key.keyframe);
+        let base = regions.finish(&mut key, &mut tracker).unwrap();
+        regions.commit(base.frame_id);
+        assert!(regions.native(&mut *encoder, &black, crop).unwrap());
+        assert!(regions.tiles.iter().all(|word| word & 0xffff == 0));
+        // Only the final 8x8 cell, in a partial tile at the bottom edge.
+        for row in H - 8..H {
+            pixels[((row + 1) * W * 4 - 32) as usize..((row + 1) * W * 4) as usize].fill(255);
+        }
+        let white = picture(&pixels);
+        assert!(regions.native(&mut *encoder, &white, crop).unwrap());
+        assert_eq!(regions.tiles.len(), 240);
+        assert!(regions.tiles[..239].iter().all(|word| word & 0xffff == 0));
+        assert_eq!(regions.tiles[239] & 0xffff, 8);
+        let mut sent_atlas = false;
+        for i in 1..=120 {
+            let image = if i % 2 == 1 { &white } else { &black };
+            let pts = i * 17;
+            assert!(regions.native(&mut *encoder, image, crop).unwrap());
+            let mut packet = match regions.plan(pts, pts * 1000, false).unwrap() {
+                RegionAction::Full { keyframe } => {
+                    if keyframe {
+                        encoder.force_keyframe().unwrap();
+                    }
+                    assert!(encoder
+                        .encode_native_region(image, crop, pts, &mut packets)
+                        .unwrap());
+                    packets.pop().unwrap()
+                }
+                RegionAction::Ready(packet) => packet,
+                RegionAction::Skip => continue,
+            };
+            let dep = regions.finish(&mut packet, &mut tracker).unwrap();
+            if let Some(update) =
+                vnt_regions::Update::decode(&packet.data, (W, H), dep.frame_id as u32)
+            {
+                sent_atlas = update.plan.route == vnt_regions::Route::Atlas;
+            }
+            regions.commit(dep.frame_id);
+            if sent_atlas {
+                break;
+            }
+        }
+        assert!(!black.has_cpu_pixels() && !white.has_cpu_pixels());
+        let stats = regions.stats();
+        eprintln!("{} {codec:?} {stats}", encoder.name());
+        assert!(sent_atlas, "no hardware atlas in {stats}");
     }
 }
