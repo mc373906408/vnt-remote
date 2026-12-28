@@ -212,11 +212,12 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
     });
     let drain = tokio::spawn(async move { while matches!(reader.recv().await, Ok(Some(_))) {} });
     let destination = receiver.local_addr().unwrap();
+    let lost_frame = Arc::new(std::sync::OnceLock::new());
+    let dropped = lost_frame.clone();
     let proxy = tokio::spawn(async move {
         let client = SocketAddr::from(([127, 0, 0, 1], destination.port()));
-        let mut dropped = None;
-        let mut window = std::time::Instant::now();
-        let mut original_bytes = 0usize;
+        let mut originals = Vec::new();
+        let mut newest = (0, 0);
         let mut bytes = vec![0; 65536];
         loop {
             let (len, _) = media.recv_from(&mut bytes).await.unwrap();
@@ -233,7 +234,9 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
             };
             let packet = outer.wrap(wire_payload);
             let (h, payload) = vnt_proto::udp::FragHeader::decode(wire_payload).unwrap();
-            if h.flags == vnt_proto::recovery::FLAG_FRAME_END {
+            if h.flags == vnt_proto::recovery::FLAG_FRAME_END
+                || h.flags & vnt_proto::recovery::FLAG_REPAIR != 0
+            {
                 relay.send_to(&packet, client).await.unwrap();
                 continue;
             }
@@ -243,40 +246,48 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
                 payload
             })
             .unwrap();
-            if window.elapsed() >= Duration::from_secs(1) {
-                window = std::time::Instant::now();
-                original_bytes = 0;
+            let frame = (d.epoch, d.frame_id);
+            if dropped.get().is_none() {
+                // Both endpoints share a clock. Leave 250 ms of headroom in
+                // the sender's sliding second for the 10% RTX allowance.
+                let wire = len + 48;
+                if frame > newest {
+                    newest = frame;
+                    let now = vnt_proto::transport::now_us();
+                    originals.retain(|&(sent, _)| now.saturating_sub(sent) < 750_000);
+                    let credit: usize = originals.iter().map(|&(_, size)| size).sum();
+                    // A reordered first arrival cannot give us a whole-frame loss.
+                    if h.frag_idx == 0
+                        && !h.is_keyframe()
+                        && wire * h.frag_count as usize * 12 <= credit
+                    {
+                        log::debug!(
+                            "Dropping {frame:?}, fragments={}, original bytes={credit}",
+                            h.frag_count
+                        );
+                        dropped.set(frame).unwrap();
+                    }
+                }
+                originals.push((outer.sent_us, wire));
             }
-            // A variable-bitrate frame is not guaranteed to fit RTX just by
-            // waiting N frames. Select a whole frame whose upper-bound wire
-            // size fits the observed 10% credit, away from the window boundary.
-            let wire = len + 48;
-            let fits = h.frag_idx == 0
-                && wire * h.frag_count as usize * 12 <= original_bytes
-                && window.elapsed() < Duration::from_millis(750);
-            original_bytes += wire;
-            if !h.is_keyframe() && fits && dropped.is_none() {
-                log::debug!(
-                    "Simulating frame loss {} epoch {} fragments {} credit {}",
-                    d.frame_id,
-                    d.epoch,
-                    h.frag_count,
-                    original_bytes
-                );
-                dropped = Some((d.epoch, d.frame_id));
-            }
-            if dropped == Some((d.epoch, d.frame_id))
-                && h.flags & vnt_proto::recovery::FLAG_REPAIR == 0
-            {
+            if dropped.get() == Some(&frame) {
                 continue;
             }
             relay.send_to(&packet, client).await.unwrap();
         }
     });
+    // Encoder startup precedes the loss experiment. The receiver still enforces
+    // the 50 ms repair deadline from the first evidence of a missing frame.
+    let first = tokio::time::timeout(Duration::from_secs(15), receiver.recv_frame())
+        .await
+        .expect("timed out waiting for the initial keyframe")
+        .unwrap()
+        .unwrap();
+    assert!(first.keyframe);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            assert!(receiver.recv_frame().await.unwrap().is_some());
-            if receiver.recovery_stats(1).recovered_frames > 0 {
+            let frame = receiver.recv_frame().await.unwrap().unwrap();
+            if lost_frame.get() == Some(&(frame.trace.epoch, frame.trace.frame_id)) {
                 break;
             }
         }
@@ -284,17 +295,15 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for RTX recovery: {:?}",
+            "timed out waiting for RTX recovery, dropped={:?}, stats={:?}",
+            lost_frame.get(),
             receiver.recovery_diagnostics()
         )
     });
-    assert_eq!(
-        receiver.recovery_stats(1).recovered_frames,
-        1,
-        "{:?}",
-        receiver.recovery_stats(1)
-    );
-    assert_eq!(receiver.stats.lost_frames, 0);
+    let stats = receiver.recovery_stats(1);
+    assert_eq!(stats.observed_missing_whole_frames, 1, "{stats:?}");
+    assert_eq!(stats.recovered_frames, 1, "{stats:?}");
+    assert_eq!(receiver.screen_lost(1), 0, "{stats:?}");
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     host.stop().await;
     proxy.abort();

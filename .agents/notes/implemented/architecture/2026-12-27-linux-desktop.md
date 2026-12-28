@@ -32,6 +32,14 @@ XWayland 复用 X11 的接口简单，却无法表达用户对整个 Wayland 桌
 
 ## Testing
 
+在 WSL 的 Ubuntu 24.04 中，单独设置 `XDG_SESSION_TYPE=x11` 仍会继承 WSLg 的 `WAYLAND_DISPLAY=wayland-0`，触发 Wayland 授权。隔离的 D-Bus 会话缺少 ScreenCast Portal，四项桌面视频用例在启动时失败，剪贴板写入也会因缺少授权而超时。相同的主机测试程序在清除该变量后通过配置快照测试。Wayland 授权用例单独在有 Portal 的桌面执行。X11 工作区回归按以下命令隔离环境。
+
+```sh
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$(mktemp -d)" \
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -noreset -nolisten tcp' \
+  cargo test --workspace --locked --no-fail-fast -- --test-threads=1
+```
+
 在 Ubuntu 24.04 的独立 Xvfb 上，SDK 保留 960×540 I420 租约并用 XRandR 重建同名屏幕。相同连接的流 1 从代次 2 变为 4，收到 800×600 画面，新旧步长分别为 896/448/448 与 1024/512/512。再次读取旧帧的完整可见字节，SHA-256 与重建前相同。独立光标事件报告 16×16 形状和 (7, 7) 热点。移出共享区域后隐藏，返回后显示，重建后 (251, 248) 对应新尺寸和代次。
 
 Ubuntu 构建环境串行执行工作区测试，767 项通过、35 项按配置忽略。校验同批 41 个测试程序的哈希后，在另一个 Ubuntu 24.04 图形测试会话运行，结果相同。原始 UDP 接收缓冲受限时的关键帧突发测试见[收包与恢复时序](2026-12-05-uu-network-control.md)。

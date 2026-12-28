@@ -30,6 +30,8 @@ VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和�
 
 ## Testing
 
+三端 SDK 互控按每个方向的接收画面和被控窗口事件核对。Windows 与 Ubuntu 双向连接时，X11 收到 (320, 180) 的左键和键码 38，Windows 收到 (360, 230) 的左键和左 Shift。两端分别控制 Apple M2 时，Mac 测试窗口均收到 (410, 280) 的左键和左 Shift。Mac 反向控制 Ubuntu 与 Windows 时，两个窗口分别收到 (320, 180) 和 (450, 310) 的左键及左 Shift。六个方向都使用 QUIC，按下和释放成对，统计时未归还的帧均为零。原始记录见本地 `target/verify030-resume/ci521856-input.json` 与 `target/verify030-resume/m2/cross-input.json`。Mac 控制 Windows 的测试窗口在按键抬起后退出，此轮只覆盖输入到达，断线复位由独立的生命周期用例检查。
+
 Apple M2 解压 macOS arm64 SDK，分别运行包内示例和 CMake 重建的示例。通过 QUIC 连接 Ubuntu 24.04 的 1280×720 测试桌面，NVENC 与 VideoToolbox 交付双平面 NV12 和按需转换的单平面 BGRA，两轮结束时持有数均为零。主显示器 ID 为 5。通过公开 C 接口发送归一化位置 (0.25, 0.25)、左键和左 Shift，X11 在 (320, 180) 收到按下、释放及键码 50 的一对事件。记录在本机 `target/verify030-resume/mac-linux-xevents.txt`。
 
 [C++ 示例](../../../../sdk/example.cpp)在首帧直接按有符号步长读取各平面，对比同一租约的紧密副本。只检查副本长度会漏过色度行偏移或行尾填充错误。NV12 和 P010 的 UV 平面交错，I420 的 U、V 分离，奇数尺寸的色度宽高分别向上取整。Ubuntu 24.04 用 5×3 的六种格式分别检查带填充的正、负步长，修改每组副本最后一个可见字节，12 组都能识别差异。示例在校验或复制出错时也要释放帧，避免后续断开返回忙。
