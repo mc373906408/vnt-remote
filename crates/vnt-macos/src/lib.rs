@@ -2,7 +2,28 @@
 #![cfg(target_os = "macos")]
 use std::ffi::{c_char, c_void, CStr, CString};
 
+/// Keep the listener responsive to a new connection between capture sessions.
+/// The activity allows idle system sleep and ends with the listener task.
+pub struct HostActivity(*mut c_void);
+
+// The opaque NSProcessInfo activity can be ended on a different thread.
+unsafe impl Send for HostActivity {}
+
+impl HostActivity {
+    pub fn begin() -> Self {
+        Self(unsafe { vnt_begin_host_activity() })
+    }
+}
+
+impl Drop for HostActivity {
+    fn drop(&mut self) {
+        unsafe { vnt_end_host_activity(self.0) };
+    }
+}
+
 unsafe extern "C" {
+    fn vnt_begin_host_activity() -> *mut c_void;
+    fn vnt_end_host_activity(activity: *mut c_void);
     fn vnt_json(op: i32, input: *const c_char) -> *mut c_char;
     fn vnt_free(pointer: *mut c_void);
     fn vnt_clipboard_image(

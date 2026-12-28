@@ -141,6 +141,7 @@ async fn capture_device_failure_keeps_the_controller_video_and_control_alive() {
     let (client, info) = vnt_remote_lib::client::connect_split(
         events.clone(),
         vnt_remote_lib::client::ConnectParams {
+            view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
             hevc_hdr: false,
@@ -240,6 +241,7 @@ async fn audio_switch_matrix_over_quic_in_view_only_mode() {
                 .unwrap();
             control
                 .send(&ControlMessage::Hello(pb::Hello {
+                    view_only: false,
                     chroma_sampling: 1,
                     hdr: false,
                     hevc_hdr: false,

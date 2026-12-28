@@ -8,6 +8,8 @@ Windows 远控窗口曾把视频交换链与 WebView2 控件放入同一个窗�
 
 ## Decision
 
+共用 D3D11 设备时，区域合成和预览采用[离屏状态隔离](../bug-fix/2026-12-28-viewer-state-and-reconnect.md)。
+
 `desktop/src/gpui_viewer.rs` 持有各桌面平台共用的会话窗口、输入路由与控件。Windows 将媒体和控件绘制到 GPUI 的单个不透明 HWND flip-model 后缓冲，按[桌面视频策略](2026-12-23-uulan-region-video.md)在新画面可用时提交。macOS 在现有 AppKit 主线程启动嵌入式 GPUI，在同一 Metal drawable 内先绘制视频，再加载该颜色附件绘制控件。Metal 解码复制与各观看窗口共用命令队列，解码表面随命令缓冲保留至 GPU 完成。
 
 Windows 以原生命中测试标记标题栏中的拖动区。最大化使用系统工作区，全屏沿用独立的按钮和 F11。详情使用同一窗口右侧的半透明叠层，保持视频视口固定，并展示编码、解码、传输、音频、FEC、输入和分段延迟。分位数在取诊断快照时计算。桌面暂停与流移除释放旧画面。流重置和格式改配期间的呈现规则由后续修复持有。[视频流重置保留画面](../bug-fix/2026-12-11-stream-reset-picture.md)

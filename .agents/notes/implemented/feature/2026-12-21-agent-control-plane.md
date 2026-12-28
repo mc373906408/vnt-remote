@@ -8,6 +8,8 @@ AI Agent 只能通过桌面窗口和辅助功能树操作 VNT Remote。设备发
 
 ## Decision
 
+会话只读权限、显式缩放和硬解默认值见[只读会话与重连](../bug-fix/2026-12-28-viewer-state-and-reconnect.md)。
+
 桌面应用启动时创建独立的 `agent` 目录和 JSONL 控制端点，不复用媒体 WebSocket 或单实例唤醒 socket。端点使用随机 bearer token；Unix 下目录与文件分别设为 `0700` 和 `0600`，Windows loopback 端点依赖 AppData 的继承 ACL。Tauri setup 不保证位于 Tokio reactor 中，因此 Agent 与单实例的标准监听器都交给 Tauri async runtime 任务后再转换并开始监听；直接在 setup 里调用 `tokio::net::*::from_std` 或 `tokio::spawn` 会缺少 reactor。协议提供版本化响应、稳定错误码、请求 ID 和有限的幂等键缓存。Codex 使用者通过仓库内 `.agents/skills/vnt-remote-control/` 获取可发现的操作说明和独立 Node 客户端；全局安装只复制这份仓库技能，不另设一套调用协议。
 
 第一版开放只读诊断与受控的会话生命周期：能力查询、服务端配置/设备发现、被控状态、会话列表、健康快照、打开会话和幂等关闭会话。键鼠输入只有在 `control=true`、`confirm=true` 时签发短期 lease，并且每个批次都校验 lease、会话状态、屏幕路由、坐标和事件上限；`emergencyStop` 会撤销 lease 并复用现有 ResetInput。Skill 附带的 Node 客户端将短期 lease 存在 Agent 目录的哈希文件中，Unix 文件权限为 `0600`，调用输入/续租时自动注入，输出始终删除 token，急停或关闭会话后删除缓存。剪贴板、文件和 SAS 仍未开放。Agent 打开的连接沿用现有 UI 会话和协议认证，不绕过 VNT 的密码、房间或 P2P 安全校验。

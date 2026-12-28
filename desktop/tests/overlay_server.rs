@@ -103,6 +103,7 @@ async fn vnts_auto_group_device_sync_passwordless_password_and_fec_video() {
             }
         });
         let params = |password: &str| ConnectParams {
+            view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
             hevc_hdr: false,

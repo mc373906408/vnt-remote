@@ -747,8 +747,12 @@ impl Viewer {
             if let Some(event) =
                 client::screens::input(&handle.screens, event, Some(route_id(route)))
             {
-                if handle.control_tx.try_send(event).is_err() && !loss_tolerant {
-                    handle.end("输入通道已断开");
+                if matches!(
+                    handle.control_tx.try_send(event),
+                    Err(mpsc::error::TrySendError::Full(_))
+                ) && !loss_tolerant
+                {
+                    handle.request_input_reset();
                 }
             }
         }
@@ -803,6 +807,11 @@ impl Viewer {
                 right: (viewport.x + viewport.width) as i32,
                 bottom: (viewport.y + viewport.height) as i32,
             };
+            #[cfg(windows)]
+            if self.keyboard.as_ref().is_some_and(|k| !k.is_active()) {
+                self.keyboard = None;
+                self.buttons = 0;
+            }
             if let Some(keyboard) = self.keyboard.as_ref() {
                 keyboard.set_area(area);
             } else {

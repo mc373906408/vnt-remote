@@ -135,6 +135,7 @@ enum EncoderMode {
 
 message Hello {
   reserved 25;
+  bool view_only = 28; // Request stricter access; never overrides a view-only host.
   EncoderMode encoder_mode = 24; // Host encoder constraint for this session
   bool hevc_hdr444 = 23; // Verified hardware 10-bit 4:4:4 decode and GPU import
   ChromaSampling chroma_sampling = 20;

@@ -446,6 +446,7 @@ async fn dispatch_method(
         "session.frame" => dispatch_frame(params, runtime).await,
         "session.requestControl" => dispatch_request_control(params, runtime).await,
         "session.open" => {
+            let connect = agent_connect_params(&params)?;
             let wants_control = params
                 .get("control")
                 .and_then(Value::as_bool)
@@ -456,21 +457,15 @@ async fn dispatch_method(
             } else {
                 30_000
             };
-            let value = if params.get("params").is_some() {
-                params.get("params").cloned().unwrap_or(Value::Null)
-            } else {
-                params.clone()
-            };
-            let mut connect = normalize_connect_params(value)?;
-            connect.clipboard_enabled = false;
-            connect.audio_enabled = false;
             if connect.server_config_id.is_some() != connect.server_node_id.is_some() {
                 return Err(AgentError::new(
                     "INVALID_PARAMS",
                     "VNT sessions require serverConfigId and serverNodeId",
                 ));
             }
-            let label = crate::commands::open_control_window_with_size(&runtime.app, connect, None)
+            let size = (connect.resolution_mode != "none")
+                .then_some((connect.target_width, connect.target_height));
+            let label = crate::commands::open_control_window_with_size(&runtime.app, connect, size)
                 .await
                 .map_err(|error| AgentError::new("SESSION_OPEN_FAILED", error))?;
             let mut result = json!({"sessionId": label, "state": "connecting"});
@@ -524,7 +519,7 @@ async fn dispatch_request_control(params: Value, runtime: &Runtime) -> Result<Va
             .as_ref()
             .ok_or_else(|| AgentError::new("SESSION_NOT_READY", "session is still connecting"))?;
         if info.view_only {
-            return Err(AgentError::new("VIEW_ONLY", "remote host rejected control"));
+            return Err(AgentError::new("VIEW_ONLY", "session is view-only"));
         }
         if !handle.control_available() {
             return Err(AgentError::new(
@@ -1250,6 +1245,45 @@ fn health_summary(
     })
 }
 
+fn agent_connect_params(params: &Value) -> Result<ConnectParams, AgentError> {
+    let mut connect = normalize_connect_params(params.get("params").unwrap_or(params).clone())?;
+    if let Some(value) = params.get("viewOnly") {
+        connect.view_only |= value
+            .as_bool()
+            .ok_or_else(|| AgentError::new("INVALID_PARAMS", "viewOnly must be a boolean"))?;
+    }
+    if connect.view_only && params["control"] == true {
+        return Err(AgentError::new(
+            "VIEW_ONLY",
+            "viewOnly conflicts with control=true",
+        ));
+    }
+    if !matches!(
+        connect.resolution_mode.as_str(),
+        "none" | "scale" | "change"
+    ) {
+        return Err(AgentError::new(
+            "INVALID_PARAMS",
+            "resolutionMode must be none, scale or change",
+        ));
+    }
+    if connect.resolution_mode != "none"
+        && (!(2..=16384).contains(&connect.target_width)
+            || !(2..=16384).contains(&connect.target_height))
+    {
+        return Err(AgentError::new(
+            "INVALID_PARAMS",
+            "scale and change require targetWidth and targetHeight in 2..=16384",
+        ));
+    }
+    if connect.view_only && connect.resolution_mode == "change" {
+        connect.resolution_mode = "scale".into();
+    }
+    connect.clipboard_enabled = false;
+    connect.audio_enabled = false;
+    Ok(connect)
+}
+
 fn normalize_connect_params(value: Value) -> Result<ConnectParams, AgentError> {
     let mut object = value
         .as_object()
@@ -1273,7 +1307,7 @@ fn normalize_connect_params(value: Value) -> Result<ConnectParams, AgentError> {
         "audioDeviceId": null,
         "password": "",
         "codecs": ["h264"],
-        "hardwareCodecs": [],
+        "hardwareCodecs": ["h264"],
         "fps": 60,
         "bitrateKbps": 30000,
         "clipboardEnabled": false,
@@ -1374,6 +1408,39 @@ mod tests {
         assert!(!params.audio_enabled);
         assert_eq!(params.fps, 60);
         assert_eq!(params.bitrate_kbps, 30000);
+    }
+
+    #[test]
+    fn agent_open_preserves_read_only_and_explicit_dimensions() {
+        let options = json!({"host":"127.0.0.1","port":29875,"control":false,"viewOnly":true,
+            "resolutionMode":"scale","targetWidth":1920,"targetHeight":1080});
+        for request in [
+            options.clone(),
+            json!({"params": options}),
+            json!({"params":options,"viewOnly":false}),
+        ] {
+            let p = agent_connect_params(&request).unwrap();
+            assert!(p.view_only);
+            assert_eq!(p.resolution_mode, "scale");
+            assert_eq!((p.target_width, p.target_height), (1920, 1080));
+            assert_eq!(p.hardware_codecs, ["h264"]);
+        }
+        let mut request =
+            json!({"viewOnly":true,"params":{"host":"127.0.0.1","port":29875,"hardwareCodecs":[]}});
+        let p = agent_connect_params(&request).unwrap();
+        assert!(p.view_only && p.hardware_codecs.is_empty());
+        request["control"] = json!(true);
+        assert_eq!(
+            agent_connect_params(&request).unwrap_err().code,
+            "VIEW_ONLY"
+        );
+        for mode in ["fixed", "custom", "auto", "scale", "change"] {
+            let request = json!({"host":"localhost","port":1,"resolutionMode":mode});
+            assert_eq!(
+                agent_connect_params(&request).unwrap_err().code,
+                "INVALID_PARAMS"
+            );
+        }
     }
 
     #[test]

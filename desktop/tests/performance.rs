@@ -120,6 +120,7 @@ async fn measure(
         let (client, info) = client::connect_split(
             samples.clone(),
             client::ConnectParams {
+                view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
                 hevc_hdr: false,
@@ -493,6 +494,7 @@ async fn bench_config(
     let (client, info) = client::connect_with_media(
         samples.clone(),
         client::ConnectParams {
+            view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
             hevc_hdr: false,

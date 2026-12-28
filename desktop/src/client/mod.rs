@@ -266,6 +266,7 @@ mod tests {
         let (client, info) = connect_split(
             Arc::new(crate::NoopEventSink),
             ConnectParams {
+                view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
                 hevc_hdr: false,
@@ -560,6 +561,7 @@ mod tests {
         let (client, info) = connect_split(
             sink.clone(),
             ConnectParams {
+                view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
                 hevc_hdr: false,

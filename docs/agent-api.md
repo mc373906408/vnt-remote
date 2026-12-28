@@ -109,6 +109,23 @@ agent-safe defaults are H.264, 60 fps, 30 Mbps, no clipboard, no audio, and
 local `sessionId` immediately with state `connecting`; poll `session.health`
 until it becomes `connected` or reports a deterministic error.
 
+Set `viewOnly: true` to disable viewer input and Agent leases for the entire
+session. Both sides enforce the restriction, including local enforcement when
+connecting to older protocol 5 hosts. `control: false` alone skips the Agent
+lease. Combining `viewOnly: true` with `control: true` returns `VIEW_ONLY`.
+The default `hardwareCodecs: ["h264"]` requests hardware decoding when available.
+Use `hardwareCodecs: []` for software decoding.
+
+| `resolutionMode` | Target size | Effect |
+| --- | --- | --- |
+| `none` | Ignored | Use the host's original resolution. |
+| `scale` | Required | Fit the stream inside the target while preserving aspect ratio. |
+| `change` | Required | Request a physical display mode change. View-only sessions use `scale`. |
+
+Supply both `targetWidth` and `targetHeight` in pixels, each from 2 through
+16384. Missing or invalid sizes for `scale` and `change`, and unsupported modes
+such as `fixed`, `custom` or `auto`, return `INVALID_PARAMS`.
+
 Agent sessions force clipboard and audio off even if those fields are supplied
 in the request; those channels require separate capabilities that are not part
 of schema version 1.

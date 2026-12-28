@@ -124,8 +124,9 @@ impl Capture {
         if !self.connected.load(Ordering::Acquire) {
             return;
         }
-        // Never block the low-level hook. Losing reliable input terminates the
-        // session so the server releases all held keys.
+        // Never block the low-level hook. A dropped edge needs a reset, but a
+        // late heartbeat during teardown must not report an input failure.
+        let heartbeat = matches!(event.ev, Some(pb::input_event::Ev::Heartbeat(_)));
         let message = if let Some(screens) = &self.screens {
             let route = {
                 let state = screens.lock().unwrap();
@@ -152,11 +153,18 @@ impl Capture {
         let Some(message) = message else {
             return;
         };
-        if self.tx.try_send(message).is_err() {
-            self.failed = true;
-            self.active.store(false, Ordering::Release);
-            unsafe { PostQuitMessage(0) };
+        self.enqueue(message, heartbeat);
+    }
+
+    fn enqueue(&mut self, message: ControlMessage, heartbeat: bool) {
+        match self.tx.try_send(message) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) if heartbeat => return,
+            Err(mpsc::error::TrySendError::Full(_)) => self.failed = true,
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+        self.active.store(false, Ordering::Release);
+        unsafe { PostQuitMessage(0) };
     }
 
     fn release(&mut self) {
@@ -172,13 +180,7 @@ impl Capture {
                 ControlMessage::ResetInput(Default::default()),
                 self.target.map(|t| (t.stream_id, t.generation, t.revision)),
             ) {
-                if self.tx.try_send(reset).is_err() {
-                    self.failed = true;
-                    self.active.store(false, Ordering::Release);
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
-                }
+                self.enqueue(reset, false);
             }
         }
         RELATIVE.with_borrow_mut(|v| *v = ((0, 0, 0), Default::default()));
@@ -502,7 +504,7 @@ impl KeyboardCapture {
                     capture.failed
                 });
                 if failed {
-                    tracing::error!("远程键盘发送队列不可用，结束控制会话");
+                    tracing::warn!("远程键盘捕获已暂停，请求复位输入");
                     on_failure();
                 }
             })
@@ -514,6 +516,10 @@ impl KeyboardCapture {
             area,
             thread: Some(thread),
         })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     pub fn set_area(&self, area: KeyboardCaptureArea) {
@@ -928,9 +934,20 @@ mod tests {
         }
         capture.release();
         assert!(rx.try_recv().is_err());
+        for _ in 0..8 {
+            capture.send(0x0f, false, true);
+        }
+        capture.send_event(pb::InputEvent {
+            order: None,
+            ev: Some(pb::input_event::Ev::Heartbeat(pb::InputHeartbeat {})),
+        });
+        assert!(!capture.failed);
+        capture.send(0x0f, false, false);
+        assert!(capture.failed);
+        capture.failed = false;
         drop(rx);
         capture.send(0x0f, false, true);
-        assert!(capture.failed);
+        assert!(!capture.failed);
         assert!(!capture.active.load(Ordering::Acquire));
     }
 }

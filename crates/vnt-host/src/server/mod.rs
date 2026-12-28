@@ -489,12 +489,20 @@ async fn start_with_source(
         let sessions = sessions.clone();
         let admission = admission.clone();
         tasks.push(tokio::spawn(async move {
+            #[cfg(target_os = "macos")]
+            let _activity = (!context.cfg.synthetic).then(vnt_macos::HostActivity::begin);
             let mut stopping = context.stop_rx.clone();
             while !*stopping.borrow() {
                 let accepted = tokio::select! {
                     biased;
                     _ = stopping.changed() => break,
-                    value = listener.accept() => match value {Some(v)=>v,None=>break},
+                    value = listener.accept() => match value {
+                        Some(v) => v,
+                        None => {
+                            tracing::error!(port, code="LISTENER_CLOSED", "QUIC 监听意外结束");
+                            break;
+                        }
+                    },
                 };
                 let Ok(permit) = admission.clone().try_acquire_owned() else {
                     let mut channel = accepted.channel;
@@ -557,6 +565,15 @@ struct ServerContext {
 
 fn session_ready(portable: &portable::Portable, video_stopped: &AtomicBool) -> bool {
     portable.normal_desktop() && (portable.available() || video_stopped.load(Ordering::Acquire))
+}
+
+// Display enumeration can wait for WindowServer during a display transition.
+// Leave the async executor free to accept the next QUIC handshake.
+async fn session_monitors() -> Result<Vec<vnt_capture::MonitorInfo>, String> {
+    tokio::task::spawn_blocking(vnt_capture::list_monitors)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
@@ -635,7 +652,7 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
                 }
             }
         };
-        let _registration = SessionRegistration {
+        let mut registration = SessionRegistration {
             sessions: context.session_slot.clone(),
             id,
             sink: context.sink.clone(),
@@ -679,20 +696,15 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         };
         let open_context = context.clone();
         let open: crate::screens::Open = Arc::new(move |mut snapshot, hello| {
-            if !open_context.cfg.synthetic {
-                let resolved = vnt_capture::list_monitors()
-                    .map_err(|e| e.to_string())
-                    .and_then(|monitors| crate::screens::resolve_backend(&mut snapshot, &monitors));
-                if let Err(reason) = resolved {
-                    return Box::pin(async move { Err(reason) });
-                }
-            }
             let mut context = open_context.clone();
-            context.worker = true;
-            context.snapshot = Some(snapshot.clone());
-            context.session_slot = Default::default();
-            context.sink = Arc::new(crate::NoopEventSink);
             Box::pin(async move {
+                if !context.cfg.synthetic {
+                    crate::screens::resolve_backend(&mut snapshot, &session_monitors().await?)?;
+                }
+                context.worker = true;
+                context.snapshot = Some(snapshot.clone());
+                context.session_slot = Default::default();
+                context.sink = Arc::new(crate::NoopEventSink);
                 let (local, remote) = vnt_net::session::local_pair();
                 let task = tokio::spawn(async move {
                     let _ = Box::pin(handle_channel(remote, peer, context)).await;
@@ -744,6 +756,10 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         )
         .await;
         drop(guard);
+        if let Err(reason) = &result {
+            registration.reason.clone_from(reason);
+        }
+        tracing::info!(session_id = id, reason = %registration.reason, "被控端释放多屏会话");
         result
     })
 }
@@ -886,6 +902,7 @@ async fn handle_channel<
     } else {
         clipboard.is_enabled()
     };
+    cfg.view_only |= hello.view_only;
     let authenticated = vnt_proto::auth::verify_remote(&cfg.password, &nonce, &proof);
     if !authenticated {
         let _ = channel
@@ -914,13 +931,17 @@ async fn handle_channel<
         None
     };
     if !worker {
-        let saved = if let Some(saved) = saved_config {
+        let saved = if let Some(mut saved) = saved_config {
+            saved.allow_control &= !hello.view_only;
             saved
         } else {
             let monitors = if cfg.synthetic {
                 vec![vnt_capture::synthetic_monitor(0, 1280, 720)]
             } else {
-                vnt_capture::list_available_monitors().map_err(|e| e.to_string())?
+                tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?
             };
             let mut saved = crate::config::AppConfig::initial(&monitors);
             saved.password = cfg.password.clone();
@@ -1010,7 +1031,7 @@ async fn handle_channel<
             let monitors = if cfg.synthetic {
                 Ok(vec![vnt_capture::synthetic_monitor(0, 1280, 720)])
             } else {
-                vnt_capture::list_monitors().map_err(|e| e.to_string())
+                session_monitors().await
             };
             monitors.and_then(|monitors| region.resolve(&monitors).map(|m| m.index))
         };
@@ -1200,7 +1221,7 @@ async fn handle_channel<
             720,
         )])
     } else {
-        vnt_capture::list_monitors()
+        session_monitors().await
     } {
         Ok(m) => m,
         Err(_) if cfg.synthetic => vec![vnt_capture::MonitorInfo {

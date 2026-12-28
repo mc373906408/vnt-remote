@@ -643,21 +643,12 @@ impl Display {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(windows)]
-    #[test]
-    #[ignore = "requires a native D3D11 adapter"]
-    fn window_painter_retires_decoder_copies_without_another_paint() {
-        use windows::{
-            core::Interface,
-            Win32::Graphics::{
-                Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-                Direct3D11::*,
-                Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
-            },
-        };
+    fn d3d11_device() -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*};
 
         let mut native_device = None;
         unsafe {
@@ -674,7 +665,81 @@ mod tests {
             )
             .unwrap();
         }
-        let native_device = native_device.unwrap();
+        native_device.unwrap()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn gpui_text_device() -> (
+        Arc<Gpu>,
+        windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    ) {
+        use windows::{core::Interface, Win32::Graphics::Direct3D11::*};
+        let device = d3d11_device();
+        let gpu = unsafe { Gpu::from_d3d11(device.as_raw()) }.unwrap();
+        let context = unsafe { device.GetImmediateContext() }.unwrap();
+        // GPUI leaves its dual-source text blend enabled after drawing the status bar.
+        let mut desc = D3D11_BLEND_DESC::default();
+        desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_SRC1_COLOR,
+            DestBlend: D3D11_BLEND_INV_SRC1_COLOR,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_ZERO,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: 7,
+        };
+        let mut blend = None;
+        unsafe {
+            device.CreateBlendState(&desc, Some(&mut blend)).unwrap();
+            context.OMSetBlendState(blend.as_ref(), None, u32::MAX);
+            context.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            );
+        }
+        (gpu, context)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a native D3D11 adapter"]
+    fn offscreen_video_isolated_from_gpui_subpixel_text() {
+        let (gpu, context) = gpui_text_device();
+        let mut decoder = crate::decoder::Decoder::new("h264", 192, 128, false, &gpu).unwrap();
+        let mut frames = decoder.decode(crate::PROBES[0].1, 0).unwrap();
+        frames.extend(decoder.flush().unwrap());
+        let viewport = Viewport {
+            width: 96,
+            height: 64,
+            window_width: 96,
+            window_height: 64,
+            visible: true,
+            ..Default::default()
+        };
+        let pixels = gpu.validation_pixels(&frames[0], viewport).unwrap();
+        assert!(
+            pixels[0] > 240 && pixels[1] < 10 && pixels[2] < 10 && pixels[3] == 255,
+            "red preview pixel: {:?}",
+            &pixels[..4]
+        );
+        assert_eq!(
+            unsafe { context.IAGetPrimitiveTopology() },
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a native D3D11 adapter"]
+    fn window_painter_retires_decoder_copies_without_another_paint() {
+        use windows::{
+            core::Interface,
+            Win32::Graphics::{
+                Direct3D11::*,
+                Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC},
+            },
+        };
+        let native_device = d3d11_device();
         let gpu = unsafe { Gpu::from_d3d11(native_device.as_raw()) }.unwrap();
         let mut decoder = crate::decoder::Decoder::new("h264", 192, 128, true, &gpu).unwrap();
         let mut painter = WindowPainter::new(gpu.clone()).unwrap();

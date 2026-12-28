@@ -932,6 +932,7 @@ async fn session(
         .await?;
         return Ok(());
     }
+    cfg.allow_control &= !hello.view_only;
     let transport = transport.unwrap();
     let current = identity()?.ok_or_else(|| anyhow::anyhow!("暂无可采集的交互会话"))?;
     let metadata = match query_metadata(&cfg, current.0, !internal).await {

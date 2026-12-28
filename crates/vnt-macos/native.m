@@ -10,6 +10,21 @@
 
 static NSString *displayName(CGDirectDisplayID display);
 
+void *vnt_begin_host_activity(void) {
+    @autoreleasepool {
+        id activity = [NSProcessInfo.processInfo
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+            reason:@"Accept VNT Remote connections while sharing this Mac"];
+        return (__bridge_retained void *)activity;
+    }
+}
+
+void vnt_end_host_activity(void *activity) {
+    @autoreleasepool {
+        [NSProcessInfo.processInfo endActivity:CFBridgingRelease(activity)];
+    }
+}
+
 @interface VNTPanel : NSPanel
 @end
 @implementation VNTPanel

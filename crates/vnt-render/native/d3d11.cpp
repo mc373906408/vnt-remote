@@ -201,8 +201,20 @@ struct DxPainter {
         }
         std::copy(value->rect,value->rect+4,cursor_rect);
     }
-    void draw(ID3D11RenderTargetView *target,const VntFrameInfo *info,const VntViewport &v,uint64_t slot=0, unsigned canvas=0) {
-        auto ctx=gpu->context.Get();
+    void draw_offscreen(ID3D11RenderTargetView *target, const VntFrameInfo &info,
+                        const VntViewport &viewport, unsigned canvas=0) {
+        if (!gpu->offscreen) {
+            draw(gpu->context.Get(), target, &info, viewport, 0, canvas);
+            return;
+        }
+        // GPUI can leave dual-source text blending bound. Record the whole pass
+        // from default state and restore the UI atomically, even between batches.
+        draw(gpu->offscreen.Get(), target, &info, viewport, 0, canvas);
+        ComPtr<ID3D11CommandList> commands;
+        dx_check(gpu->offscreen->FinishCommandList(FALSE, &commands));
+        gpu->context->ExecuteCommandList(commands.Get(), TRUE);
+    }
+    void draw(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *target,const VntFrameInfo *info,const VntViewport &v,uint64_t slot, unsigned canvas=0) {
         if (!info || v.x || v.y || v.width!=v.window_width || v.height!=v.window_height) {
             float black[4]={0,0,0,1}; ctx->ClearRenderTargetView(target,black);
         }
@@ -381,7 +393,7 @@ struct DxDisplay {
         ComPtr<ID3D11RenderTargetView> render_target; dx_check(gpu->device->CreateRenderTargetView(back.Get(),nullptr,&render_target));
         DxSubmission submission={++sequence,dx_query(*gpu,D3D11_QUERY_EVENT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP_DISJOINT),dx_query(*gpu,D3D11_QUERY_TIMESTAMP),dx_query(*gpu,D3D11_QUERY_TIMESTAMP)};
         gpu->context->Begin(submission.disjoint.Get()); gpu->context->End(submission.begin.Get());
-        painter.draw(render_target.Get(),info,v,sequence);
+        painter.draw(gpu->context.Get(),render_target.Get(),info,v,sequence);
         gpu->context->End(submission.end.Get()); gpu->context->End(submission.disjoint.Get()); gpu->context->End(submission.complete.Get());
         pending.push_back(std::move(submission));
         acquired=false;
@@ -405,6 +417,7 @@ extern "C" void *vnt_gpu_from_d3d11(void *device,char *error,size_t size) {
         auto gpu=std::make_shared<DxDevice>();
         gpu->device=static_cast<ID3D11Device *>(device);
         gpu->device->GetImmediateContext(&gpu->context);
+        dx_check(gpu->device->CreateDeferredContext(0, &gpu->offscreen));
         ComPtr<ID3D11Multithread> protection;
         dx_check(gpu->context.As(&protection));
         protection->SetMultithreadProtected(TRUE);
@@ -484,7 +497,7 @@ extern "C" uint64_t vnt_gpu_window_paint(void *p,void *target,const VntFrameInfo
         gpu.context->OMSetDepthStencilState(nullptr,0);
         gpu.context->RSSetState(nullptr);
         const auto seq=++window->sequence;
-        window->painter.draw(static_cast<ID3D11RenderTargetView *>(target),info,*viewport,seq);
+        window->painter.draw(gpu.context.Get(),static_cast<ID3D11RenderTargetView *>(target),info,*viewport,seq);
         if (window->fence) {
             dx_check(window->context4->Signal(window->fence.Get(),seq));
             if (decoded) *tracked=dx_track_window_draw(decoded,gpu,window->fence.Get(),seq);
@@ -584,7 +597,7 @@ extern "C" int vnt_gpu_validation_pixels(void *p,const VntFrameInfo *info,const 
         desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.BindFlags=D3D11_BIND_RENDER_TARGET;
         ComPtr<ID3D11Texture2D> texture,staging; dx_check(gpu->device->CreateTexture2D(&desc,nullptr,&texture));
         ComPtr<ID3D11RenderTargetView> target;dx_check(gpu->device->CreateRenderTargetView(texture.Get(),nullptr,&target));
-        painter.draw(target.Get(),info,*v); desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        painter.draw_offscreen(target.Get(),*info,*v); desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         dx_check(gpu->device->CreateTexture2D(&desc,nullptr,&staging));gpu->context->CopyResource(staging.Get(),texture.Get());
         D3D11_MAPPED_SUBRESOURCE map={};dx_check(gpu->context->Map(staging.Get(),0,D3D11_MAP_READ,0,&map));
         for(UINT y=0;y<desc.Height;++y) std::memcpy(out+size_t(y)*desc.Width*4,static_cast<uint8_t *>(map.pData)+size_t(y)*map.RowPitch,desc.Width*4);

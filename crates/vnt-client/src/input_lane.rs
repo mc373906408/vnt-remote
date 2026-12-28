@@ -41,11 +41,13 @@ pub(crate) async fn route(
                 continue;
             }
         }
-        // A stalled reliable writer does not hold the pointer lane. Bound the
-        // edge queue; if exhausted, close so the host releases held input.
-        reliable
-            .try_send(message)
-            .map_err(|_| "控制通道拥塞或已关闭")?;
+        // Retain the ordered edge until the bounded writer drains. Its own
+        // write deadline and session cancellation bound this wait.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            result = reliable.send(message) => result.map_err(|_| "控制通道已关闭")?,
+        }
     }
 }
 
@@ -68,7 +70,7 @@ mod tests {
         Msg::ScreenPacket(p)
     }
     #[tokio::test]
-    async fn blocked_reliable_writer_does_not_hold_latest_pointer_and_overflow_closes() {
+    async fn blocked_reliable_writer_keeps_latest_pointer_and_delivers_reset_after_pressure() {
         let (tx, rx) = mpsc::channel(128);
         let (reliable, mut edges) = mpsc::channel(1);
         let (moves, mut latest) = watch::channel(Vec::new());
@@ -99,7 +101,11 @@ mod tests {
         .unwrap();
         assert_eq!(edges.len(), 1, "writer remains blocked");
         tx.send(Msg::ResetInput(Default::default())).await.unwrap();
-        assert!(task.await.unwrap().is_err());
         assert!(matches!(edges.recv().await, Some(Msg::Ping(_))));
+        assert!(matches!(edges.recv().await, Some(Msg::ResetInput(_))));
+        tx.send(Msg::RequestKeyframe).await.unwrap();
+        assert!(matches!(edges.recv().await, Some(Msg::RequestKeyframe)));
+        drop(tx);
+        task.await.unwrap().unwrap();
     }
 }

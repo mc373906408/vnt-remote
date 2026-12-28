@@ -471,6 +471,7 @@ mod tests {
     #[test]
     #[ignore = "requires D3D11/Metal and the native video SDK"]
     fn immutable_canvas_applies_moves_and_inline_only_after_validation() {
+        #[cfg(not(windows))]
         let gpu = Gpu::new().unwrap();
         let cfg = StreamConfig {
             stream_id: 1,
@@ -493,6 +494,8 @@ mod tests {
             visible: true,
         };
         for hw in [false, true] {
+            #[cfg(windows)]
+            let (gpu, context) = crate::gpu::tests::gpui_text_device();
             let mut decoder = Decoder::new("h264", 192, 128, hw, &gpu).unwrap();
             let base =
                 Arc::new(decode_one(&mut decoder, crate::PROBES[0].1, 1, (192, 128), 0).unwrap());
@@ -550,8 +553,17 @@ mod tests {
             let frame = canvas
                 .apply(&cfg, &gpu, &mut decoder, &trace, &wire, 2)
                 .unwrap();
+            // The window starts its own opaque draw after the worker composed the canvas.
+            #[cfg(windows)]
+            unsafe {
+                context.ClearState()
+            };
             let result = gpu.validation_pixels(&frame, viewport).unwrap();
-            assert!(result[..3].iter().all(|c| *c >= 250));
+            assert!(
+                result[..3].iter().all(|c| *c >= 250),
+                "white patch: {:?}",
+                &result[..4]
+            );
             assert_eq!(&result[48 * 4..48 * 4 + 4], &original[16 * 4..16 * 4 + 4]);
             assert_eq!(gpu.validation_pixels(&base, viewport).unwrap(), original);
             // The SDK must read the composited canvas, including moved and unmodified pixels.

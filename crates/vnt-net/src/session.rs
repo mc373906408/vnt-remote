@@ -680,7 +680,11 @@ impl Supervisor {
                             tokio::select! { _=stop.cancelled()=>return, result=application.send(delivery)=>if result.is_err() {return;} }
                         }
                     }
-                    _ => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!("code=STREAM_READ_ERROR lane={kind} generation={generation} kind={:?} os_code={:?} {error}", error.kind(), error.raw_os_error());
+                        break;
+                    }
                 }
             }
             let _ = events.send(Event::Down { kind, generation }).await;
@@ -691,7 +695,17 @@ impl Supervisor {
             loop {
                 let msg = tokio::select! { _=stop.cancelled()=>return, msg=rx.recv()=>match msg { Some(m)=>m, None=>return } };
                 let result = tokio::select! { _=stop.cancelled()=>return, result=tokio::time::timeout(Duration::from_secs(5), writer.send(&msg))=>result };
-                if !matches!(result, Ok(Ok(()))) { break; }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        log::warn!("code=STREAM_WRITE_ERROR lane={kind} generation={generation} kind={:?} os_code={:?} {error}", error.kind(), error.raw_os_error());
+                        break;
+                    }
+                    Err(_) => {
+                        log::warn!("code=STREAM_WRITE_TIMEOUT lane={kind} generation={generation}");
+                        break;
+                    }
+                }
                 if ends_session(&msg) { return; }
             }
             let _ = events.send(Event::Down { kind, generation }).await;
@@ -729,6 +743,11 @@ impl Supervisor {
         let Some(link) = self.links[kind].take() else {
             return Ok(());
         };
+        log::info!(
+            "code=LANE_DOWN session_id={} lane={kind} generation={}，等待独立恢复",
+            self.id,
+            link.generation
+        );
         link.cancel.cancel();
         self.lost[kind].get_or_insert(Instant::now());
         self.next_retry[kind] = Instant::now();
@@ -1000,6 +1019,10 @@ impl Supervisor {
         }
         let tx = &self.links[kind].as_ref().unwrap().tx;
         if ends_session(&msg) {
+            log::info!(
+                "code=LOCAL_END session_id={}，本端发送会话结束消息",
+                self.id
+            );
             // Keep the writer alive through the final write, including queue
             // backpressure. A stalled peer still has the normal write deadline.
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1034,6 +1057,9 @@ impl Supervisor {
         }
         if kind == CONTROL {
             self.last_control_rx = Instant::now();
+        }
+        if ends_session(&msg) {
+            log::info!("code=PEER_END session_id={}，收到对端会话结束消息", self.id);
         }
         if self.lost[CONTROL].is_some() && (matches!(&msg, Msg::InputEvent(_)) || is_paste(&msg)) {
             return Ok(());
@@ -1551,6 +1577,11 @@ impl Supervisor {
             }
         }.await;
         if let Err(e) = result {
+            log::warn!(
+                "code=TRANSPORT_END session_id={} kind={:?} {e}",
+                self.id,
+                e.kind()
+            );
             let _ = self.deliver(Msg::SessionEnd(pb::SessionEnd {
                 reason: e.to_string(),
             }));
