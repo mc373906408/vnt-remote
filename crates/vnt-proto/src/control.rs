@@ -837,6 +837,7 @@ mod tests {
             ControlMessage::AuthResponse(pb::AuthResponse { proof: vec![1; 32] }),
             ControlMessage::AuthChallenge(pb::AuthChallenge { nonce: vec![1; 32] }),
             ControlMessage::Hello(pb::Hello {
+                view_only: false,
                 encoder_mode: pb::EncoderMode::Hardware as i32,
                 chroma_sampling: 1,
                 hdr: false,

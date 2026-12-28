@@ -126,7 +126,11 @@ pub const VIDEO_CAP_ALL_SDR: u32 =
 pub fn platform_capabilities() -> u32 {
     CAP_TEXT
         | CAP_CURSOR
-        | CAP_IMAGE
+        | if cfg!(target_os = "linux") {
+            0
+        } else {
+            CAP_IMAGE
+        }
         | if cfg!(any(windows, target_os = "macos")) {
             CAP_FILES
         } else {

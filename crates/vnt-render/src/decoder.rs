@@ -1,4 +1,6 @@
 use anyhow::{bail, Result};
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, OnceLock};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     ptr::NonNull,
@@ -54,6 +56,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vnt_frame_destroy(frame: *mut c_void);
+    #[cfg(not(target_os = "linux"))]
     fn vnt_canvas_release(frame: *mut c_void);
 }
 
@@ -65,12 +68,54 @@ pub struct Decoder {
 unsafe impl Send for Decoder {}
 pub struct Frame {
     pub(crate) handle: NonNull<c_void>,
+    #[cfg(target_os = "linux")]
+    downloaded: OnceLock<Result<Arc<Frame>, String>>,
+    #[cfg(not(target_os = "linux"))]
     pub(crate) canvas: bool,
     pub info: FrameInfo,
 }
 // Frames are immutable. The AVFrame retains buffers and platform texture references.
 unsafe impl Send for Frame {}
 unsafe impl Sync for Frame {}
+
+#[cfg(target_os = "linux")]
+impl Frame {
+    // A single transfer serves the window, preview and asynchronous SDK worker.
+    // Leases retain only the CPU copy, never its parent hardware surface.
+    pub(crate) fn cpu_frame(self: &Arc<Self>) -> Result<&Arc<Self>> {
+        if !self.info.planes[0].is_null() {
+            return Ok(self);
+        }
+        self.downloaded
+            .get_or_init(|| {
+                unsafe extern "C" {
+                    fn vnt_linux_download(
+                        frame: *mut c_void,
+                        info: *mut FrameInfo,
+                        error: *mut c_char,
+                        capacity: usize,
+                    ) -> *mut c_void;
+                }
+                let mut info = self.info;
+                let mut error = [0; 512];
+                let handle = unsafe {
+                    vnt_linux_download(
+                        self.handle.as_ptr(),
+                        &mut info,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                Ok(Arc::new(Frame {
+                    handle: NonNull::new(handle).ok_or_else(|| message(&error))?,
+                    downloaded: OnceLock::new(),
+                    info,
+                }))
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("NV12 readback failed: {error}"))
+    }
+}
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { vnt_decoder_destroy(self.handle.as_ptr()) }
@@ -79,11 +124,12 @@ impl Drop for Decoder {
 impl Drop for Frame {
     fn drop(&mut self) {
         unsafe {
+            #[cfg(not(target_os = "linux"))]
             if self.canvas {
                 vnt_canvas_release(self.handle.as_ptr());
-            } else {
-                vnt_frame_destroy(self.handle.as_ptr());
+                return;
             }
+            vnt_frame_destroy(self.handle.as_ptr());
         }
     }
 }
@@ -121,6 +167,17 @@ impl Decoder {
     }
     pub(crate) fn take_skipped_imports(&mut self) -> u64 {
         std::mem::take(&mut self.skipped_imports)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn backend(&self) -> &'static str {
+        unsafe extern "C" {
+            fn vnt_linux_decoder_backend(decoder: *mut c_void) -> i32;
+        }
+        match unsafe { vnt_linux_decoder_backend(self.handle.as_ptr()) } {
+            1 => "FFmpeg VA-API",
+            2 => "FFmpeg NVDEC",
+            _ => "FFmpeg software",
+        }
     }
     pub fn decode(&mut self, data: &[u8], pts: u32) -> Result<Vec<Frame>> {
         self.decode_for_canvas(data, pts, false)
@@ -194,6 +251,9 @@ impl Decoder {
             } {
                 0 => return Ok(frames),
                 1 => frames.push(Frame {
+                    #[cfg(target_os = "linux")]
+                    downloaded: OnceLock::new(),
+                    #[cfg(not(target_os = "linux"))]
                     canvas: false,
                     handle: NonNull::new(handle).expect("decoder frame"),
                     info,

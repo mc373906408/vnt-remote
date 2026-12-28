@@ -307,7 +307,6 @@ pub(crate) fn spawn(
                         orientation: 0,
                     };
                     let frame = CapturedFrame {
-                        #[cfg(any(windows, target_os = "macos"))]
                         native: None,
                         source_monitor: Some(crate::synthetic_monitor(
                             desktop.configured_monitor,
@@ -460,9 +459,8 @@ fn capture(
         let captured_at = Instant::now();
         #[cfg(windows)]
         let native = grabber.next_native_frame_wait(pacer.capture_timeout_ms());
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let native = grabber.next_native_frame();
-        #[cfg(any(windows, target_os = "macos"))]
         let native = match native {
             Ok(native) => native,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -472,15 +470,22 @@ fn capture(
             Err(e) => return Err(CaptureError::Grab(e.to_string())),
         };
         let need = w as usize * h as usize * 4;
-        #[cfg(any(windows, target_os = "macos"))]
         let need = if native.is_some() { 0 } else { need };
         let mut bgra = buffer.pixels(need);
-        #[cfg(any(windows, target_os = "macos"))]
         let grabbed = if let Some(native) = &native {
             Ok((0, native.width, native.height))
         } else {
-            grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA)
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                grabber.next_frame_region_format(&mut bgra, None, screencap::PixelFormat::BGRA)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                grabber.read(&mut bgra)
+            }
         };
+        #[cfg(target_os = "linux")]
+        let source_captured_at = captured_at;
         let (len, width, height) = match grabbed {
             Ok(value) => value,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -492,7 +497,7 @@ fn capture(
         bgra.truncate(len);
         #[cfg(target_os = "macos")]
         let source_captured_at = native.as_ref().map_or(captured_at, |f| f.captured_at);
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let capture_ms = captured_at.elapsed().as_millis() as u32;
         #[cfg(windows)]
         let source_captured_at = if grabber.is_dxgi() {
@@ -508,7 +513,6 @@ fn capture(
         #[cfg(windows)]
         let capture_ms = source_captured_at.elapsed().as_millis() as u32;
         let frame = buffer.share(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native,
             source_monitor: Some(live_monitor(&selected)?),
             desktop_generation: target.generation,
@@ -555,6 +559,11 @@ fn input_name() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn live_monitor(selected: &MonitorInfo) -> Result<MonitorInfo, CaptureError> {
+    // ScreenGrabber verifies the bound output and geometry while reading.
+    Ok(selected.clone())
+}
 #[cfg(target_os = "macos")]
 fn live_monitor(selected: &MonitorInfo) -> Result<MonitorInfo, CaptureError> {
     #[cfg(test)]
@@ -628,7 +637,6 @@ mod tests {
         d.failed(failed.generation, "retry");
         assert_eq!(d.snapshot().changed_at, failed.changed_at);
         assert!(!p.publish(Arc::new(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: old,
@@ -692,29 +700,34 @@ mod tests {
         let d = DesktopCapture::new(index, Some(name.clone()));
         let source = SharedCapture::switching(d.clone());
         let mut sub = source.subscribe(30).unwrap();
-        let cancel = sub.cancel_handle();
-        let timeout = std::thread::spawn(move || {
-            for _ in 0..150 {
-                if cancel.is_cancelled() {
-                    return;
+        // Match the service watchdog for each transition. Earlier successful
+        // opens must not consume the next generation's recovery interval.
+        let wait_for_frame = |sub: &mut crate::CaptureSubscription| {
+            let expected = d.snapshot().generation;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                match sub.recv_event(true, Some(remaining)) {
+                    crate::CaptureEvent::Frame(frame) => {
+                        assert_eq!(frame.desktop_generation, expected);
+                        return;
+                    }
+                    crate::CaptureEvent::Closed => panic!("subscription closed at {expected}"),
+                    crate::CaptureEvent::Wake => continue,
                 }
-                std::thread::sleep(Duration::from_millis(100));
             }
-            cancel.cancel();
-        });
-        assert!(sub.recv().is_some());
+            panic!(
+                "desktop generation {expected} did not recover: {}",
+                d.snapshot().error
+            );
+        };
+        wait_for_frame(&mut sub);
         for _ in 0..8 {
             d.set_desktop(None);
             d.set_desktop(Some(name.clone()));
-            let expected = d.snapshot().generation;
-            assert_eq!(
-                sub.recv().expect("restored frame").desktop_generation,
-                expected
-            );
+            wait_for_frame(&mut sub);
         }
         source.cancel();
         drop(sub);
-        timeout.join().unwrap();
         crate::reap_desktops();
         assert!(
             crate::DEFERRED_DESKTOPS.lock().unwrap().is_empty(),
@@ -799,7 +812,6 @@ mod region_view_tests {
         };
         let view = DesktopCapture::region_view(base.clone(), region);
         let mut frame = CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: Some(monitor),
             desktop_generation: base.snapshot().generation,

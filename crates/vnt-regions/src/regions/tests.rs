@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn gpu_tile_mask_preserves_partial_edges_and_rejects_invalid_motion() {
+    let (w, h) = (640, 360);
+    let mut words = vec![0xffff_0000; 20 * 12];
+    let plan = |tiles: &[u32], motion| analyze_tiles(w, h, false, tiles, motion).unwrap();
+    assert!(analyze_tiles(w, h, false, &words[..239], None).is_none());
+    assert_eq!(plan(&words, None).route, Route::Still);
+    words[239] |= 8;
+    let edge = Rect {
+        x: 632,
+        y: 352,
+        w: 8,
+        h: 8,
+    };
+    let shifted = Some((-8, 0));
+    assert_eq!(plan(&words, shifted).copies[0].dst, edge);
+    words[239] &= !(8 << 16);
+    let verified = plan(&words, shifted);
+    assert_eq!(verified.route, Route::Moves);
+    assert_eq!(verified.moves[0].src_x, 624);
+    assert_eq!(verified.moves[0].dst, edge);
+    assert_eq!(plan(&words, Some((8, 0))).copies[0].dst, edge);
+    words[..220].fill(0xffff);
+    words[220..].fill(0x000f);
+    assert_eq!(plan(&words, None).route, Route::Full);
+}
+
 struct Image {
     w: usize,
     h: usize,

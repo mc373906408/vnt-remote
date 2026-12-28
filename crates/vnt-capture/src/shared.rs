@@ -216,6 +216,13 @@ pub enum CaptureEvent {
 }
 
 impl CaptureSubscription {
+    #[cfg(target_os = "linux")]
+    pub fn request_snapshot(&self) {
+        self.cancel
+            .source()
+            .snapshot_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     pub fn set_hdr(&self, enabled: bool) {
         self.cancel.set_hdr(enabled);
     }
@@ -424,7 +431,6 @@ mod tests {
         let publication = Publication::new();
         let cancel = publication.subscribe(100, 60).unwrap();
         publication.publish(Arc::new(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,

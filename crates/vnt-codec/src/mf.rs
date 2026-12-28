@@ -3,13 +3,12 @@
 //! - 硬件优先：`MFTEnumEx(HARDWARE | ASYNCMFT)` 自动枚举 NVENC/QSV/AMF 的
 //!   H264/HEVC 编码器；异步 MFT 按 `MF_TRANSFORM_ASYNC_UNLOCK` + 事件驱动使用
 //!   （事件在同线程以 NO_WAIT 轮询消费，语义对齐 ffmpeg mfenc）。
-//! - 软件兜底：微软内置 "Microsoft H.264 Video Encoder MFT"（同步 MFT）。
 //! - 输出为 Annex B 裸流（含起始码），SPS/PPS 随 IDR 内联。
 //! - 平均目标码率 CBR，保留低延迟模式；目标码率支持运行时热更新。
 //! - AV1 硬件 MFT 输出为 IVF 容器封装（`DKIF` 文件头 + 逐帧 12 字节帧头），
 //!   出编码器前剥成裸 OBU 低开销码流（见 [`av1_strip_ivf`]）。
 //!
-//! 输入统一 BGRA → NV12（见 `color`），NV12 是编码 MFT 的通用输入格式。
+//! 硬件 MFT 通过 DXGI 设备管理器接收 D3D11 转换后的 NV12 表面。
 //!
 //! 注：windows crate 0.61 的 COM 包装不含 `Send`；编码器固定在单线程
 //! 使用（服务端管线线程），跨线程传递处用 [`SendPtr`] 显式声明。
@@ -403,7 +402,7 @@ fn collect_ivf_frames_exact(data: &[u8]) -> Option<Vec<u8>> {
 pub struct MfEncoder {
     wait_timer: WaitTimer,
     gpu: Option<gpu::GpuInput>,
-    gpu_disabled: bool,
+    upload: crate::native::DesktopInput,
     codec: vnt_proto::Codec,
     hardware: bool,
     name: String,
@@ -563,7 +562,7 @@ impl MfEncoder {
         Ok(Self {
             wait_timer: WaitTimer::default(),
             gpu: None,
-            gpu_disabled: false,
+            upload: Default::default(),
             codec,
             hardware: true,
             name,
@@ -1167,7 +1166,6 @@ impl VideoEncoder for MfEncoder {
         // 在新的 MFT 上完成全部协商后再替换。失败时旧流、参数和队列保持可用；
         // 成功后销毁旧 MFT，旧尺寸的在途样本随之丢弃（上层发送 StreamReset）。
         let mut replacement = Self::new(self.codec)?;
-        replacement.gpu_disabled = self.gpu_disabled;
         let reuse_gpu = self
             .params
             .is_some_and(|old| old.width == p.width && old.height == p.height && old.fps == p.fps)
@@ -1184,6 +1182,7 @@ impl VideoEncoder for MfEncoder {
         }
         replacement.configure_initial(p)?;
         replacement.configuration_serial = self.configuration_serial + 1;
+        replacement.upload = std::mem::take(&mut self.upload);
         if reuse_gpu {
             replacement.gpu = self.gpu.take();
         }
@@ -1193,7 +1192,7 @@ impl VideoEncoder for MfEncoder {
 
     fn runtime_capabilities(&self) -> crate::RuntimeCapabilities {
         crate::RuntimeCapabilities {
-            gpu_transform: self.hardware && !self.gpu_disabled,
+            gpu_transform: self.hardware,
             bitrate_reconfigure: self.bitrate_writable,
             quality_tiers: false,
         }
@@ -1245,6 +1244,20 @@ impl VideoEncoder for MfEncoder {
         {
             return Err(EncodeError::Encode("帧尺寸不符".into()));
         }
+        if self.hardware && p.atlas_qp == 0 {
+            let size = [p.width, p.height];
+            let input = crate::native::DesktopSource {
+                native: None,
+                bgra,
+                size,
+                crop: [0, 0, p.width, p.height],
+                depth: 24,
+                cursor: None,
+            };
+            let (frame, crop) = self.upload.prepare(input, size)?;
+            self.encode_native_region(&frame, crop, pts_ms, out)?;
+            return Ok(());
+        }
         let sample =
             self.fill_input_sample(bgra, p.width as usize, p.height as usize, pts_ms, p.fps)?;
         self.encode_sample(sample, out)
@@ -1256,15 +1269,25 @@ impl VideoEncoder for MfEncoder {
         pts_ms: u64,
         out: &mut Vec<EncodedPacket>,
     ) -> Result<bool, EncodeError> {
-        if !self.hardware || self.gpu_disabled {
-            return Ok(false);
+        self.encode_native_region(frame, [0, 0, frame.width, frame.height], pts_ms, out)
+    }
+    fn encode_native_region(
+        &mut self,
+        frame: &screencap::NativeFrame,
+        crop: [u32; 4],
+        pts_ms: u64,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<bool, EncodeError> {
+        if crop[2] == 0
+            || crop[3] == 0
+            || crop[0].saturating_add(crop[2]) > frame.width
+            || crop[1].saturating_add(crop[3]) > frame.height
+        {
+            return Err(EncodeError::Encode("无效的 MF 采集区域".into()));
         }
         let p = self
             .params
             .ok_or_else(|| EncodeError::Encode("未 configure".into()))?;
-        if (frame.width, frame.height) != (p.width, p.height) {
-            return Ok(false);
-        }
         let stream_restarted = self.stream_restarted || !self.first_sample;
         let previous_len = out.len();
         let result = (|| {
@@ -1288,6 +1311,7 @@ impl VideoEncoder for MfEncoder {
                 }
                 replacement.gpu = Some(gpu);
                 replacement.configure_initial(&p)?;
+                replacement.upload = std::mem::take(&mut self.upload);
                 replacement.stream_restarted = stream_restarted;
                 *self = replacement;
                 log::info!("{}：GPU BGRA → NV12 → MFT，无像素回读", self.name);
@@ -1297,7 +1321,7 @@ impl VideoEncoder for MfEncoder {
                 self.gpu
                     .as_ref()
                     .unwrap()
-                    .sample(frame, pts_ms, &p, self.first_sample)?
+                    .sample(frame, crop, pts_ms, &p, self.first_sample)?
             {
                 self.encode_sample(sample, out)?;
             } else {
@@ -1306,14 +1330,8 @@ impl VideoEncoder for MfEncoder {
             Ok::<_, EncodeError>(())
         })();
         if let Err(error) = result {
-            log::warn!("GPU 编码输入不可用，改用 CPU 输入：{error}");
-            let mut replacement = Self::new(self.codec)?;
-            replacement.gpu_disabled = true;
-            replacement.configure_initial(&p)?;
-            replacement.stream_restarted = stream_restarted;
             out.truncate(previous_len);
-            *self = replacement;
-            return Ok(false);
+            return Err(error);
         }
         Ok(true)
     }

@@ -212,11 +212,12 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
     });
     let drain = tokio::spawn(async move { while matches!(reader.recv().await, Ok(Some(_))) {} });
     let destination = receiver.local_addr().unwrap();
+    let lost_frame = Arc::new(std::sync::OnceLock::new());
+    let dropped = lost_frame.clone();
     let proxy = tokio::spawn(async move {
         let client = SocketAddr::from(([127, 0, 0, 1], destination.port()));
-        let mut dropped = None;
-        let mut window = std::time::Instant::now();
-        let mut original_bytes = 0usize;
+        let mut originals = Vec::new();
+        let mut newest = (0, 0);
         let mut bytes = vec![0; 65536];
         loop {
             let (len, _) = media.recv_from(&mut bytes).await.unwrap();
@@ -233,7 +234,9 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
             };
             let packet = outer.wrap(wire_payload);
             let (h, payload) = vnt_proto::udp::FragHeader::decode(wire_payload).unwrap();
-            if h.flags == vnt_proto::recovery::FLAG_FRAME_END {
+            if h.flags == vnt_proto::recovery::FLAG_FRAME_END
+                || h.flags & vnt_proto::recovery::FLAG_REPAIR != 0
+            {
                 relay.send_to(&packet, client).await.unwrap();
                 continue;
             }
@@ -243,40 +246,48 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
                 payload
             })
             .unwrap();
-            if window.elapsed() >= Duration::from_secs(1) {
-                window = std::time::Instant::now();
-                original_bytes = 0;
+            let frame = (d.epoch, d.frame_id);
+            if dropped.get().is_none() {
+                // Both endpoints share a clock. Leave 250 ms of headroom in
+                // the sender's sliding second for the 10% RTX allowance.
+                let wire = len + 48;
+                if frame > newest {
+                    newest = frame;
+                    let now = vnt_proto::transport::now_us();
+                    originals.retain(|&(sent, _)| now.saturating_sub(sent) < 750_000);
+                    let credit: usize = originals.iter().map(|&(_, size)| size).sum();
+                    // A reordered first arrival cannot give us a whole-frame loss.
+                    if h.frag_idx == 0
+                        && !h.is_keyframe()
+                        && wire * h.frag_count as usize * 12 <= credit
+                    {
+                        log::debug!(
+                            "Dropping {frame:?}, fragments={}, original bytes={credit}",
+                            h.frag_count
+                        );
+                        dropped.set(frame).unwrap();
+                    }
+                }
+                originals.push((outer.sent_us, wire));
             }
-            // A variable-bitrate frame is not guaranteed to fit RTX just by
-            // waiting N frames. Select a whole frame whose upper-bound wire
-            // size fits the observed 10% credit, away from the window boundary.
-            let wire = len + 48;
-            let fits = h.frag_idx == 0
-                && wire * h.frag_count as usize * 12 <= original_bytes
-                && window.elapsed() < Duration::from_millis(750);
-            original_bytes += wire;
-            if !h.is_keyframe() && fits && dropped.is_none() {
-                log::debug!(
-                    "Simulating frame loss {} epoch {} fragments {} credit {}",
-                    d.frame_id,
-                    d.epoch,
-                    h.frag_count,
-                    original_bytes
-                );
-                dropped = Some((d.epoch, d.frame_id));
-            }
-            if dropped == Some((d.epoch, d.frame_id))
-                && h.flags & vnt_proto::recovery::FLAG_REPAIR == 0
-            {
+            if dropped.get() == Some(&frame) {
                 continue;
             }
             relay.send_to(&packet, client).await.unwrap();
         }
     });
+    // Encoder startup precedes the loss experiment. The receiver still enforces
+    // the 50 ms repair deadline from the first evidence of a missing frame.
+    let first = tokio::time::timeout(Duration::from_secs(15), receiver.recv_frame())
+        .await
+        .expect("timed out waiting for the initial keyframe")
+        .unwrap()
+        .unwrap();
+    assert!(first.keyframe);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            assert!(receiver.recv_frame().await.unwrap().is_some());
-            if receiver.recovery_stats(1).recovered_frames > 0 {
+            let frame = receiver.recv_frame().await.unwrap().unwrap();
+            if lost_frame.get() == Some(&(frame.trace.epoch, frame.trace.frame_id)) {
                 break;
             }
         }
@@ -284,17 +295,15 @@ async fn managed_quic_retransmits_a_whole_lost_frame_through_authenticated_contr
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for RTX recovery: {:?}",
+            "timed out waiting for RTX recovery, dropped={:?}, stats={:?}",
+            lost_frame.get(),
             receiver.recovery_diagnostics()
         )
     });
-    assert_eq!(
-        receiver.recovery_stats(1).recovered_frames,
-        1,
-        "{:?}",
-        receiver.recovery_stats(1)
-    );
-    assert_eq!(receiver.stats.lost_frames, 0);
+    let stats = receiver.recovery_stats(1);
+    assert_eq!(stats.observed_missing_whole_frames, 1, "{stats:?}");
+    assert_eq!(stats.recovered_frames, 1, "{stats:?}");
+    assert_eq!(receiver.screen_lost(1), 0, "{stats:?}");
     assert_eq!(requests.load(Ordering::Relaxed), 0);
     host.stop().await;
     proxy.abort();
@@ -566,6 +575,23 @@ fn service_target_cache_uses_region_snapshots_and_shares_the_raw_producer() {
     assert_eq!(second.cfg.region.as_ref().unwrap().width, 640);
 }
 
+// Reliable control can overtake pre-pause QUIC datagrams. Check both sides
+// of the timestamp boundary, just as the renderer filters retired epochs.
+fn is_resumed_keyframe(frame: pb::VideoFrame, expected_epoch: u64, floor: u32) -> bool {
+    let epoch = frame
+        .dependencies
+        .expect("missing video dependencies")
+        .epoch;
+    if epoch < expected_epoch {
+        assert!(frame.pts_ms < floor, "old encoder sent a new desktop frame");
+        return false;
+    }
+    assert_eq!(epoch, expected_epoch);
+    assert!(frame.keyframe);
+    assert!(frame.pts_ms >= floor);
+    true
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_pause() {
     let directory = tempfile::tempdir().unwrap();
@@ -619,17 +645,19 @@ async fn region_snapshots_share_capture_and_survive_edits_deletion_and_desktop_p
     async fn frame(client: &mut TestPeer, expected: (u32, u32)) {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut floor = None;
-            let mut reset = false;
+            let mut reset_epoch = None;
             loop {
                 match client.next().await.unwrap().unwrap() {
                     ControlMessage::DesktopState(s) if s.ready => floor = Some(s.min_pts_ms),
                     ControlMessage::StreamReset(s) => {
                         assert_eq!((s.width, s.height), expected);
-                        reset = true;
+                        reset_epoch = Some(s.epoch);
                     }
-                    ControlMessage::VideoFrame(f) if f.keyframe && reset => {
-                        assert!(f.pts_ms >= floor.expect("missing desktop ready"));
-                        break;
+                    ControlMessage::VideoFrame(f) => {
+                        let epoch = reset_epoch.expect("missing StreamReset");
+                        if is_resumed_keyframe(f, epoch, floor.expect("missing desktop ready")) {
+                            break;
+                        }
                     }
                     ControlMessage::SessionEnd(e) => panic!("{}", e.reason),
                     _ => {}
@@ -833,7 +861,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     let mut original = portable_connect(host.port, &saved.password).await;
     assert!(
         matches!(original.next().await.unwrap(), Some(ControlMessage::Welcome(w))
-        if !w.view_only && w.audio_enabled && !w.hardware)
+        if !w.view_only && w.audio_enabled && w.hardware == cfg!(target_os = "macos"))
     );
     // Wait for the original session's clipboard registration and desktop readiness.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -852,7 +880,7 @@ async fn portable_config_changes_apply_only_to_new_sessions() {
     let mut restricted = portable_connect(host.port, &saved.password).await;
     assert!(
         matches!(restricted.next().await.unwrap(), Some(ControlMessage::Welcome(w))
-        if w.view_only && !w.audio_enabled && !w.hardware)
+        if w.view_only && !w.audio_enabled && w.hardware == cfg!(target_os = "macos"))
     );
     original
         .send(&ControlMessage::ClipboardText(pb::ClipboardText {
@@ -1010,20 +1038,9 @@ async fn portable_keeps_heartbeat_during_pause_resumes_with_keyframe_and_reads_u
                 ControlMessage::VideoFrame(frame) => {
                     let floor = floor.expect("resume missing desktop ready");
                     let expected = reset_epoch.expect("resume missing StreamReset");
-                    let epoch = frame
-                        .dependencies
-                        .expect("missing video dependencies")
-                        .epoch;
-                    // Reliable control can overtake pre-pause QUIC datagrams.
-                    // The renderer discards retired epochs before decoding.
-                    if epoch < expected {
-                        assert!(frame.pts_ms < floor, "old encoder sent a new desktop frame");
-                        continue;
+                    if is_resumed_keyframe(frame, expected, floor) {
+                        break;
                     }
-                    assert_eq!(epoch, expected);
-                    assert!(frame.keyframe);
-                    assert!(frame.pts_ms >= floor);
-                    break;
                 }
                 ControlMessage::SessionEnd(end) => panic!("resume ended: {}", end.reason),
                 _ => {}
@@ -1473,6 +1490,7 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             4 => hello.system = 0,
             5 => hello.system = 999,
             6 => hello.encoder_mode = 999,
+            _ if cfg!(target_os = "macos") => hello.encoder_mode = pb::EncoderMode::Software as i32,
             _ => hello.encoder_mode = pb::EncoderMode::Hardware as i32,
         }
         let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "handshake").await;
@@ -1486,14 +1504,19 @@ async fn handshake_rejects_unsupported_version_and_incomplete_parameters() {
             panic!("invalid handshake case {case} was not denied");
         };
         if case == 7 {
-            assert!(denied.reason.contains("被控端已关闭硬件编码"));
+            let expected = if cfg!(target_os = "macos") {
+                "macOS 被控端仅支持 VideoToolbox 硬件编码"
+            } else {
+                "被控端已关闭硬件编码"
+            };
+            assert!(denied.reason.contains(expected), "{}", denied.reason);
         }
     }
     host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn software_only_session_uses_software_with_host_hardware_enabled() {
+async fn explicit_encoder_mode_is_enforced_with_host_hardware_enabled() {
     assert!(matches!(
         vnt_codec::create_encoder_for_mode(vnt_proto::Codec::Hevc, pb::EncoderMode::Software),
         Err(vnt_codec::EncodeError::Unsupported)
@@ -1545,12 +1568,22 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
     let Some(ControlMessage::Denied(denied)) = av1_client.next().await.unwrap() else {
         panic!("software AV1 request was not denied");
     };
-    assert!(denied.reason.contains("AV1 需要硬件编码"));
+    let expected = if cfg!(target_os = "macos") {
+        "macOS 被控端仅支持 VideoToolbox 硬件编码"
+    } else {
+        "AV1 需要硬件编码"
+    };
+    assert!(denied.reason.contains(expected), "{}", denied.reason);
 
+    let mode = if cfg!(target_os = "macos") {
+        pb::EncoderMode::Hardware
+    } else {
+        pb::EncoderMode::Software
+    };
     let mut client = TestPeer::connect(([127, 0, 0, 1], host.port).into(), "encoder-mode").await;
     client
         .send(&ControlMessage::Hello(pb::Hello {
-            encoder_mode: pb::EncoderMode::Software as i32,
+            encoder_mode: mode as i32,
             system: vnt_proto::system::local() as i32,
             proto_ver: vnt_proto::PROTO_VER,
             desktop_effects: Some(Default::default()),
@@ -1569,11 +1602,15 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         .await
         .unwrap();
     let Some(ControlMessage::Welcome(welcome)) = client.next().await.unwrap() else {
-        panic!("software-only negotiation did not succeed");
+        panic!("{mode:?} negotiation did not succeed");
     };
-    assert_eq!(welcome.encoder_mode(), pb::EncoderMode::Software);
-    assert!(!welcome.hardware);
-    assert!(welcome.screens.iter().all(|screen| !screen.hardware));
+    let hardware = mode == pb::EncoderMode::Hardware;
+    assert_eq!(welcome.encoder_mode(), mode);
+    assert_eq!(welcome.hardware, hardware);
+    assert!(welcome
+        .screens
+        .iter()
+        .all(|screen| screen.hardware == hardware));
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut video = false;
         let mut stats_received = false;
@@ -1582,8 +1619,8 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
                 ControlMessage::VideoFrame(frame) => video = !frame.data.is_empty(),
                 ControlMessage::StatsReport(report) => {
                     if let Some(encoder) = report.encoder {
-                        assert!(!encoder.hardware, "{}", encoder.name);
-                        let expected = if cfg!(windows) { "x264" } else { "openh264" };
+                        assert_eq!(encoder.hardware, hardware, "{}", encoder.name);
+                        let expected = if hardware { "VideoToolbox" } else { "x264" };
                         assert_eq!(encoder.name, expected);
                         stats_received = true;
                     }
@@ -1594,7 +1631,7 @@ async fn software_only_session_uses_software_with_host_hardware_enabled() {
         }
     })
     .await
-    .expect("software-encoded video and runtime encoder metadata");
+    .expect("video and runtime encoder metadata");
     drop(client);
     host.stop().await;
 }

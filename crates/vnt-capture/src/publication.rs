@@ -28,8 +28,6 @@ struct Subscriber {
     next_due_us: Option<u64>,
     full_chroma: bool,
     hdr: bool,
-    #[cfg(windows)]
-    stage_bgra: bool,
 }
 
 impl Subscriber {
@@ -58,13 +56,13 @@ pub(crate) struct Publication {
     wake: Option<crate::pacing::Event>,
     subscribers: Mutex<HashMap<u64, Subscriber>>,
     generation: AtomicU64,
+    #[cfg(target_os = "linux")]
+    pub snapshot_requested: AtomicBool,
     changed: Condvar,
     stopped: AtomicBool,
     pub(crate) target_fps: Arc<AtomicU32>,
     pub(crate) full_chroma: AtomicBool,
     pub(crate) hdr: AtomicBool,
-    #[cfg(windows)]
-    stage_bgra: AtomicBool,
 }
 
 impl Publication {
@@ -74,13 +72,13 @@ impl Publication {
             wake: crate::pacing::Event::new(),
             subscribers: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            snapshot_requested: AtomicBool::new(false),
             changed: Condvar::new(),
             stopped: AtomicBool::new(false),
             target_fps: Arc::new(AtomicU32::new(1)),
             full_chroma: AtomicBool::new(false),
             hdr: AtomicBool::new(false),
-            #[cfg(windows)]
-            stage_bgra: AtomicBool::new(false),
         })
     }
 
@@ -119,8 +117,6 @@ impl Publication {
                 next_due_us: None,
                 full_chroma: false,
                 hdr: false,
-                #[cfg(windows)]
-                stage_bgra: false,
             },
         );
         self.update_rate(&subscribers);
@@ -132,11 +128,6 @@ impl Publication {
     }
 
     fn update_rate(&self, subscribers: &HashMap<u64, Subscriber>) {
-        #[cfg(windows)]
-        self.stage_bgra.store(
-            subscribers.values().any(|s| s.stage_bgra),
-            Ordering::Release,
-        );
         self.hdr
             .store(subscribers.values().any(|s| s.hdr), Ordering::Release);
         self.full_chroma.store(
@@ -166,21 +157,6 @@ impl Publication {
     }
 
     pub(crate) fn publish(&self, frame: Arc<CapturedFrame>) -> bool {
-        #[cfg(windows)]
-        if self.stage_bgra.load(Ordering::Acquire) {
-            if let Some(native) = frame.native.as_ref() {
-                // A failed optional prefetch leaves the GPU path available.
-                let started = std::time::Instant::now();
-                let _ = native.stage_bgra();
-                if std::env::var_os("VNT_REGION_PROFILE").is_some() {
-                    eprintln!(
-                        "STAGE {} {}",
-                        started.elapsed().as_micros(),
-                        native.content_id()
-                    );
-                }
-            }
-        }
         let mut retired = Vec::new();
         {
             let mut subscribers = self.subscribers.lock().unwrap();
@@ -417,14 +393,6 @@ impl CaptureCancelHandle {
         Ok(())
     }
 
-    #[cfg(windows)]
-    pub fn set_stage_bgra(&self, enabled: bool) {
-        let mut subscribers = self.source.subscribers.lock().unwrap();
-        if let Some(subscriber) = subscribers.get_mut(&self.id) {
-            subscriber.stage_bgra = enabled;
-        }
-        self.source.update_rate(&subscribers);
-    }
     pub fn set_hdr(&self, enabled: bool) {
         let mut subscribers = self.source.subscribers.lock().unwrap();
         if let Some(subscriber) = subscribers.get_mut(&self.id) {
@@ -452,7 +420,6 @@ mod tests {
 
     fn frame(pts_ms: u64) -> Arc<CapturedFrame> {
         Arc::new(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,

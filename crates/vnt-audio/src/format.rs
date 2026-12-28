@@ -1,6 +1,7 @@
 //! PCM conversion and a streaming, band-limited stereo resampler.
 use std::collections::VecDeque;
 
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Debug)]
 pub struct PcmFormat {
     pub rate: u32,
@@ -9,6 +10,7 @@ pub struct PcmFormat {
     pub float: bool,
     pub mask: u32,
 }
+#[cfg(any(windows, target_os = "macos", test))]
 impl PcmFormat {
     pub fn validate(&self) -> Result<(), String> {
         if !(8000..=384000).contains(&self.rate)
@@ -211,6 +213,7 @@ mod tests {
                     float,
                     mask: 3,
                 };
+                f.validate().unwrap();
                 let mut bytes = vec![0; f.frame_bytes() * 2];
                 f.encode(&[[0.25, -0.5], [1.0, -1.0]], &mut bytes);
                 let pcm = f.decode(&bytes);

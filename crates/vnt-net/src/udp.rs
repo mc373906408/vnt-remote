@@ -16,6 +16,9 @@ use vnt_proto::udp::{
     frame_fragments, ReassembledFrame, Reassembler, ReassemblyStats, DEFAULT_MTU, FRAG_HEADER_LEN,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// 单次 recv 缓冲：协议内数据报不会超过 `FRAG_HEADER_LEN + DEFAULT_MTU`
 /// （发送侧按 DEFAULT_MTU 分片，音频/绑定帧更小）。不按 64KB 巨帧预留：
 /// 超限的杂包被截断后解析失败即忽略，不影响协议路径。
@@ -51,6 +54,8 @@ pub struct UdpFrameSender {
     packet: Vec<u8>,
     repair: Option<crate::repair::VideoRepair>,
     fec: Option<crate::fec::Sender>,
+    #[cfg(test)]
+    fragment_times: Option<Vec<tokio::time::Instant>>,
 }
 
 /// Allocate only when a frame starts sending. A partial/failed send consumes a
@@ -85,6 +90,8 @@ impl Default for UdpFrameSender {
             fec: None,
             repair: None,
             packet: Vec::with_capacity(FRAG_HEADER_LEN + DEFAULT_MTU),
+            #[cfg(test)]
+            fragment_times: None,
         }
     }
 }
@@ -378,7 +385,13 @@ impl UdpFrameSender {
         )
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) =>
+            {
+                #[cfg(test)]
+                if let Some(times) = &mut self.fragment_times {
+                    times.push(tokio::time::Instant::now());
+                }
+            }
             result => {
                 if let Some(fec) = &self.fec {
                     fec.pressure();
@@ -491,6 +504,8 @@ pub struct UdpVideoReceiver {
     recovery_tx: Option<tokio::sync::mpsc::Sender<vnt_proto::control::ControlMessage>>,
     fec: Option<crate::fec::Decoder>,
     fec_ready: std::collections::VecDeque<TimedPacket>,
+    #[cfg(target_os = "linux")]
+    buffered: Option<linux::BufferedUdp>,
     socket: Arc<UdpSocket>,
     traffic: TrafficCounters,
     reassembler: Reassembler,
@@ -585,6 +600,7 @@ impl UdpVideoReceiver {
     }
     pub fn from_socket(socket: UdpSocket, server_addr: SocketAddr) -> io::Result<Self> {
         socket.configure_recv_buffer(VIDEO_SOCKET_BUFFER)?;
+        let socket = Arc::new(socket);
         Ok(Self {
             arrivals: Default::default(),
             _timer: crate::timing::TimerResolution::acquire(),
@@ -592,7 +608,9 @@ impl UdpVideoReceiver {
             recovery_tx: None,
             fec: None,
             fec_ready: Default::default(),
-            socket: Arc::new(socket),
+            #[cfg(target_os = "linux")]
+            buffered: linux::BufferedUdp::if_capped(&socket, server_addr)?,
+            socket,
             traffic: TrafficCounters::default(),
             reassembler: Reassembler::new(0),
             screens: Default::default(),
@@ -710,6 +728,17 @@ impl UdpVideoReceiver {
     pub async fn recv_frame(&mut self) -> io::Result<Option<ReassembledFrame>> {
         Ok(self.recv_screen_frame().await?.map(|(_, _, frame)| frame))
     }
+
+    async fn recv_packet(&mut self) -> io::Result<(usize, SocketAddr, u64)> {
+        #[cfg(target_os = "linux")]
+        if let Some(buffered) = &mut self.buffered {
+            let (len, received_us) = buffered.recv(&mut self.buf).await?;
+            return Ok((len, self.server_addr, received_us));
+        }
+        let (len, from) = self.socket.recv_from(&mut self.buf).await?;
+        Ok((len, from, vnt_proto::transport::now_us()))
+    }
+
     pub async fn recv_screen_frame(&mut self) -> io::Result<Option<(u32, u32, ReassembledFrame)>> {
         loop {
             self.recovery_tick();
@@ -733,9 +762,8 @@ impl UdpVideoReceiver {
                 self.buf[..packet.len()].copy_from_slice(&packet);
                 (packet.len(), timing)
             } else {
-                let recv =
-                    tokio::time::timeout(RECV_POLL, self.socket.recv_from(&mut self.buf)).await;
-                let (len, from) = match recv {
+                let recv = tokio::time::timeout(RECV_POLL, self.recv_packet()).await;
+                let (len, from, received_us) = match recv {
                     Ok(r) => r?,
                     Err(_) => continue,
                 };
@@ -747,10 +775,10 @@ impl UdpVideoReceiver {
                 else {
                     continue;
                 };
-                if !self.arrivals.observe(header) {
+                if !self.arrivals.observe_at(header, received_us) {
                     continue;
                 }
-                let packet_timing = Some((header.sent_us, vnt_proto::transport::now_us()));
+                let packet_timing = Some((header.sent_us, received_us));
                 self.buf.copy_within(vnt_proto::transport::HEADER..len, 0);
                 let len = len - vnt_proto::transport::HEADER;
                 if len > 10 && self.buf[10] & crate::fec::FLAG != 0 {
@@ -1223,8 +1251,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn paced_large_frame_spans_batches_without_reassembly_expiry() {
+    // Measure successful sends on the token bucket's clock. The loopback socket
+    // runs on wall time, so its readiness must not determine the pacing gaps.
+    async fn check_paced_frame(peak_kbps: u32, data: &[u8]) -> (usize, Duration) {
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut rx = UdpVideoReceiver::bind(tx.local_addr().unwrap())
             .await
@@ -1232,40 +1261,45 @@ mod tests {
         rx.set_session(7);
         let target = SocketAddr::from(([127, 0, 0, 1], rx.local_addr().unwrap().port()));
         let mut sender = UdpVideoSender::new(tx, target, DEFAULT_MTU);
-        sender.set_peak_kbps(4000);
-        let data = vec![23; 100_000];
-        let start = std::time::Instant::now();
-        let (sent, received) = tokio::join!(
-            sender.send_frame(7, true, 0, &data),
-            tokio::time::timeout(Duration::from_secs(3), rx.recv_frame())
-        );
-        assert!(sent.unwrap() > 1);
-        assert_eq!(received.unwrap().unwrap().unwrap().data, data);
+        sender.set_peak_kbps(peak_kbps);
+        sender.sender.fragment_times = Some(Vec::new());
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let count = sender.send_frame(7, true, 0, data).await.unwrap();
+        let elapsed = start.elapsed();
+        tokio::time::resume();
+        let times = sender.sender.fragment_times.unwrap();
+        assert_eq!(times.len(), count);
+        for pair in times.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap < vnt_proto::udp::FRAME_QUIET, "fragment gap {gap:?}");
+        }
+        let received = tokio::time::timeout(Duration::from_secs(3), rx.recv_frame())
+            .await
+            .expect("paced frame did not arrive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.data, data);
+        assert_eq!(rx.stats.lost_frames, 0);
+        (count, elapsed)
+    }
+
+    #[tokio::test]
+    async fn paced_large_frame_spans_batches_without_reassembly_expiry() {
+        let (sent, elapsed) = check_paced_frame(4000, &vec![23; 100_000]).await;
+        assert!(sent > 1);
         assert!(
-            start.elapsed() >= Duration::from_millis(180),
+            elapsed >= Duration::from_millis(180),
             "frame was sent as an unpaced burst"
         );
-        assert_eq!(rx.stats.lost_frames, 0);
     }
 
     #[tokio::test]
     async fn low_bitrate_shrinks_fragments_to_keep_the_partial_frame_alive() {
-        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut rx = UdpVideoReceiver::bind(tx.local_addr().unwrap())
-            .await
-            .unwrap();
-        rx.set_session(7);
-        let target = SocketAddr::from(([127, 0, 0, 1], rx.local_addr().unwrap().port()));
-        let mut sender = UdpVideoSender::new(tx, target, DEFAULT_MTU);
-        sender.set_peak_kbps(200);
-        let data = vec![11; 3000];
-        let (sent, received) = tokio::join!(
-            sender.send_frame(7, true, 0, &data),
-            tokio::time::timeout(Duration::from_secs(3), rx.recv_frame())
-        );
-        assert!(sent.unwrap() > data.len().div_ceil(DEFAULT_MTU));
-        assert_eq!(received.unwrap().unwrap().unwrap().data, data);
-        assert_eq!(rx.stats.lost_frames, 0);
+        let data = [11; 3000];
+        let (sent, elapsed) = check_paced_frame(200, &data).await;
+        assert_eq!(sent, data.len().div_ceil(64));
+        assert!(elapsed >= Duration::from_millis(120));
     }
 
     #[tokio::test]

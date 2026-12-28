@@ -2,31 +2,9 @@ import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, URL } from 'node:url';
 
-if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-  throw new Error('macOS development bundles require Apple Silicon');
-}
+import { buildMacosApp } from './package-macos-dmg.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
-const result = spawnSync(
-  process.execPath,
-  [
-    'node_modules/@tauri-apps/cli/tauri.js',
-    'build',
-    '--debug',
-    '--config',
-    'src-tauri/tauri.portable.conf.json',
-    '--config',
-    'src-tauri/tauri.macos.conf.json',
-    '--',
-    '--locked',
-  ],
-  {
-    cwd: root,
-    stdio: 'inherit',
-    env: { ...process.env, MACOSX_DEPLOYMENT_TARGET: '14.0' },
-  },
-);
-if (result.error) throw result.error;
-if (result.status !== 0) process.exit(result.status ?? 1);
+buildMacosApp(true);
 const signature = spawnSync('codesign', ['-d', '-r-', 'target/debug/bundle/macos/vnt-remote.app'], {
   cwd: root,
   encoding: 'utf8',

@@ -2,7 +2,28 @@
 #![cfg(target_os = "macos")]
 use std::ffi::{c_char, c_void, CStr, CString};
 
+/// Keep the listener responsive to a new connection between capture sessions.
+/// The activity allows idle system sleep and ends with the listener task.
+pub struct HostActivity(*mut c_void);
+
+// The opaque NSProcessInfo activity can be ended on a different thread.
+unsafe impl Send for HostActivity {}
+
+impl HostActivity {
+    pub fn begin() -> Self {
+        Self(unsafe { vnt_begin_host_activity() })
+    }
+}
+
+impl Drop for HostActivity {
+    fn drop(&mut self) {
+        unsafe { vnt_end_host_activity(self.0) };
+    }
+}
+
 unsafe extern "C" {
+    fn vnt_begin_host_activity() -> *mut c_void;
+    fn vnt_end_host_activity(activity: *mut c_void);
     fn vnt_json(op: i32, input: *const c_char) -> *mut c_char;
     fn vnt_free(pointer: *mut c_void);
     fn vnt_clipboard_image(
@@ -36,6 +57,14 @@ unsafe extern "C" {
         age_us: *mut u64,
     ) -> i32;
     fn vnt_pixel_release(pixel: *mut c_void);
+    fn vnt_capture_open() -> *mut c_void;
+    fn vnt_capture_close(capture: *mut c_void);
+    fn vnt_upload_bgra(
+        capture: *mut c_void,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+    ) -> *mut c_void;
     fn vnt_pixel_read(pixel: *mut c_void, output: *mut u8, capacity: usize) -> bool;
     fn vnt_stream_read(
         stream: *mut c_void,
@@ -44,7 +73,7 @@ unsafe extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> isize;
-    fn vnt_input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> bool;
+    fn vnt_macos_input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> bool;
     fn vnt_encoder_open(
         hevc: bool,
         full_chroma: bool,
@@ -61,12 +90,21 @@ unsafe extern "C" {
         encoder: *mut c_void,
         source: *mut c_void,
         crop: *const u32,
-        bytes: *mut u8,
-        capacity: usize,
-    ) -> bool;
+        previous: *mut c_void,
+        tiles: *mut u32,
+        count: usize,
+    ) -> *mut c_void;
+    fn vnt_encoder_atlas(
+        encoder: *mut c_void,
+        source: *mut c_void,
+        copies: *const [u32; 6],
+        count: usize,
+        packed: bool,
+    ) -> *mut c_void;
     fn vnt_encoder_error() -> *const c_char;
     fn vnt_encoder_close(encoder: *mut c_void);
     fn vnt_encoder_caps(encoder: *mut c_void) -> u32;
+    fn vnt_encoder_depth(encoder: *mut c_void, depth: u32);
     fn vnt_encoder_bitrate(encoder: *mut c_void, bitrate: u32) -> i32;
     fn vnt_encoder_frame(
         encoder: *mut c_void,
@@ -275,6 +313,36 @@ impl NativeFrame {
             .map_err(Clone::clone)
     }
 }
+/// Only memory-backed sources need an upload pool. ScreenCaptureKit already
+/// provides an IOSurface and can share it directly with the region planner.
+#[derive(Default)]
+pub struct BgraUpload(Option<std::ptr::NonNull<c_void>>);
+impl BgraUpload {
+    pub fn frame(&mut self, pixels: &[u8], width: u32, height: u32) -> Result<NativeFrame, String> {
+        if width > 16384 || height > 16384 || pixels.len() != width as usize * height as usize * 4 {
+            return Err("无效的 BGRA 输入".into());
+        }
+        if self.0.is_none() {
+            self.0 = std::ptr::NonNull::new(unsafe { vnt_capture_open() });
+        }
+        let pool = self.0.ok_or("无法创建 Metal 上传池")?;
+        let raw = unsafe { vnt_upload_bgra(pool.as_ptr(), pixels.as_ptr(), width, height) };
+        Ok(NativeFrame {
+            raw: std::ptr::NonNull::new(raw).ok_or("Metal 图像上传失败")?,
+            width,
+            height,
+            captured_at: std::time::Instant::now(),
+            pixels: Default::default(),
+        })
+    }
+}
+impl Drop for BgraUpload {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0 {
+            unsafe { vnt_capture_close(pool.as_ptr()) };
+        }
+    }
+}
 pub struct Stream(*mut c_void, bool);
 impl Stream {
     pub fn configure(&mut self, full_chroma: bool, hdr: bool, fps: u32) -> Result<(), String> {
@@ -338,7 +406,7 @@ impl Drop for Stream {
     }
 }
 pub fn input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> Result<(), String> {
-    if unsafe { vnt_input(display, kind, a, b, down) } {
+    if unsafe { vnt_macos_input(display, kind, a, b, down) } {
         Ok(())
     } else {
         Err("无法注入输入，请检查辅助功能权限和显示器状态".into())
@@ -459,24 +527,65 @@ impl Encoder {
             Ok(Self(p, width, height, size))
         }
     }
-    pub fn region_pixels(
+    fn region_frame(&self, raw: *mut c_void, source: &NativeFrame) -> Result<NativeFrame, String> {
+        let raw = std::ptr::NonNull::new(raw).ok_or_else(|| {
+            format!(
+                "Metal: {}",
+                unsafe { CStr::from_ptr(vnt_encoder_error()) }.to_string_lossy()
+            )
+        })?;
+        Ok(NativeFrame {
+            raw,
+            width: self.1,
+            height: self.2,
+            captured_at: source.captured_at,
+            pixels: Default::default(),
+        })
+    }
+    pub fn region_image(
         &mut self,
         frame: &NativeFrame,
         crop: [u32; 4],
-        pixels: &mut [u8],
-    ) -> bool {
-        unsafe {
+        previous: Option<&NativeFrame>,
+        tiles: &mut Vec<u32>,
+    ) -> Result<NativeFrame, String> {
+        if previous.is_some() {
+            tiles.resize((self.1.div_ceil(32) * self.2.div_ceil(32)) as usize, 0);
+        }
+        let raw = unsafe {
             vnt_encoder_prepare(
                 self.0,
                 frame.raw.as_ptr(),
                 crop.as_ptr(),
-                pixels.as_mut_ptr(),
-                pixels.len(),
+                previous.map_or(std::ptr::null_mut(), |f| f.raw.as_ptr()),
+                tiles.as_mut_ptr(),
+                tiles.len(),
             )
-        }
+        };
+        self.region_frame(raw, frame)
+    }
+    pub fn region_atlas(
+        &mut self,
+        source: &NativeFrame,
+        copies: &[[u32; 6]],
+        packed: bool,
+    ) -> Result<NativeFrame, String> {
+        let raw = unsafe {
+            vnt_encoder_atlas(
+                self.0,
+                source.raw.as_ptr(),
+                copies.as_ptr(),
+                copies.len(),
+                packed,
+            )
+        };
+        self.region_frame(raw, source)
     }
     pub fn capabilities(&self) -> u32 {
         unsafe { vnt_encoder_caps(self.0) }
+    }
+    pub fn set_depth(&mut self, depth: u32) {
+        unsafe { vnt_encoder_depth(self.0, depth) }
     }
     pub fn set_bitrate(&mut self, bitrate: u32) -> bool {
         unsafe { vnt_encoder_bitrate(self.0, bitrate) == 1 }
@@ -630,7 +739,7 @@ pub struct Keyboard(*mut c_void);
 // Native event delivery is marshalled to the main queue; reads are serialized by one worker.
 unsafe impl Send for Keyboard {}
 impl Keyboard {
-    /// `window` must be a live NSWindow obtained from Tauri. The native object retains it.
+    /// `window` must be a live NSWindow. The native object retains it.
     ///
     /// # Safety
     /// The address must point to an NSWindow in this process.
@@ -673,6 +782,12 @@ mod tests {
         let permissions = query(1).unwrap();
         assert!(permissions["screenRecording"].is_boolean());
         assert!(permissions["accessibility"].is_boolean());
+        assert!(permissions["accessibilityLimited"].is_boolean());
+        assert!(permissions["accessibilityScopes"].is_boolean());
+        if permissions["accessibilityLimited"] == true {
+            assert_eq!(permissions["accessibility"], false);
+            assert_eq!(permissions["accessibilityScopes"], true);
+        }
         for monitor in query(0).unwrap().as_array().unwrap() {
             assert!(monitor["primary"].is_boolean());
             assert!(monitor["width"].as_u64().unwrap() > 0);

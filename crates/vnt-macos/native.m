@@ -4,10 +4,26 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <Security/Security.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <math.h>
 
 static NSString *displayName(CGDirectDisplayID display);
+
+void *vnt_begin_host_activity(void) {
+    @autoreleasepool {
+        id activity = [NSProcessInfo.processInfo
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+            reason:@"Accept VNT Remote connections while sharing this Mac"];
+        return (__bridge_retained void *)activity;
+    }
+}
+
+void vnt_end_host_activity(void *activity) {
+    @autoreleasepool {
+        [NSProcessInfo.processInfo endActivity:CFBridgingRelease(activity)];
+    }
+}
 
 @interface VNTPanel : NSPanel
 @end
@@ -97,17 +113,52 @@ static NSArray *devices(void) {
     }
     return result;
 }
+// macOS 27.3 can grant access to individual apps. A generic AX trust check
+// alone also returns true for such grants. Look up the public constants at
+// runtime so packages built with earlier SDKs use the same scope on new Macs.
+static NSDictionary *accessibilityOptions(BOOL prompt) {
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    if (prompt) options[(__bridge NSString *)kAXTrustedCheckOptionPrompt] = @YES;
+    CFStringRef const *target = dlsym(RTLD_DEFAULT, "kAXTrustedCheckOptionTargetBundleIdentifier");
+    CFStringRef const *allApps = dlsym(RTLD_DEFAULT, "kAXTrustedCheckTargetAllApplications");
+    if (target && allApps) options[(__bridge NSString *)*target] = (__bridge NSString *)*allApps;
+    return options;
+}
+
+static NSDictionary *permissionSnapshot(void) {
+    NSDictionary *options = accessibilityOptions(NO);
+    BOOL full = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    BOOL limited = !full && options.count > 0 && AXIsProcessTrusted();
+    return @{
+        @"screenRecording": @((BOOL)CGPreflightScreenCaptureAccess()),
+        @"accessibility": @(full),
+        @"accessibilityLimited": @(limited),
+        @"accessibilityScopes": @((BOOL)(options.count > 0))
+    };
+}
+
 char *vnt_json(int op, const char *input) {
     @autoreleasepool {
         id arg = [NSJSONSerialization JSONObjectWithData:[[NSString stringWithUTF8String:input] dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingFragmentsAllowed error:nil];
         id result = @{};
         switch (op) {
         case 0: result = monitors(); break;
-        case 1: result = @{@"screenRecording": @((BOOL)CGPreflightScreenCaptureAccess()), @"accessibility": @((BOOL)AXIsProcessTrusted())}; break;
-        case 2: {
+        case 1: result = permissionSnapshot(); break;
+        case 2: // Request access for this app, not for a shell or helper.
+        case 12: { // Reveal the same signed bundle for manual addition in System Settings.
             NSBundle *bundle = NSBundle.mainBundle;
             if (![bundle.bundlePath.pathExtension isEqualToString:@"app"] || ![bundle.bundleIdentifier isEqualToString:@"com.vnt.remote"]) {
                 result = @{@"error": @"当前运行的是未打包的开发程序，系统可能无法将权限关联到 vnt-remote。请运行 npm run dev:macos，从生成的 vnt-remote.app 中请求授权。"};
+                break;
+            }
+            if (op == 12) {
+                NSURL *url = bundle.bundleURL;
+                if (![url checkResourceIsReachableAndReturnError:NULL]) {
+                    result = @{@"error": @"找不到当前应用，请从新的位置重新打开 VNT Remote。"};
+                    break;
+                }
+                void (^reveal)(void) = ^{ [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]]; };
+                if (NSThread.isMainThread) reveal(); else dispatch_sync(dispatch_get_main_queue(), reveal);
                 break;
             }
             if ([arg isEqual:@"screenRecording"]) {
@@ -123,14 +174,17 @@ char *vnt_json(int op, const char *input) {
                 }];
                 if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 60*NSEC_PER_SEC))) {
                     result = @{@"error": @"等待屏幕录制授权超时，请检查系统授权弹窗或系统设置。授权后请退出并重新打开应用。"};
-                } else if (!granted || !CGPreflightScreenCaptureAccess()) {
-                    result = @{@"error": @"屏幕录制权限尚未生效。请在系统设置 → 隐私与安全性 → 屏幕与系统音频录制中开启 vnt-remote；若已开启，请退出并重新打开应用。列表中没有应用时，可点击「+」添加当前 vnt-remote.app。"};
+                } else if (!granted) {
+                    result = @{@"pending": @YES};
                 }
             } else if ([arg isEqual:@"accessibility"]) {
-                __block BOOL trusted = NO;
-                void (^request)(void) = ^{ trusted = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES}); };
+                // The prompt is asynchronous. Its return value only describes access before the prompt.
+                void (^request)(void) = ^{
+                    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)accessibilityOptions(YES));
+                };
                 if (NSThread.isMainThread) request(); else dispatch_sync(dispatch_get_main_queue(), request);
-                if (!trusted) result = @{@"error": @"请在系统设置 → 隐私与安全性 → 辅助功能中开启 vnt-remote，然后返回应用。"};
+            } else {
+                result = @{@"error": @"未知权限"};
             }
             break;
         }
@@ -555,7 +609,7 @@ bool vnt_pixel_read(void *raw,uint8_t *output,size_t capacity) {
     }
     CVPixelBufferUnlockBaseAddress(pixel,kCVPixelBufferLock_ReadOnly);return valid;
 }
-bool vnt_input(uint32_t display, int kind, double a, double b, bool down) {
+bool vnt_macos_input(uint32_t display, int kind, double a, double b, bool down) {
     // Accessibility permission is validated when the host starts. CGEventPost
     // still obeys the OS permission; do not preflight on every mouse/key event.
     if (!CGDisplayIsActive(display)) return false;

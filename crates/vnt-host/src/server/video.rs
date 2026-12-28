@@ -260,7 +260,6 @@ mod tests {
     fn pipeline_frames_are_released_when_dropped() {
         // 管线不再归还原始帧：帧随 Arc 释放，不设回收/复用步骤
         let frame = Arc::new(CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,

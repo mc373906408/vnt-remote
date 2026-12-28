@@ -86,7 +86,21 @@ pub(crate) fn sample(name: &str) -> Option<CursorSample> {
         monitor_height: mode.dmPelsHeight,
     })
 }
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn sample(name: &str) -> Option<CursorSample> {
+    let (monitor, update) = vnt_linux::cursor(name)?;
+    let (monitor_x, monitor_y) = monitor.origin();
+    Some(CursorSample {
+        available: true,
+        x: monitor_x + update.x,
+        y: monitor_y + update.y,
+        monitor_x,
+        monitor_y,
+        monitor_width: update.source_width,
+        monitor_height: update.source_height,
+    })
+}
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn sample(_name: &str) -> Option<CursorSample> {
     None
 }

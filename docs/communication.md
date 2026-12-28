@@ -93,7 +93,8 @@ invalidates all in-memory recovery tokens.
 - `cargo test -p vnt-proto -p vnt-net`
 - `cargo test -p vnt-host --lib`
 - `cargo test -p vnt-remote --lib`
-- `npm test` and `npx vue-tsc --noEmit`
+- `cargo test -p vnt-engine -p vnt-sdk --locked`
+- `npm test` and `npm run test:agent`
 
 Network tests use real loopback TCP sockets, including repeated control recovery,
 independent file recovery, bounded receive backpressure, one-use/expired binding,

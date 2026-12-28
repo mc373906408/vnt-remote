@@ -1,0 +1,84 @@
+[package]
+name = "vnt-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VNT Remote native desktop"
+
+[lib]
+name = "vnt_remote_lib"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+cpui = "=0.4.3"
+cpui-desktop = "=0.4.3"
+dirs = "6"
+minisign-verify = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+semver = "1"
+vnt-engine = { path = "../crates/vnt-engine" }
+vnt-client = { path = "../crates/vnt-client" }
+vnt-render = { path = "../crates/vnt-render" }
+vnt-host = { path = "../crates/vnt-host" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+png = "0.18"
+log = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+vnt-proto = { workspace = true }
+vnt-net = { workspace = true }
+vnt-capture = { workspace = true }
+vnt-codec = { workspace = true }
+vnt-input = { workspace = true }
+vnt-clip = { workspace = true }
+vnt-audio = { workspace = true }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+gpui = { version = "=0.3.0", default-features = false }
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vnt-linux = { path = "../crates/vnt-linux" }
+gpui_platform_linux = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui_renderer_wgpu = "=0.3.0"
+
+[target.'cfg(windows)'.dependencies]
+rusty-leveldb = "4"
+windows = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_HiDpi"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+gpui_renderer_d3d11 = "=0.3.0"
+
+[features]
+default = []
+installed = []
+
+[dev-dependencies]
+env_logger = "0.11"
+socket2 = "0.6"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+vnt-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rusqlite = "0.41"
+vnt-macos = { path = "../crates/vnt-macos" }
+gpui_platform_apple = { version = "=0.3.0", features = ["runtime_shaders"] }
+gpui_platform_macos = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+objc2 = "0.6"

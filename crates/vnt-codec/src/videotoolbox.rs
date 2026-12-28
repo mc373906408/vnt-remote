@@ -1,4 +1,8 @@
 use crate::*;
+
+#[derive(Default)]
+pub struct RegionImage(Option<NativeFrame>);
+
 pub struct VtEncoder {
     codec: vnt_proto::Codec,
     encoder: vnt_macos::Encoder,
@@ -10,16 +14,26 @@ pub struct VtEncoder {
 }
 impl VtEncoder {
     pub fn new(codec: vnt_proto::Codec) -> Result<Self, EncodeError> {
+        Self::configured(codec, EncodeParams::new(1280, 720, 30, 4000))
+    }
+    pub(super) fn configured(
+        codec: vnt_proto::Codec,
+        params: EncodeParams,
+    ) -> Result<Self, EncodeError> {
         if codec == vnt_proto::Codec::Av1 {
             return Err(EncodeError::Unsupported);
         }
-        let params = EncodeParams::new(1280, 720, 30, 4000);
-        let encoder = vnt_macos::Encoder::open(
+        let encoder = vnt_macos::Encoder::configured_picture(
             codec == vnt_proto::Codec::Hevc,
+            params.full_chroma,
+            params.hdr,
             params.width,
             params.height,
             params.fps,
             params.bitrate_kbps,
+            params.gop,
+            QualityTier::Speed as u32,
+            params.atlas_qp,
         )
         .map_err(EncodeError::Create)?;
         Ok(Self {
@@ -90,6 +104,9 @@ impl VtEncoder {
     }
 }
 impl VideoEncoder for VtEncoder {
+    fn set_color_depth(&mut self, depth: u32) {
+        self.encoder.set_depth(depth);
+    }
     fn independent_output(&self) -> bool {
         self.wake.is_some()
     }
@@ -230,19 +247,44 @@ impl VideoEncoder for VtEncoder {
             out,
         )
     }
-    fn region_pixels(
+    fn region_image(
         &mut self,
         frame: &NativeFrame,
         crop: [u32; 4],
-        pixels: &mut Vec<u8>,
+        current: &mut RegionImage,
+        previous: Option<&RegionImage>,
+        mask: &mut Vec<u32>,
     ) -> Result<bool, EncodeError> {
-        let p = &self.params;
-        let samples = p.width as usize * p.height as usize * 3 / if p.full_chroma { 1 } else { 2 };
-        pixels.resize(samples * if p.hdr { 2 } else { 1 }, 0);
-        if !self.encoder.region_pixels(frame, crop, pixels) {
-            return Err(EncodeError::Encode("VideoToolbox 区域平面准备失败".into()));
-        }
+        // Release the recycled picture before asking the bounded pool for a slot.
+        current.0 = None;
+        let base = previous.and_then(|image| image.0.as_ref());
+        current.0 = Some(
+            self.encoder
+                .region_image(frame, crop, base, mask)
+                .map_err(EncodeError::Encode)?,
+        );
         Ok(true)
+    }
+    fn encode_atlas(
+        &mut self,
+        image: &RegionImage,
+        plan: &vnt_regions::Plan,
+        pts: u64,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<(), EncodeError> {
+        let source = image.0.as_ref().ok_or(EncodeError::Unsupported)?;
+        let copies = crate::region::atlas_copies(plan)?;
+        let atlas = self
+            .encoder
+            .region_atlas(source, &copies, plan.packed_444)
+            .map_err(EncodeError::Encode)?;
+        self.frame(
+            Some(&atlas),
+            &[],
+            [0, 0, atlas.width, atlas.height],
+            pts,
+            out,
+        )
     }
     fn encode_native_region(
         &mut self,

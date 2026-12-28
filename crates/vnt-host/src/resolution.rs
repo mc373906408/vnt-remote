@@ -65,7 +65,6 @@ impl Scaler {
             self.xs = axis(frame.width, width);
             self.ys = axis(frame.height, height);
             let output = self.output.get_or_insert_with(|| CapturedFrame {
-                #[cfg(any(windows, target_os = "macos"))]
                 native: None,
                 source_monitor: None,
                 desktop_generation: 0,
@@ -128,7 +127,6 @@ mod tests {
     #[test]
     fn bilinear_scaling_preserves_source_and_reuses_storage() {
         let frame = CapturedFrame {
-            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             source_monitor: None,
             desktop_generation: 0,

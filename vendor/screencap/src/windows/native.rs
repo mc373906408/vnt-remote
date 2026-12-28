@@ -2,7 +2,7 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -27,9 +27,6 @@ pub struct NativeFrame {
     shared: Option<SharedTexture>,
     held: Mutex<Option<CaptureLease>>,
     pixels: OnceLock<Result<Vec<u8>, String>>,
-    staging: OnceLock<ID3D11Texture2D>,
-    mapped: OnceLock<io::Result<MappedBgra>>,
-    stage_queued: AtomicU8,
     content_id: u64,
     /// DXGI LastPresentTime in QPC ticks. Zero for other capture sources.
     pub desktop_present_qpc: i64,
@@ -45,13 +42,6 @@ pub struct DesktopDamage {
     pub previous_id: u64,
     pub bounds: [u32; 4],
     pub motion: Option<(i32, i32)>,
-}
-// A mapped staging copy belongs to the same immutable pool lease as its GPU
-// texture. Only the producer can unmap it, after all readers have let go.
-#[derive(Debug)]
-struct MappedBgra {
-    data: *const u8,
-    stride: usize,
 }
 #[derive(Debug)]
 struct SharedTexture {
@@ -152,84 +142,6 @@ impl NativeFrame {
     pub fn has_cpu_pixels(&self) -> bool {
         self.pixels.get().is_some()
     }
-    /// Queue an independent CPU-readback copy on the capture worker without waiting
-    /// for the GPU. `staged_bgra` maps it after the copy's completion query signals.
-    pub fn stage_bgra(&self) -> io::Result<()> {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-        if self.format != DXGI_FORMAT_B8G8R8A8_UNORM.0
-            || self.mapped.get().is_some()
-            || self
-                .stage_queued
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return Ok(());
-        }
-        let staged = (|| -> io::Result<()> {
-            let _guard = self.lock_texture()?;
-            unsafe {
-                if self.staging.get().is_none() {
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    self.texture.GetDesc(&mut desc);
-                    desc.Usage = D3D11_USAGE_STAGING;
-                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                    desc.BindFlags = 0;
-                    desc.MiscFlags = 0;
-                    let mut staging = None;
-                    self.device
-                        .CreateTexture2D(&desc, None, Some(&mut staging))?;
-                    let _ = self.staging.set(staging.unwrap());
-                }
-                let staging = self.staging.get().unwrap();
-                self.context.CopyResource(staging, &self.texture);
-                self.context.End(&self.query);
-                self.context.Flush();
-            }
-            Ok(())
-        })();
-        if staged.is_err() {
-            self.stage_queued.store(0, Ordering::Release);
-        } else {
-            self.stage_queued.store(2, Ordering::Release);
-        }
-        staged
-    }
-    pub fn staged_bgra(&self) -> Option<(&[u8], usize)> {
-        if self.stage_queued.load(Ordering::Acquire) != 2 || !self.completed() {
-            return None;
-        }
-        unsafe {
-            self.mapped.get_or_init(|| {
-                let mut view = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(
-                    self.staging.get().unwrap(),
-                    0,
-                    D3D11_MAP_READ,
-                    0,
-                    Some(&mut view),
-                )?;
-                Ok(MappedBgra {
-                    data: view.pData.cast(),
-                    stride: view.RowPitch as usize,
-                })
-            });
-        }
-        let view = self.mapped.get()?.as_ref().ok()?;
-        let len = self.height as usize * view.stride;
-        // The slice borrows the frame. Only exclusive slot reuse or Drop unmaps it.
-        Some((
-            unsafe { std::slice::from_raw_parts(view.data, len) },
-            view.stride,
-        ))
-    }
-    fn release_staging(&mut self) {
-        if matches!(self.mapped.take(), Some(Ok(_))) {
-            unsafe {
-                self.context.Unmap(self.staging.get().unwrap(), 0);
-            }
-        }
-        self.stage_queued.store(0, Ordering::Release);
-    }
     fn readback(&self) -> io::Result<Vec<u8>> {
         let _guard = self.shared.as_ref().map(SharedTexture::lock).transpose()?;
         unsafe {
@@ -300,12 +212,67 @@ impl NativeFrame {
 }
 impl Drop for NativeFrame {
     fn drop(&mut self) {
-        self.release_staging();
         // Teardown only; never synchronize the steady-state capture thread.
         while self.held.get_mut().unwrap().is_some() && !self.completed() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         self.held.get_mut().unwrap().take();
+    }
+}
+
+#[derive(Default)]
+pub struct FrameWriter {
+    upload_device: Option<ID3D11Device>,
+    pool: NativePool,
+}
+
+impl FrameWriter {
+    /// Draw into an available shared texture under its producer lock. For an
+    /// existing capture the caller holds the source lock through submission.
+    pub fn draw(
+        &mut self,
+        source: Option<&NativeFrame>,
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(*mut std::ffi::c_void) -> io::Result<()>,
+    ) -> io::Result<Arc<NativeFrame>> {
+        use windows::Win32::Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+        };
+        let device = if let Some(frame) = source {
+            &frame.device
+        } else {
+            if self.upload_device.is_none() {
+                unsafe {
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        Default::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut self.upload_device),
+                        None,
+                        None,
+                    )?;
+                }
+            }
+            self.upload_device.as_ref().unwrap()
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        if let Some(frame) = source {
+            unsafe { frame.texture.GetDesc(&mut desc) };
+        }
+        desc.Width = width;
+        desc.Height = height;
+        self.pool.write(device, desc, None, None, 0, |out| draw(out.as_raw()))
     }
 }
 
@@ -334,25 +301,43 @@ impl NativePool {
         damage: Option<DesktopDamage>,
         desktop_present_qpc: i64,
     ) -> io::Result<Arc<NativeFrame>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        self.write(device, desc, held, damage, desktop_present_qpc, |destination| {
+            unsafe { context.CopyResource(destination, texture) };
+            Ok(())
+        })
+    }
+
+    fn write(
+        &mut self,
+        device: &ID3D11Device,
+        mut desc: D3D11_TEXTURE2D_DESC,
+        held: Option<Direct3D11CaptureFrame>,
+        damage: Option<DesktopDamage>,
+        desktop_present_qpc: i64,
+        draw: impl FnOnce(&ID3D11Texture2D) -> io::Result<()>,
+    ) -> io::Result<Arc<NativeFrame>> {
         let held = held.map(CaptureLease);
         unsafe {
+            let context = device.GetImmediateContext()?;
             let multi: ID3D11Multithread = context.cast()?;
             let _ = multi.SetMultithreadProtected(true);
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            texture.GetDesc(&mut desc);
             for frame in &self.slots {
                 frame.retire();
             }
             self.slots.retain(|f| {
                 Arc::strong_count(f) > 1
                     || !f.completed()
-                    || (f.width == desc.Width
+                    || (&f.device == device
+                        && f.width == desc.Width
                         && f.height == desc.Height
                         && f.format == desc.Format.0)
             });
             let index = self.slots.iter().position(|f| {
                 Arc::strong_count(f) == 1
                     && f.completed()
+                    && &f.device == device
                     && f.width == desc.Width
                     && f.height == desc.Height
                     && f.format == desc.Format.0
@@ -410,9 +395,6 @@ impl NativePool {
                     shared,
                     held: Mutex::new(None),
                     pixels: OnceLock::new(),
-                    staging: OnceLock::new(),
-                    mapped: OnceLock::new(),
-                    stage_queued: AtomicU8::new(0),
                     content_id: 0,
                     desktop_present_qpc: 0,
                     damage: None,
@@ -423,11 +405,10 @@ impl NativePool {
                 self.slots.len() - 1
             };
             let frame = Arc::get_mut(&mut self.slots[index]).unwrap();
-            frame.release_staging();
             frame.pixels.take();
             *frame.held.get_mut().unwrap() = held;
             let _guard = frame.shared.as_ref().map(SharedTexture::lock).transpose()?;
-            context.CopyResource(&frame.texture, texture);
+            draw(&frame.texture)?;
             context.End(&frame.query);
             context.Flush();
             drop(_guard);

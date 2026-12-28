@@ -79,6 +79,7 @@ pub const MAX_METADATA: usize = 384;
 pub const MAX_MEMORY: usize = 32 * 1024 * 1024;
 pub const MAX_PENDING: usize = 16;
 pub const POLL: Duration = Duration::from_millis(2);
+const NACK_DELAY: Duration = Duration::from_millis(5);
 
 /// One earlier retry after a quiet period, still at most two requests (or
 /// responses on the host) in any half-open second. A burst of repeated
@@ -275,7 +276,7 @@ impl Pending {
             last_progress: now,
             suspected: Some(now),
             deadline: Some(now + wait),
-            next_nack: now + Duration::from_millis(5),
+            next_nack: now + NACK_DELAY,
             requests: 0,
             repaired: false,
         }
@@ -287,7 +288,7 @@ impl Pending {
         if self.suspected.is_none() {
             self.suspected = Some(now);
             self.deadline = Some(now + wait);
-            self.next_nack = now + Duration::from_millis(5);
+            self.next_nack = now + NACK_DELAY;
         }
     }
     fn allocation(&self) -> usize {
@@ -800,8 +801,21 @@ impl Receiver {
                 {
                     continue;
                 }
+                // Reordering can start the timer long before the sender reaches
+                // the tail. Only a newer frame, a completion marker or a pause
+                // in progress makes that trailing range eligible for repair.
+                let mut fragments = p.fragments.as_slice();
+                if id == s.maximum
+                    && p.end_fragments.is_none()
+                    && now.saturating_duration_since(p.last_progress) < NACK_DELAY
+                {
+                    let Some(last) = fragments.iter().rposition(Option::is_some) else {
+                        continue;
+                    };
+                    fragments = &fragments[..=last];
+                }
                 let mut ranges: Vec<pb::VideoFragmentRange> = Vec::new();
-                for (i, fragment) in p.fragments.iter().enumerate() {
+                for (i, fragment) in fragments.iter().enumerate() {
                     if fragment.is_none() {
                         if let Some(last) = ranges.last_mut().filter(|r| r.last + 1 == i as u32) {
                             last.last = i as u32;
@@ -813,6 +827,10 @@ impl Receiver {
                         }
                     }
                 }
+                // An empty list on the wire requests the entire frame.
+                if ranges.is_empty() && !fragments.is_empty() {
+                    continue;
+                }
                 // Fragmented holes can exceed one bounded NACK; request the
                 // whole frame instead of silently omitting later holes.
                 if ranges.len() > 128 {
@@ -823,7 +841,7 @@ impl Receiver {
                         s.stats.observed_missing_whole_frames += 1;
                     } else {
                         s.stats.observed_missing_fragments +=
-                            p.fragments.iter().filter(|f| f.is_none()).count() as u64;
+                            fragments.iter().filter(|f| f.is_none()).count() as u64;
                     }
                 }
                 out.push(pb::VideoNack {
@@ -838,7 +856,7 @@ impl Receiver {
                     ranges,
                 });
                 p.requests += 1;
-                p.next_nack = now + rtt.max(Duration::from_millis(5));
+                p.next_nack = now + rtt.max(NACK_DELAY);
                 s.stats.nack_requests += 1;
             }
         }
@@ -1052,6 +1070,50 @@ mod tests {
         assert_eq!(r.stats(0).recovered_frames, 1);
         assert_eq!(r.stats(0).observed_missing_fragments, 1);
     }
+    #[test]
+    fn reordering_does_not_spend_repairs_on_a_tail_still_in_flight() {
+        let t = Instant::now();
+        let mut r = started(t);
+        fragment(&mut r, 2, &[1], 0, 6, t);
+        fragment(&mut r, 2, &[1], 2, 6, t);
+        fragment(&mut r, 2, &[1], 1, 6, t + Duration::from_millis(4));
+        assert!(r.nacks(t + Duration::from_millis(5)).is_empty());
+        assert_eq!(r.stats(0).nack_requests, 0);
+        assert_eq!(r.stats(0).observed_missing_fragments, 0);
+
+        fragment(&mut r, 2, &[1], 3, 6, t + Duration::from_millis(6));
+        r.frame_end(end(2, 6), t + Duration::from_millis(7));
+        let requests = r.nacks(t + Duration::from_millis(7));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].ranges,
+            [pb::VideoFragmentRange { first: 4, last: 5 }]
+        );
+        assert_eq!(requests[0].remaining_ms, 23);
+        assert_eq!(r.stats(0).observed_missing_fragments, 2);
+    }
+
+    #[test]
+    fn a_real_hole_is_repaired_before_a_moving_tail_goes_quiet() {
+        let t = Instant::now();
+        let mut r = started(t);
+        fragment(&mut r, 2, &[1], 0, 5, t);
+        fragment(&mut r, 2, &[1], 2, 5, t);
+        fragment(&mut r, 2, &[1], 3, 5, t + Duration::from_millis(4));
+        let first = r.nacks(t + Duration::from_millis(5));
+        assert_eq!(
+            first[0].ranges,
+            [pb::VideoFragmentRange { first: 1, last: 1 }]
+        );
+        assert_eq!(r.stats(0).observed_missing_fragments, 1);
+        fragment(&mut r, 2, &[1], 1, 5, t + Duration::from_millis(7));
+        let retry = r.nacks(t + Duration::from_millis(15));
+        assert_eq!(
+            retry[0].ranges,
+            [pb::VideoFragmentRange { first: 4, last: 4 }]
+        );
+    }
+
     #[test]
     fn late_original_after_nack_is_not_attributed_to_retransmission() {
         let t = Instant::now();

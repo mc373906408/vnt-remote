@@ -1421,6 +1421,82 @@ pub fn analyze_near(prev: BiPlanar, cur: BiPlanar) -> Option<Plan> {
     plan_regions(prev, cur, true, true)
 }
 
+/// One word per 32x32 tile. The low 16 bits mark changed 8x8 cells and the
+/// high 16 bits reject the suggested motion vector for the corresponding cell.
+pub fn analyze_tiles(
+    width: u16,
+    height: u16,
+    chroma_444: bool,
+    tiles: &[u32],
+    motion: Option<(i32, i32)>,
+) -> Option<Plan> {
+    let (w, h) = (usize::from(width), usize::from(height));
+    let cols = w.div_ceil(BLOCK);
+    if w == 0 || h == 0 || tiles.len() != cols * h.div_ceil(BLOCK) {
+        return None;
+    }
+    if tiles.iter().all(|word| word & 0xffff == 0) {
+        return Some(Plan::plain(Route::Still));
+    }
+    // Avoid constructing one Rect per cell when all cells changed. Boundary
+    // tiles can have fewer than four rows or columns in the visible picture.
+    let cells = w.div_ceil(8) * h.div_ceil(8);
+    if motion.is_none()
+        && tiles
+            .iter()
+            .map(|word| (word & 0xffff).count_ones() as usize)
+            .sum::<usize>()
+            == cells
+    {
+        return Some(Plan::plain(Route::Full));
+    }
+    let mut plan = Plan::plain(Route::Moves);
+    plan.tier = Some(0);
+    let mut dirty = Vec::new();
+    for y in (0..h).step_by(8) {
+        for x in (0..w).step_by(8) {
+            let word = tiles[y / BLOCK * cols + x / BLOCK];
+            let bit = 1 << ((y % BLOCK) / 8 * 4 + (x % BLOCK) / 8);
+            if word & bit == 0 {
+                continue;
+            }
+            let dst = Rect {
+                x: x as u16,
+                y: y as u16,
+                w: (w - x).min(8) as u16,
+                h: (h - y).min(8) as u16,
+            };
+            if let Some((dx, dy)) = motion.filter(|_| word & (bit << 16) == 0) {
+                let sx = x as i64 + i64::from(dx);
+                let sy = y as i64 + i64::from(dy);
+                if sx >= 0
+                    && sy >= 0
+                    && sx + i64::from(dst.w) <= w as i64
+                    && sy + i64::from(dst.h) <= h as i64
+                {
+                    merge(
+                        &mut plan.moves,
+                        Move {
+                            src_x: sx as u16,
+                            src_y: sy as u16,
+                            dst,
+                        },
+                    );
+                    continue;
+                }
+            }
+            dirty.push(dst);
+        }
+    }
+    vertical(&mut plan.moves);
+    let full_chroma = if chroma_444 {
+        w * h / FULL_CHROMA_SHARE
+    } else {
+        0
+    };
+    Some(bounded(layout(&dirty, 8, w, h, plan, full_chroma)))
+}
+
 fn plan_regions(prev: BiPlanar, cur: BiPlanar, tiered: bool, near: bool) -> Option<Plan> {
     if prev.low.is_some() != cur.low.is_some()
         || (prev.width, prev.height, prev.chroma_444) != (cur.width, cur.height, cur.chroma_444)

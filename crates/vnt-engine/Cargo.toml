@@ -1,0 +1,16 @@
+[package]
+name = "vnt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vnt-client = { path = "../vnt-client" }
+vnt-host = { path = "../vnt-host" }
+vnt-render = { path = "../vnt-render" }
+vnt-net.workspace = true
+vnt-audio.workspace = true
+vnt-proto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true

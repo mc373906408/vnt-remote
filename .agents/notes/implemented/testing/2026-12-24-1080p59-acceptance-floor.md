@@ -14,6 +14,21 @@ native_quic_region_delivery 在 VNT_DIAGNOSTIC_ACCEPT=1080p 下要求 1920×1080
 
 ## Verification
 
+已接入 [GPU 编码输入](../architecture/2026-12-28-gpu-encoder-input.md) 的 0.3.0 SDK（3a2e03b）在 Ubuntu 24.04.5 与 Apple M2 之间通过局域网 QUIC 直连。RTX 4070 从 Xvfb 的 1920×1080 动态桌面取得像素，用 NVENC 编码。Mac 用 VideoToolbox 硬解，向 960×540 隐藏窗口的 CAMetalLayer 提交。预热 4 秒后按采集时间戳去重，逐帧校正两端时钟偏移。两轮最大时钟误差分别为 390 和 395 微秒。
+
+| 编码  | 稳态时长 s | 独立帧 |    fps | 全窗 P95 / P99 ms | 最近 600 帧 P95 / P99 ms | RTT 样本数 |
+| ----- | ---------: | -----: | -----: | ----------------: | -----------------------: | ---------: |
+| H.264 |     60.008 |   3600 | 59.992 |   23.394 / 23.710 |          23.604 / 24.071 |         59 |
+| HEVC  |     60.008 |   3601 | 60.009 |   22.958 / 23.100 |          23.051 / 23.226 |         60 |
+
+两组 RTT 最大值按整毫秒记录均为 0。停顿和轨迹丢失均为零。独立帧数与提交数相等，最长提交间隔分别为 26.071 和 25.039 ms。延迟终点为绘制提交返回。两轮原始统计与轨迹在本地 `target/verify030-resume/m2/gpu-*`。
+
+2026-12-28 在 Ubuntu 24.04 解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52177268932)。Xvfb 发送 1920×1080，Weston 的 XWayland 窗口接收，使用 RTX 4070、NVENC、NVDEC、wgpu 和 QUIC 回环。H.264 与 HEVC 各测 60 秒，均提交 3600 个独立采集时间戳，分别为 59.998 与 60.000 fps。两组各有 59 个 RTT 样本，最大值按整毫秒记录为 0。全窗采集至提交 P95/P99 分别为 11.052/11.663 和 10.494/11.145 ms，最近 600 张分别为 11.085/11.624 和 10.649/11.132 ms。停顿和逐帧记录丢弃均为零。4K HEVC 单独测 YUV 取帧，60 秒交付 2807 张，46.783 fps。原始统计在本机 `target/verify030-resume/ci521772-rtx4070.json`。跨机 RTT 由双机测试核对。
+
+2026-12-28，Linux 虚拟桌面经 QUIC 直连 Windows 隐藏窗口，RTX 4070 NVENC 编码、D3D11VA 解码。两次 1080p 稳态各测 60 秒。按采集时间去重并校正时钟偏移，H.264 提交 3583 张，59.717 fps，最高 RTT 2 ms，P95/P99 为 11.827/19.389 ms，停顿 1 次。HEVC 提交 3591 张，59.850 fps，最高 RTT 0 ms，P95/P99 为 11.119/17.397 ms，停顿 0 次。两组流水线最近 600 个样本的 P95/P99 分别为 9.240/10.281 ms 和 10.993/14.938 ms，逐帧记录无丢弃。统计与逐帧记录位于本地 `target/verify030-resume/lin-win-*-60-*`。两组数据覆盖提交返回，物理显示延迟仍需单独测量。
+
+2026-12-28，同一 Linux RTX 4070 经局域网 QUIC 向 Apple M2（macOS 27.3.1）发送 1920×1080。SDK 在 960×540 隐藏窗口绑定 CAMetalLayer，VideoToolbox 硬解并由 Metal 提交。预热 4 秒后，H.264 和 HEVC 分别在 60.005、60.006 秒内提交 3599、3597 张独立画面，对应 59.979、59.944 fps。两轮最高 RTT 均为 1 ms，采集至提交 P95/P99 分别为 28.151/31.150 和 28.514/30.132 ms。停顿和逐帧记录丢弃均为零。两轮按非零采集时间去重并校正时钟偏移。本地汇总见 `target/verify030-resume/m2/metal-1080p60.json`。
+
 原生窗口预热 3 秒，随后在 60 秒内对成功 Present 的非零 `capture_start_us` 去重。每次测试同时校验独立画面的采集至 Present 返回耗时、流水线 `captureToSubmit` 两组分位，各需至少 100 个样本，P95 ≤ 50 ms、P99 ≤ 80 ms。
 
 2026-12-24 的 Release 双机测试使用 `windows_stream_probe` 和 `windows_live_stream` 的 `native_quic_region_delivery`，`VNT_DIAGNOSTIC_SECONDS=63`、`VNT_DIAGNOSTIC_ACCEPT=1080p`。10.17.0.74 的物理屏与 DWM 均为 60 Hz，本机 10.17.0.73 接收全屏滚动文字。自动协商选择 H.264、QSV LowPower 与 D3D11VA，预算 30 Mbps，实际视频载荷 5.074 Mbps，最高 RTT 5 ms。3,554 次提交对应 3,554 张独立画面，59.233 fps。全窗采集至 Present 返回 P50/P95/P99 为 13.625/19.643/32.150 ms，流水线采集至提交 600 个样本为 13.433/19.711/54.970 ms。测试退出码为 0。

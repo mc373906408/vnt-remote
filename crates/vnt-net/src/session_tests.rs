@@ -313,6 +313,26 @@ async fn queued_rejection_reaches_peer_when_application_drops_immediately() {
     server.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn final_rejection_survives_a_slow_control_writer() {
+    let (server, client) = tokio::io::duplex(1);
+    let endpoint = start(Wire::new(Box::new(server)), None, None, false, None);
+    let mut peer = Wire::new(Box::new(client));
+    endpoint
+        .send(Msg::Denied(pb::Denied {
+            reason: "unsupported encoder".into(),
+        }))
+        .await
+        .unwrap();
+    drop(endpoint);
+    // The one-byte pipe forces the send to wait until the peer reads.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        receive(&mut peer).await.unwrap(),
+        Msg::Denied(reason) if reason.reason == "unsupported encoder"
+    ));
+}
+
 async fn next_server(channel: &mut SessionChannel, predicate: impl Fn(&Msg) -> bool) -> Msg {
     next_inner(channel, predicate, false).await
 }
@@ -321,7 +341,7 @@ async fn next(channel: &mut SessionChannel, predicate: impl Fn(&Msg) -> bool) ->
 }
 async fn next_inner(
     channel: &mut SessionChannel,
-    predicate: impl Fn(&Msg) -> bool,
+    mut predicate: impl FnMut(&Msg) -> bool,
     client: bool,
 ) -> Msg {
     tokio::time::timeout(Duration::from_secs(4), async {
@@ -419,25 +439,23 @@ async fn pair(h: &mut Harness, tcp: bool) -> (SessionChannel, SessionChannel) {
         unreachable!()
     };
     assert_eq!(w.session_token.len(), 32);
-    next(
-        &mut client,
-        |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available),
-    )
-    .await;
-    next_server(
-        &mut server,
-        |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available),
-    )
-    .await;
-    if tcp {
-        next(
-            &mut client,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==2 && s.available),
-        )
-        .await;
-        next_server(
-            &mut server,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==2 && s.available),
+    // Independent sockets can finish binding in either order on each peer.
+    for (channel, is_client) in [(&mut client, true), (&mut server, false)] {
+        let mut files_ready = false;
+        let mut media_ready = !tcp;
+        next_inner(
+            channel,
+            |msg| {
+                if let Msg::TransportState(state) = msg {
+                    match state.kind as usize {
+                        FILES => files_ready = state.available,
+                        MEDIA if tcp => media_ready = state.available,
+                        _ => {}
+                    }
+                }
+                files_ready && media_ready
+            },
+            is_client,
         )
         .await;
     }
@@ -487,6 +505,14 @@ async fn tcp_session_uses_three_sockets_and_routes_files_media_and_control() {
 async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
     let mut h = harness().await;
     let (mut client, mut server) = pair(&mut h, false).await;
+    let text = Msg::ClipboardText(pb::ClipboardText {
+        text: "current text".into(),
+    });
+    server.send(&text).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text
+    );
     let record = h
         .listener
         .records
@@ -519,12 +545,29 @@ async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
             }))
             .await
             .unwrap();
-        next(&mut client, |m| matches!(m, Msg::ClipboardReply(_))).await;
-        next(
+        let mut reply = false;
+        let mut recovered = false;
+        let mut text_replays = 0;
+        next_inner(
             &mut client,
-            |m| matches!(m,Msg::TransportState(s) if s.kind==0 && s.available),
+            |m| {
+                match m {
+                    Msg::ClipboardReply(_) => reply = true,
+                    Msg::ClipboardText(_) => {
+                        assert_eq!(m, &text);
+                        text_replays += 1;
+                    }
+                    Msg::TransportState(s) if s.kind == CONTROL as i32 && s.available => {
+                        recovered = true
+                    }
+                    _ => {}
+                }
+                reply && recovered
+            },
+            true,
         )
         .await;
+        assert_eq!(text_replays, 1);
         next_server(
             &mut server,
             |m| matches!(m,Msg::TransportState(s) if s.kind==0 && s.available),
@@ -545,6 +588,12 @@ async fn control_recovery_preserves_session_token_and_healthy_file_socket() {
 async fn file_failure_reconnects_only_file_channel() {
     let mut h = harness().await;
     let (mut client, mut server) = pair(&mut h, false).await;
+    let text = |value: &str| Msg::ClipboardText(pb::ClipboardText { text: value.into() });
+    server.send(&text("before")).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text("before")
+    );
     let record = h
         .listener
         .records
@@ -566,11 +615,25 @@ async fn file_failure_reconnects_only_file_channel() {
         |m| matches!(m,Msg::TransportState(s) if s.kind==1 && !s.available),
     )
     .await;
-    next(
-        &mut client,
+    next_server(
+        &mut server,
         |m| matches!(m,Msg::TransportState(s) if s.kind==1 && s.available && s.generation==2),
     )
     .await;
+    next(&mut client, |m| {
+        assert!(
+            !matches!(m, Msg::ClipboardText(_)),
+            "unexpected replay: {m:?}"
+        );
+        matches!(m,Msg::TransportState(s) if s.kind==1 && s.available && s.generation==2)
+    })
+    .await;
+    // A later control message bounds the observation without a timing window.
+    server.send(&text("after")).await.unwrap();
+    assert_eq!(
+        next(&mut client, |m| matches!(m, Msg::ClipboardText(_))).await,
+        text("after")
+    );
     assert_eq!(h.accepts.load(Ordering::Relaxed), 3);
 }
 #[tokio::test]
@@ -715,7 +778,11 @@ async fn expired_or_wrong_role_binding_does_not_disrupt_the_existing_session() {
 #[tokio::test]
 async fn saturated_file_receive_queue_does_not_block_control_or_media() {
     let mut h = harness().await;
-    let (mut client, server) = pair(&mut h, true).await;
+    let (client, server) = pair(&mut h, true).await;
+    let (reader, _client_writer) = client.into_split();
+    let [mut control, incoming_files, mut media] = reader
+        .into_message_lanes()
+        .unwrap_or_else(|_| panic!("expected a managed session"));
     let (_input, mut output) = server.into_split();
     let mut files = output.fork().unwrap();
     let flood = tokio::spawn(async move {
@@ -732,7 +799,13 @@ async fn saturated_file_receive_queue_does_not_block_control_or_media() {
                 .unwrap();
         }
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while incoming_files.receiver.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("file receive queue did not fill");
     output
         .send(&Msg::Pong(pb::Pong { timestamp_ms: 17 }))
         .await
@@ -746,13 +819,19 @@ async fn saturated_file_receive_queue_does_not_block_control_or_media() {
         }))
         .await
         .unwrap();
-    // Do not read the file lane while waiting for control and media.
-    next(
-        &mut client,
-        |m| matches!(m,Msg::Pong(p) if p.timestamp_ms==17),
-    )
-    .await;
-    next(&mut client, |m| matches!(m, Msg::VideoFrame(_))).await;
+    // Each socket can arrive first. A combined recv would also drain the file queue.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let msg = control.recv().await.expect("control lane closed");
+            if matches!(msg, Msg::Pong(p) if p.timestamp_ms == 17) {
+                break;
+            }
+        }
+        assert!(matches!(media.recv().await, Some(Msg::VideoFrame(f)) if f.pts_ms == 1));
+    })
+    .await
+    .expect("control or media stalled behind files");
+    assert_eq!(incoming_files.receiver.capacity(), 0);
     flood.abort();
 }
 

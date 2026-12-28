@@ -3,6 +3,7 @@ import console from 'node:console';
 import {
   copyFileSync,
   existsSync,
+  writeFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -47,15 +48,34 @@ export function packageMacosDmg(app, output) {
   }
 }
 
-function main() {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-    throw new Error('macOS DMG packaging requires Apple Silicon');
+export function buildMacosApp(debug = false) {
+  const target = 'aarch64-apple-darwin';
+  const explicitTarget = process.env.CARGO_BUILD_TARGET === target;
+  const cross = !debug && process.arch === 'x64' && explicitTarget;
+  if (process.platform !== 'darwin' || (process.arch !== 'arm64' && !cross)) {
+    throw new Error('macOS bundles require an Apple Silicon target');
   }
-
   const { version } = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
-  const app = resolve('target/release/bundle/macos/vnt-remote.app');
-  if (!existsSync(app)) throw new Error(`Missing application bundle: ${app}`);
-
+  const profile = debug ? 'debug' : 'release';
+  const app = resolve('target', profile, 'bundle/macos/vnt-remote.app');
+  const env = { ...process.env, MACOSX_DEPLOYMENT_TARGET: '14.0' };
+  execFileSync('python3', ['scripts/build-video-deps.py'], { stdio: 'inherit', env });
+  const args = ['build', '--locked', '-p', 'vnt-remote', '-p', 'vnt-sdk'];
+  if (!debug) args.push('--release');
+  execFileSync('cargo', args, { stdio: 'inherit', env });
+  const info = readFileSync('desktop/Info.macos.plist', 'utf8')
+    .replaceAll('VNT_MARKETING_VERSION', version)
+    .replaceAll('VNT_BUILD_VERSION', version.split(/[-+]/)[0]);
+  rmSync(app, { force: true, recursive: true });
+  mkdirSync(join(app, 'Contents/MacOS'), { recursive: true });
+  mkdirSync(join(app, 'Contents/Resources'), { recursive: true });
+  const binary = resolve('target', explicitTarget ? target : '', profile, 'vnt-remote');
+  copyFileSync(binary, join(app, 'Contents/MacOS/vnt-remote'));
+  copyFileSync('desktop/icons/icon.icns', join(app, 'Contents/Resources/icon.icns'));
+  writeFileSync(join(app, 'Contents/Info.plist'), info);
+  execFileSync('/usr/bin/plutil', ['-lint', join(app, 'Contents/Info.plist')], {
+    stdio: 'inherit',
+  });
   const architecture = execFileSync(
     '/usr/bin/lipo',
     ['-archs', resolve(app, 'Contents/MacOS/vnt-remote')],
@@ -67,6 +87,9 @@ function main() {
   const libraries = stageVideoRuntime(resolve(app, 'Contents/Frameworks'), {
     licensesDestination: licenses,
   });
+  copyFileSync('vendor/vnt-core/LICENSE', join(licenses, 'vnt-core-LICENSE.txt'));
+  copyFileSync('crates/vnt-regions/LICENSE', join(licenses, 'uulan-LICENSE.txt'));
+  copyFileSync('vendor/opus/COPYING', join(licenses, 'opus-COPYING.txt'));
   copyFileSync(resolve('vendor/gpui/LICENSE-APACHE'), resolve(licenses, 'GPUI-LICENSE-APACHE.txt'));
   for (const library of libraries) {
     execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', library], { stdio: 'inherit' });
@@ -74,7 +97,12 @@ function main() {
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', app], { stdio: 'inherit' });
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
 
-  if (process.env.TAURI_SIGNING_PRIVATE_KEY && process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+  return { app, version };
+}
+
+function main() {
+  const { app, version } = buildMacosApp();
+  if (process.env.VNT_SIGNING_PRIVATE_KEY && process.env.VNT_SIGNING_PRIVATE_KEY_PASSWORD) {
     const updateDirectory = resolve('target/release/bundle/updater');
     mkdirSync(updateDirectory, { recursive: true });
     const updateArchive = resolve(updateDirectory, `vnt-remote-${version}-macos-arm64.app.tar.gz`);
@@ -82,19 +110,15 @@ function main() {
       stdio: 'inherit',
     });
     execFileSync(
-      process.execPath,
-      [
-        'node_modules/@tauri-apps/cli/tauri.js',
-        'signer',
-        'sign',
-        '--app-version',
-        version,
-        updateArchive,
-      ],
-      { stdio: 'inherit' },
+      'cargo',
+      ['run', '--locked', '--manifest-path', 'tools/update-signer/Cargo.toml', '--', updateArchive],
+      {
+        stdio: 'inherit',
+        env: { ...process.env, RELEASE_TAG: process.env.RELEASE_TAG || 'v' + version },
+      },
     );
     if (!existsSync(`${updateArchive}.sig`))
-      throw new Error(`Tauri updater signature was not created for ${updateArchive}`);
+      throw new Error(`Minisign updater signature was not created for ${updateArchive}`);
     console.log(`macOS updater archive: ${updateArchive}`);
   }
 

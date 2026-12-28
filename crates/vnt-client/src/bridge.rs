@@ -1,7 +1,4 @@
-//! 回环 WebSocket 桥：把视频帧从 Rust 进程送进 webview（仅绑 127.0.0.1）。
-//!
-//! webview 无原始 TCP/UDP socket 能力，Tauri IPC 又走 JSON 序列化不适合
-//! 二进制媒体，因此用本地 WS 直连。前端 URL: `ws://127.0.0.1:{port}/?t={token}`。
+//! 回环 WebSocket 媒体适配器（仅绑 127.0.0.1）。原生窗口直接消费 MediaSink。
 //!
 //! 消息：
 //! - 文本帧: JSON（streamInfo / stats）

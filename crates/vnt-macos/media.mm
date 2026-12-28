@@ -41,13 +41,8 @@ struct Capture {
         check(CVMetalTextureCacheCreate(nullptr,nullptr,device,nullptr,&cache)==kCVReturnSuccess,"Cannot create capture texture cache");
     }
     ~Capture(){if(cache)CFRelease(cache);if(pool)CFRelease(pool);}
-    CVPixelBufferRef copy(CVPixelBufferRef source) {
-        check(!failed,"Capture GPU failed");
-        size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
-        OSType f=CVPixelBufferGetPixelFormatType(source);
-        bool ten=f==kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
-        bool planar=ten || f==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        check(w && h && w<=16384 && h<=16384 && w*h<=64*1024*1024 && (planar || f==kCVPixelFormatType_32BGRA),"Invalid capture buffer");
+    std::shared_ptr<Pixel> acquire(size_t w, size_t h, OSType f) {
+        check(w && h && w<=16384 && h<=16384 && w*h<=64*1024*1024,"Invalid capture buffer");
         if(!pool || width!=w || height!=h || format!=f) {
             CVPixelBufferPoolRef replacement=nullptr;
             NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(f),(__bridge NSString *)kCVPixelBufferWidthKey:@(w),(__bridge NSString *)kCVPixelBufferHeightKey:@(h),(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES,(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
@@ -62,6 +57,17 @@ struct Capture {
         }
         if(result==kCVReturnWouldExceedAllocationThreshold)return nullptr;
         check(result==kCVReturnSuccess,"Cannot lease capture buffer");
+        return output;
+    }
+    CVPixelBufferRef copy(CVPixelBufferRef source) {
+        check(!failed,"Capture GPU failed");
+        size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
+        OSType f=CVPixelBufferGetPixelFormatType(source);
+        bool ten=f==kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
+        bool planar=ten || f==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        check(planar || f==kCVPixelFormatType_32BGRA,"Invalid capture format");
+        auto output=acquire(w,h,f);
+        if(!output)return nullptr;
         CVBufferPropagateAttachments(source,output->value);
         auto input=std::make_shared<SourcePixel>(source);
         auto textures=std::make_shared<std::vector<std::shared_ptr<Texture>>>();
@@ -116,6 +122,11 @@ float3 sample_rgb(texture2d<float,access::sample> sy,texture2d<float,access::sam
     }
     if(c.mode.x==2 && c.mode.y==0){float3 lin=max(to709(pq_decode(rgb))/203,0.0);lin=lin*(1+lin/24.267)/(1+lin);rgb=srgb(clamp(lin,0.0,1.0));}
     if(c.mode.x!=2 && c.mode.y!=0)rgb=pq_encode(to2020(linear_srgb(clamp(rgb,0.0,1.0)))*203);
+    if (c.mode.w < 24 && c.mode.y == 0) {
+        uint3 bits = uint3(3, c.mode.w == 16 ? 2 : 3, 3);
+        uint3 value = uint3(round(clamp(rgb,0.0,1.0)*255.0)) >> bits;
+        rgb = float3((value << bits) | (value >> (uint3(8) - 2*bits))) / 255.0;
+    }
     return clamp(rgb,0.0,1.0);
 }
 kernel void convert(texture2d<float,access::sample> sy [[texture(0)]],texture2d<float,access::write> y [[texture(1)]],texture2d<float,access::write> uv [[texture(2)]],texture2d<float,access::sample> suv [[texture(3)]],constant Convert &c [[buffer(0)]],uint2 p [[thread_position_in_grid]]) {
@@ -155,6 +166,8 @@ struct Completion {
     uint64_t service_us=0;
     bool closed=false;
 };
+#include "regions.hpp"
+
 struct Encoder {
     VTCompressionSessionRef session=nullptr;
     CVMetalTextureCacheRef cache=nullptr;
@@ -166,7 +179,10 @@ struct Encoder {
     uint32_t width,height,bitrate;
     uint32_t atlas_qp=0;
     bool fixed_qp=false;
-    std::shared_ptr<SourcePixel> prepared;
+    RegionPipeline regions;
+    std::shared_ptr<SourcePixel> prepared, prepared_source;
+    uint32_t prepared_crop[4]{};
+    uint32_t depth = 24;
     bool quality_applied=false,bitrate_mutable=false,flush_each=false,full_chroma=false,hdr=false;
     bool failed=false;
     Stages stages;
@@ -287,43 +303,68 @@ struct Encoder {
         NSDictionary *attrs=@{(__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:@(hdr?(full_chroma?kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange):full_chroma?kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),(__bridge NSString *)kCVPixelBufferWidthKey:@(width),(__bridge NSString *)kCVPixelBufferHeightKey:@(height),(__bridge NSString *)kCVPixelBufferMetalCompatibilityKey:@YES,(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
         check(CVPixelBufferPoolCreate(nullptr,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey:@4},(__bridge CFDictionaryRef)attrs,&pool)==kCVReturnSuccess,"Cannot create bounded encoder pixel pool");
     }
-    // Transfer only active plane bytes. Native Metal conversion already applies
-    // crop, scaling, limited range and HDR metadata before this boundary.
-    void planes(CVPixelBufferRef pixel,uint8_t *bytes,size_t capacity,bool upload) {
+    std::shared_ptr<Pixel> allocate_picture() {
+        auto pixel = std::make_shared<Pixel>();
+        auto allocate=[&](){return CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nullptr,pool,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey:@4},&pixel->value);};
+        CVReturn result=allocate();
+        if(result==kCVReturnWouldExceedAllocationThreshold){CVMetalTextureCacheFlush(cache,0);result=allocate();}
+        check(result==kCVReturnSuccess,"Encoder pixel pool exhausted");
+        CVBufferSetAttachment(pixel->value,kCVImageBufferYCbCrMatrixKey,hdr?kCVImageBufferYCbCrMatrix_ITU_R_2020:kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixel->value,kCVImageBufferColorPrimariesKey,hdr?kCVImageBufferColorPrimaries_ITU_R_2020:kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixel->value,kCVImageBufferTransferFunctionKey,hdr?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+        return pixel;
+    }
+    // Only explicit byte-buffer callers supply an already packed software atlas.
+    void upload_atlas(CVPixelBufferRef pixel, const uint8_t *bytes) {
+        check(bytes && CVPixelBufferLockBaseAddress(pixel,0)==kCVReturnSuccess,"Cannot lock atlas");
         const size_t stride=width*(hdr?2:1);
-        check(capacity==stride*height*3/(full_chroma?1:2),"Invalid atlas size");
-        const auto flags=upload?CVPixelBufferLockFlags(0):kCVPixelBufferLock_ReadOnly;
-        check(CVPixelBufferLockBaseAddress(pixel,flags)==kCVReturnSuccess,"Cannot lock region planes");
         bool valid=CVPixelBufferGetPlaneCount(pixel)==2;
         for(size_t i=0;valid && i<2;++i) {
             auto base=static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel,i));
             size_t pitch=CVPixelBufferGetBytesPerRowOfPlane(pixel,i);
-            size_t row=i && full_chroma?stride*2:stride;
-            size_t rows=i && !full_chroma?height/2:height;
-            valid=base && pitch>=row && CVPixelBufferGetHeightOfPlane(pixel,i)>=rows;
+            size_t rows=i?height/2:height;
+            valid=base && pitch>=stride && CVPixelBufferGetHeightOfPlane(pixel,i)>=rows;
             for(size_t y=0;valid && y<rows;++y) {
-                if(upload) std::memcpy(base+y*pitch,bytes,row);
-                else std::memcpy(bytes,base+y*pitch,row);
-                bytes+=row;
+                std::memcpy(base+y*pitch,bytes,stride);
+                bytes+=stride;
             }
         }
-        CVPixelBufferUnlockBaseAddress(pixel,flags);
-        check(valid,"Invalid region plane stride");
+        CVPixelBufferUnlockBaseAddress(pixel,0);
+        check(valid,"Invalid atlas plane stride");
     }
-    void submit(CVPixelBufferRef source,const uint8_t *pixels,const uint32_t *crop,uint64_t pts,bool force,uint8_t *analysis=nullptr,size_t capacity=0) {
+    void submit(CVPixelBufferRef source,const uint8_t *pixels,const uint32_t *crop,uint64_t pts,bool force,bool analysis=false) {
         check(!failed,"Encoder GPU failed");
         {std::lock_guard<std::mutex> lock(completion->mutex);check(completion->jobs.size()<2,"Encoder admission full");}
-        stages={};auto start=Clock::now();Texture input,input_uv;
-        if(analysis) prepared.reset();
-        else if(source && prepared) {
+        if (!analysis && prepared && prepared_source && source == prepared_source->value &&
+            std::equal(crop,crop+4,prepared_crop)) {
             auto ready=std::move(prepared);
+            prepared_source.reset();
             submit_pixel(ready->value,pts,force);
+            return;
+        }
+        prepared.reset();
+        prepared_source.reset();
+        stages={};auto start=Clock::now();Texture input,input_uv;
+        if (atlas_qp) {
+            check(!analysis, "Atlas cannot become a primary reference");
+            if (source) {
+                check(CVPixelBufferGetWidth(source)==width && CVPixelBufferGetHeight(source)==height &&
+                      CVPixelBufferGetPixelFormatType(source)==(hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                      "Invalid native atlas");
+                submit_pixel(source,pts,force);
+            } else {
+                auto pixel=allocate_picture();
+                upload_atlas(pixel->value,pixels);
+                submit_pixel(pixel->value,pts,force);
+            }
             return;
         }
         auto deliver=[&](CVPixelBufferRef value){
             if(!analysis) {submit_pixel(value,pts,force);return;}
-            planes(value,analysis,capacity,false);
             prepared=std::make_shared<SourcePixel>(value);
+            prepared_source=std::make_shared<SourcePixel>(source);
+            std::copy_n(crop,4,prepared_crop);
         };
         bool source_hdr=source && CVPixelBufferGetPixelFormatType(source)==kCVPixelFormatType_444YpCbCr10BiPlanarFullRange;
         bool planar=source && CVPixelBufferGetPixelFormatType(source)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -333,31 +374,20 @@ struct Encoder {
             check(source_hdr || planar || CVPixelBufferGetPixelFormatType(source)==kCVPixelFormatType_32BGRA,"Unsupported capture format");
             size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
             check(crop[2] && crop[3] && uint64_t(crop[0])+crop[2]<=w && uint64_t(crop[1])+crop[3]<=h,"Invalid native crop");
-            if(planar && !hdr && w==width && h==height && !crop[0] && !crop[1] && crop[2]==w && crop[3]==h){deliver(source);return;}
+            if(planar && !hdr && depth>=24 && w==width && h==height && !crop[0] && !crop[1] && crop[2]==w && crop[3]==h){deliver(source);return;}
             check(CVMetalTextureCacheCreateTextureFromImage(nullptr,cache,source,nullptr,source_hdr?MTLPixelFormatR16Unorm:planar?MTLPixelFormatR8Unorm:MTLPixelFormatBGRA8Unorm,w,h,0,&input.value)==kCVReturnSuccess,"Cannot import capture texture");
             if(planar || source_hdr)check(CVMetalTextureCacheCreateTextureFromImage(nullptr,cache,source,nullptr,source_hdr?MTLPixelFormatRG16Unorm:MTLPixelFormatRG8Unorm,source_hdr?w:w/2,source_hdr?h:h/2,1,&input_uv.value)==kCVReturnSuccess,"Cannot import chroma texture");
             texture=CVMetalTextureGetTexture(input.value);
-        } else if (!atlas_qp) {
+        } else {
             if(!cpu){auto desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];desc.storageMode=MTLStorageModeShared;desc.usage=MTLTextureUsageShaderRead;cpu=[device newTextureWithDescriptor:desc];}
             check(cpu && pixels,"Missing CPU frame");[cpu replaceRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0 withBytes:pixels bytesPerRow:width*4];texture=cpu;
         }
         stages.transfer_us=micros(start);start=Clock::now();
-        auto pixel=std::make_shared<Pixel>();auto luma=std::make_shared<Texture>(),chroma=std::make_shared<Texture>();
-        auto allocate=[&](){return CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nullptr,pool,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey:@4},&pixel->value);};
-        CVReturn result=allocate();
-        if(result==kCVReturnWouldExceedAllocationThreshold){CVMetalTextureCacheFlush(cache,0);result=allocate();}
-        check(result==kCVReturnSuccess,"Encoder pixel pool exhausted");
-        CVBufferSetAttachment(pixel->value,kCVImageBufferYCbCrMatrixKey,hdr?kCVImageBufferYCbCrMatrix_ITU_R_2020:kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pixel->value,kCVImageBufferColorPrimariesKey,hdr?kCVImageBufferColorPrimaries_ITU_R_2020:kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pixel->value,kCVImageBufferTransferFunctionKey,hdr?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-        if(atlas_qp) {
-            planes(pixel->value,const_cast<uint8_t *>(pixels),size_t(width)*height*3/(hdr?1:2),true);
-            submit_pixel(pixel->value,pts,force);
-            return;
-        }
+        auto pixel=allocate_picture();
+        auto luma=std::make_shared<Texture>(),chroma=std::make_shared<Texture>();
         NSDictionary *usage=@{(__bridge NSString *)kCVMetalTextureUsage:@(MTLTextureUsageShaderWrite)};
         check(CVMetalTextureCacheCreateTextureFromImage(nullptr,cache,pixel->value,(__bridge CFDictionaryRef)usage,hdr?MTLPixelFormatR16Unorm:MTLPixelFormatR8Unorm,width,height,0,&luma->value)==kCVReturnSuccess && CVMetalTextureCacheCreateTextureFromImage(nullptr,cache,pixel->value,(__bridge CFDictionaryRef)usage,hdr?MTLPixelFormatRG16Unorm:MTLPixelFormatRG8Unorm,full_chroma?width:width/2,full_chroma?height:height/2,1,&chroma->value)==kCVReturnSuccess,"Cannot map NV12 destination");
-        float rect[8]={float(crop[0])/texture.width,float(crop[1])/texture.height,float(crop[2])/texture.width,float(crop[3])/texture.height,float(source_hdr?2:planar?1:0),float(hdr),float(full_chroma),0};
+        float rect[8]={float(crop[0])/texture.width,float(crop[1])/texture.height,float(crop[2])/texture.width,float(crop[3])/texture.height,float(source_hdr?2:planar?1:0),float(hdr),float(full_chroma),float(depth)};
         auto command=[queue commandBuffer];check(command!=nil,"Cannot create transform command");auto encoder=[command computeCommandEncoder];check(encoder!=nil,"Cannot create transform encoder");
         [encoder setComputePipelineState:transform];[encoder setTexture:(planar || source_hdr)?CVMetalTextureGetTexture(input_uv.value):texture atIndex:3];[encoder setTexture:texture atIndex:0];[encoder setTexture:CVMetalTextureGetTexture(luma->value) atIndex:1];[encoder setTexture:CVMetalTextureGetTexture(chroma->value) atIndex:2];[encoder setBytes:rect length:sizeof(rect) atIndex:0];
         [encoder dispatchThreads:MTLSizeMake(full_chroma?width:width/2,full_chroma?height:height/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];[encoder endEncoding];
@@ -408,17 +438,66 @@ struct Encoder {
 }
 extern "C" void *vnt_capture_open(){@autoreleasepool {try{return new Capture();}catch(...){return nullptr;}}}
 extern "C" void vnt_capture_close(void *raw){@autoreleasepool {delete static_cast<Capture *>(raw);}}
+extern "C" void *vnt_upload_bgra(void *raw,const uint8_t *pixels,uint32_t w,uint32_t h) {
+    @autoreleasepool {
+        try {
+            auto buffer=static_cast<Capture *>(raw)->acquire(w,h,kCVPixelFormatType_32BGRA);
+            if (!buffer || CVPixelBufferLockBaseAddress(buffer->value,0)) return nullptr;
+            auto pitch=CVPixelBufferGetBytesPerRow(buffer->value);
+            auto data=static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(buffer->value));
+            bool valid=data && pitch>=w*4;
+            if (valid) {
+                for (unsigned row=0; row<h; ++row) std::memcpy(data+pitch*row,pixels+w*4*row,w*4);
+            }
+            CVPixelBufferUnlockBaseAddress(buffer->value,0);
+            return valid ? CVPixelBufferRetain(buffer->value) : nullptr;
+        } catch (...) { return nullptr; }
+    }
+}
 extern "C" int vnt_capture_copy(void *raw,void *source,void **output){
     @autoreleasepool {try{*output=static_cast<Capture *>(raw)->copy(static_cast<CVPixelBufferRef>(source));return *output?1:0;}catch(...){return -1;}}
 }
 extern "C" void *vnt_encoder_open(bool hevc,bool full_chroma,bool hdr,uint32_t w,uint32_t h,uint32_t fps,uint32_t bitrate,uint32_t gop,uint32_t quality,uint32_t atlas_qp) {
     @autoreleasepool {try {auto encoder=std::make_unique<Encoder>(w,h,bitrate,full_chroma,hdr);encoder->atlas_qp=atlas_qp;encoder->open(hevc,fps,gop,quality);return encoder.release();}catch(const std::exception &e){last_error=e.what();return nullptr;}catch(...){last_error="Unknown encoder creation failure";return nullptr;}}
 }
-extern "C" bool vnt_encoder_prepare(void *raw,void *source,const uint32_t *crop,uint8_t *bytes,size_t capacity) {
-    @autoreleasepool {try {static_cast<Encoder *>(raw)->submit(static_cast<CVPixelBufferRef>(source),nullptr,crop,0,false,bytes,capacity);return true;}catch(...){return false;}}
+extern "C" void *vnt_encoder_prepare(void *raw, void *source, const uint32_t *crop,
+                                     void *base, uint32_t *tiles, size_t count) {
+    @autoreleasepool {
+        auto e = static_cast<Encoder *>(raw);
+        try {
+            e->submit(static_cast<CVPixelBufferRef>(source),nullptr,crop,0,false,true);
+            auto current = e->prepared->value;
+            if (base) e->regions.difference(e->queue,e->cache,e->hdr,current,
+                                             static_cast<CVPixelBufferRef>(base),tiles,count);
+            return CVPixelBufferRetain(current);
+        } catch (const std::exception &error) {
+            e->prepared.reset();
+            e->prepared_source.reset();
+            last_error=error.what();
+            return nullptr;
+        }
+    }
+}
+extern "C" void *vnt_encoder_atlas(void *raw, void *source, const RegionCopy *copies, size_t count, bool packed) {
+    @autoreleasepool {
+        try {
+            auto e = static_cast<Encoder *>(raw);
+            check(e->atlas_qp && !e->full_chroma, "Expected an atlas encoder");
+            auto output=e->allocate_picture();
+            e->regions.atlas(e->queue,e->cache,e->hdr,static_cast<CVPixelBufferRef>(source),
+                             output->value,copies,count,packed);
+            return CVPixelBufferRetain(output->value);
+        } catch (const std::exception &error) {
+            last_error=error.what();
+            return nullptr;
+        }
+    }
 }
 extern "C" const char *vnt_encoder_error(){return last_error.c_str();}
 extern "C" void vnt_encoder_close(void *raw){@autoreleasepool {delete static_cast<Encoder *>(raw);}}
+extern "C" void vnt_encoder_depth(void *raw, uint32_t depth) {
+    static_cast<Encoder *>(raw)->depth=depth;
+}
 extern "C" uint32_t vnt_encoder_caps(void *raw){auto e=static_cast<Encoder *>(raw);return 1u|(e->bitrate_mutable?2u:0u)|(e->quality_applied?4u:0u);}
 extern "C" int vnt_encoder_bitrate(void *raw,uint32_t bitrate) {
     @autoreleasepool {

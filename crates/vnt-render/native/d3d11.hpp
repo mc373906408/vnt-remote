@@ -24,6 +24,8 @@ inline void dx_error(char *out, size_t size, const char *message) {
 struct DxDevice {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    // Only GPUI lends us an immediate context with unrelated draws in flight.
+    ComPtr<ID3D11DeviceContext> offscreen;
     std::recursive_mutex mutex;
     bool invalidated = false;
     bool lost() { return invalidated || FAILED(device->GetDeviceRemovedReason()); }

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "src-tauri", "vendor/vnt-core"]
-exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
+members = ["crates/*", "desktop", "vendor/vnt-core"]
+exclude = ["vendor/screencap", "vendor/gpui", "vendor/gpui-macros", "vendor/gpui_platform_linux", "vendor/gpui_renderer_wgpu", "vendor/gpui_renderer_d3d11", "vendor/gpui_platform_apple", "vendor/gpui_platform_macos"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -47,7 +47,6 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-openh264 = "0.9"
 getrandom = "0.3"
 tempfile = "3"
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -65,7 +64,7 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Keep the real-time pixel conversion and native H264 codec optimized in dev
+# Keep the real-time pixel conversion and region planner optimized in dev
 # and the inheriting test profile; unoptimized moving 720p frames miss even 10 FPS.
 # Application crates retain debug checks and symbols for normal debugging.
 [profile.dev.package.vnt-regions]
@@ -74,13 +73,12 @@ opt-level = 3
 [profile.dev.package.yuv]
 opt-level = 3
 
-[profile.dev.package.openh264-sys2]
-opt-level = 3
-
 # 仓库内保留 screencap 0.1.1 源码及 WGC 暂存纹理缓存补丁，确保独立构建。
 # 上游提交：254fcffaf3229c80f1a50cfa82f4ec0ddf9d9fe4。
 [patch.crates-io]
 screencap = { path = "vendor/screencap" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
 gpui_platform_macos = { path = "vendor/gpui_platform_macos" }

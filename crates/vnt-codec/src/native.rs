@@ -1,5 +1,7 @@
 //! Vendor encoding on the capture D3D11 device, with same-codec fallbacks.
 use super::*;
+mod desktop;
+pub use desktop::{DesktopInput, DesktopSource};
 use std::{
     ffi::{c_char, c_void, CStr},
     ptr::NonNull,
@@ -42,13 +44,26 @@ unsafe extern "C" {
     fn vnt_encoder_device(encoder: *mut c_void) -> *mut c_void;
     fn vnt_texture_device(texture: *mut c_void) -> *mut c_void;
     fn vnt_encoder_bitrate(encoder: *mut c_void, kbps: u32, peak_kbps: u32) -> i32;
-    fn vnt_encoder_planes(
+    fn vnt_region_release(image: *mut c_void);
+    fn vnt_region_device(image: *mut c_void) -> *mut c_void;
+    fn vnt_region_prepare(
         encoder: *mut c_void,
         texture: *mut c_void,
         handle: *mut c_void,
         crop: *const u32,
-        dst: *mut u8,
-        capacity: usize,
+        image: *mut *mut c_void,
+        previous: *const c_void,
+        dx: i32,
+        dy: i32,
+        mask: *mut u32,
+        count: usize,
+    ) -> i32;
+    fn vnt_region_atlas(
+        encoder: *mut c_void,
+        image: *const c_void,
+        copies: *const [u32; 6],
+        count: u32,
+        packed: bool,
     ) -> i32;
     fn vnt_encoder_encode(
         encoder: *mut c_void,
@@ -73,6 +88,42 @@ fn error() -> EncodeError {
             .into_owned(),
     )
 }
+/// Owned YUV reference on the encoding device. Only the encoder worker accesses it.
+#[derive(Default)]
+pub struct RegionImage {
+    raw: *mut c_void,
+    pub(crate) source_id: u64,
+    pub(crate) motion: Option<(i32, i32)>,
+}
+unsafe impl Send for RegionImage {}
+impl Drop for RegionImage {
+    fn drop(&mut self) {
+        unsafe { vnt_region_release(self.raw) }
+    }
+}
+impl RegionImage {
+    pub(crate) fn atlas_encoder(
+        &self,
+        codec: vnt_proto::Codec,
+        params: &EncodeParams,
+    ) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+        if self.raw.is_null() || params.atlas_qp == 0 {
+            return Err(EncodeError::Unsupported);
+        }
+        let device = unsafe { vnt_region_device(self.raw) };
+        Ok(Box::new(NativeEncoder::new(
+            codec,
+            params,
+            QualityTier::Speed,
+            device,
+        )?))
+    }
+    pub(crate) fn matches(&self, encoder: &dyn VideoEncoder) -> bool {
+        !self.raw.is_null()
+            && encoder.atlas_device() == unsafe { vnt_region_device(self.raw) } as usize
+    }
+}
+
 pub struct NativeEncoder {
     handle: NonNull<c_void>,
     name: String,
@@ -235,31 +286,86 @@ impl VideoEncoder for NativeEncoder {
         self.params.atlas_qp = qp;
         true
     }
-    fn region_pixels(
+    fn region_image(
         &mut self,
         frame: &NativeFrame,
         crop: [u32; 4],
-        pixels: &mut Vec<u8>,
+        current: &mut RegionImage,
+        previous: Option<&RegionImage>,
+        mask: &mut Vec<u32>,
     ) -> Result<bool, EncodeError> {
         self.prepared = None;
         let p = &self.params;
-        let samples = p.width as usize * p.height as usize * 3 / if p.full_chroma { 1 } else { 2 };
-        pixels.resize(samples * if p.hdr { 2 } else { 1 }, 0);
+        let motion = frame
+            .damage
+            .filter(|d| {
+                previous.is_some_and(|base| base.source_id == d.previous_id)
+                    && crop[2] == p.width
+                    && crop[3] == p.height
+            })
+            .and_then(|d| d.motion)
+            .filter(|&(x, y)| x % 2 == 0 && y % 2 == 0);
+        let (dx, dy) = motion.unwrap_or_default();
+        if previous.is_some() {
+            mask.resize((p.width.div_ceil(32) * p.height.div_ceil(32)) as usize, 0);
+        }
         let status = unsafe {
-            vnt_encoder_planes(
+            vnt_region_prepare(
                 self.handle.as_ptr(),
                 frame.texture_ptr(),
                 frame.shared_handle(),
                 crop.as_ptr(),
-                pixels.as_mut_ptr(),
-                pixels.len(),
+                &mut current.raw,
+                previous.map_or(std::ptr::null(), |image| image.raw),
+                dx,
+                dy,
+                mask.as_mut_ptr(),
+                mask.len(),
             )
         };
         if status != 0 {
             return Err(error());
         }
+        current.source_id = frame.content_id();
+        current.motion = motion;
         self.prepared = Some((frame.content_id(), crop));
         Ok(true)
+    }
+    fn atlas_device(&self) -> usize {
+        self.device() as usize
+    }
+    fn encode_atlas(
+        &mut self,
+        image: &RegionImage,
+        plan: &vnt_regions::Plan,
+        pts: u64,
+        out: &mut Vec<EncodedPacket>,
+    ) -> Result<(), EncodeError> {
+        if !image.matches(self) {
+            return Err(EncodeError::Unsupported);
+        }
+        let copies = crate::region::atlas_copies(plan)?;
+        if unsafe {
+            vnt_region_atlas(
+                self.handle.as_ptr(),
+                image.raw,
+                copies.as_ptr(),
+                copies.len() as u32,
+                plan.packed_444,
+            )
+        } != 0
+        {
+            return Err(error());
+        }
+        self.submit(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            [0; 4],
+            &[],
+            true,
+            pts,
+            out,
+        )
     }
     fn last_stages(&self) -> Option<EncodeStages> {
         let mut stages = EncodeStages::default();
@@ -358,7 +464,8 @@ impl VideoEncoder for NativeEncoder {
         out: &mut Vec<EncodedPacket>,
     ) -> Result<bool, EncodeError> {
         let device = unsafe { vnt_texture_device(frame.texture_ptr()) };
-        if device != self.device() && self.attempted_source != device as usize {
+        let prepared = self.prepared.take() == Some((frame.content_id(), crop));
+        if !prepared && device != self.device() && self.attempted_source != device as usize {
             self.attempted_source = device as usize;
             match Self::new(self.codec, &self.params, self.quality, device) {
                 Ok(mut replacement) => {
@@ -370,7 +477,6 @@ impl VideoEncoder for NativeEncoder {
                 ),
             }
         }
-        let prepared = self.prepared.take() == Some((frame.content_id(), crop));
         self.submit(
             frame.texture_ptr(),
             frame.shared_handle(),
@@ -671,13 +777,16 @@ impl VideoEncoder for WindowsEncoder {
         }
         true
     }
-    fn region_pixels(
+    fn region_image(
         &mut self,
         frame: &NativeFrame,
         crop: [u32; 4],
-        pixels: &mut Vec<u8>,
+        current: &mut RegionImage,
+        previous: Option<&RegionImage>,
+        mask: &mut Vec<u32>,
     ) -> Result<bool, EncodeError> {
-        self.encoder_mut()?.region_pixels(frame, crop, pixels)
+        self.encoder_mut()?
+            .region_image(frame, crop, current, previous, mask)
     }
     fn last_stages(&self) -> Option<EncodeStages> {
         self.active.as_ref().and_then(|a| a.encoder.last_stages())
@@ -801,33 +910,43 @@ impl VideoEncoder for WindowsEncoder {
                 }
             }
         }
-        let result = if self.native_active() {
-            self.encoder_mut()?
-                .encode_native_region(frame, crop, pts, out)
-        } else if crop == [0, 0, frame.width, frame.height]
-            && self
-                .params
-                .is_some_and(|p| p.width == frame.width && p.height == frame.height)
-        {
-            self.encoder_mut()?.encode_native(frame, pts, out)
-        } else {
-            Ok(false)
-        };
-        match result {
-            Err(error)
-                if self.native_active() && !self.params.is_some_and(|p| p.full_chroma || p.hdr) =>
-            {
-                self.attempted_capture = device as usize;
-                log::warn!(
-                    "Vendor/shared GPU path failed: {error}; explicit CPU readback fallback"
-                );
+        // Each retry advances through native VBR, native CBR, MF and finally
+        // software H.264. Hardware backends always consume a texture.
+        for _ in 0..3 {
+            if !self.is_hardware() {
+                return Ok(false);
+            }
+            let result = self
+                .encoder_mut()?
+                .encode_native_region(frame, crop, pts, out);
+            let Err(error) = result else { return result };
+            if self.params.is_some_and(|p| p.full_chroma || p.hdr) {
+                return Err(error);
+            }
+            self.attempted_capture = device as usize;
+            log::warn!("{} GPU 输入失败: {error}", self.name());
+            if self.native_active() {
                 self.recover_with(&mut |backend, codec, params, quality| {
                     open_backend_for_source(backend, codec, params, quality, device)
                 })?;
-                Ok(false)
+            } else if !self.hardware_only && self.codec == vnt_proto::Codec::H264 {
+                let params = self.params.ok_or(EncodeError::Unsupported)?;
+                let (encoder, _) = prepare_backend(false, || {
+                    open_backend(Backend::Software, self.codec, &params, self.quality)
+                })?;
+                self.active = Some(ActiveEncoder {
+                    backend: Backend::Software,
+                    encoder,
+                });
+                self.stream_restarted = true;
+            } else {
+                return Err(error);
             }
-            other => other,
         }
+        if self.is_hardware() {
+            return Err(EncodeError::Unsupported);
+        }
+        Ok(false)
     }
     fn encode(
         &mut self,

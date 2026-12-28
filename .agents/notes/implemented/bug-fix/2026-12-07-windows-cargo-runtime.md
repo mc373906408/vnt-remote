@@ -1,4 +1,4 @@
-# Agent Note: Windows 测试运行库覆盖 Cargo 的 OUT_DIR
+# Agent Note: Windows 与 macOS 测试运行库放在 Cargo 的 OUT_DIR
 
 Status: implemented
 
@@ -8,9 +8,13 @@ Status: implemented
 
 旧布局为 `target/debug/build/vnt-codec-<hash>/out/`，固定三层曾得到正确结果；目录层数不是 Cargo 对构建脚本的承诺。渲染库使用相同推断，也存在 FFmpeg/VPL/CRT 缺失风险。SDK 的绝对路径在 target 目录之外，不能只靠它作为 Cargo 的运行时 DLL 搜索目录。
 
+在 [macOS 26 检查](https://github.com/mc373906408/vnt-remote/actions/runs/52278974565/job/161674210317) 中，编译和 Clippy 通过后，dyld 在启动 vnt-engine 测试时找不到 `@rpath/libavcodec.63.dylib`。vnt-render 的链接参数只作用于自己的可执行目标。M2 本地的 `DYLD_LIBRARY_PATH` 掩盖了下游测试程序缺少运行库的问题。
+
 ## Decision
 
 编码库把 VPL Dispatcher 放进自己的 OUT_DIR；渲染库把 SDK bin 与 runtime 中的 DLL 放进自己的 OUT_DIR。`cc::Build` 已输出该目录的 `rustc-link-search`，Cargo 可以在运行测试和依赖程序时将这些 target 内目录加入搜索路径。
+
+macOS 的 vnt-render 构建脚本从当前视频 SDK 复制 dyld 使用的 `libavcodec.<主版本>.dylib` 和 `libavutil.<主版本>.dylib` 到自己的 OUT_DIR。Cargo 启动依赖包的测试时将该目录加入 `DYLD_FALLBACK_LIBRARY_PATH`。文件名取自 SDK，跟随主版本变化。应用通过 [Frameworks](../process/2026-12-09-macos-dmg.md) 加载，独立 [C SDK](../architecture/2026-12-27-engine-sdk.md) 通过 `@loader_path` 加载同目录的库。
 
 保留直接启动开发程序所需的 profile 与 deps 目录副本。profile 通过 OUT_DIR 的 `build` 祖先目录定位，兼容上述两种布局及 target triple 目录，不再按固定父目录层数推断。内容相同时不重写，避免覆盖其他进程已加载的 DLL。发布包仍由现有打包脚本显式携带运行库，不依赖 Cargo 的环境变量。
 
@@ -23,10 +27,13 @@ Status: implemented
 
 ## Alternatives considered
 
+- 在 Checks 中设置 `DYLD_LIBRARY_PATH` 可以让托管测试启动，本地单独执行 `cargo test -p vnt-engine` 仍会失败。为每个下游包单独设置 rpath 则要求每个新增调用方都知道视频 SDK 的路径。
 - 仅在 CI 给 PATH 加 SDK bin：能让当前测试启动，但本地 Cargo 与直接启动的开发程序仍受目录布局影响；运行库放置由各自构建脚本统一处理。
 - 把固定三层改为固定四层：当前新布局可用，但旧 Cargo、其他 target 布局或后续变动会再次失效；按 `build` 祖先识别 profile，并直接支持 Cargo 提供的 OUT_DIR。
 
 ## Testing
+
+Apple M2 清除 `DYLD_LIBRARY_PATH` 和 `DYLD_FALLBACK_LIBRARY_PATH` 后，分别对 vnt-engine 和 vnt-sdk 运行 `cargo test --locked -p <包名> --lib`。修复前两者均在启动时收到 SIGABRT。修复后核心 5 项通过，SDK 测试程序正常退出。按 [Checks](../process/2026-12-07-manual-checks.md) 的默认并发重新运行工作区和桌面库，751 项通过，另有 5 项 GPU 用例通过。解压后的 SDK 在独立目录重新编译并运行 C++ 示例，DMG 与更新归档内的应用逐文件相同，两份均通过严格代码签名校验。
 
 首轮 Windows 测试失败与完整日志保存在 `target/fork-checks-20261207/`。已有 Cargo 工作区测试直接验证 Windows 测试程序能加载 DLL 并执行用例；应用库测试覆盖依赖编码和渲染库的同一运行环境，不跳过加载失败或降低断言。
 
@@ -35,5 +42,7 @@ Status: implemented
 第二轮 [Checks 47833275035](https://github.com/mc373906408/vnt-remote/actions/runs/47833275035) 中 Windows 编码库测试正常加载并通过，主机库运行 155 项测试，其中 154 项通过；仅吞吐测试因并行基线不足失败，见[独立吞吐回归](../testing/2026-12-07-keyframe-throughput.md)。这证明本轮不再停在 DLL 加载阶段，不代表其后所有测试已通过。
 
 ## Consequences
+
+macOS 的每份渲染构建输出多保存两份动态库，当前 arm64 合计约 4 MiB。Cargo 清理构建目录时一并回收。
 
 Cargo 测试与开发入口能够在已有两种输出布局下找到原生运行库，不要求全局修改 PATH。代价是每个 crate 的 OUT_DIR 增加 DLL 副本；这些副本随 target 清理。profile 定位仍依赖 Cargo 使用 `build` 目录这一约定，若布局进一步改变，应以 Cargo 提供的输出信息调整，而不是重新写死层数。

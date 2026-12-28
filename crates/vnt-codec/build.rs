@@ -1,14 +1,59 @@
-//! 编译 Windows 硬件编码桥接层。
+//! 编译平台硬件编码桥接层。
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        build_linux();
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     build_native(&manifest);
+}
+
+fn build_linux() {
+    use std::{env, fs, process::Command};
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let ptx = out.join("linux_nv12.ptx");
+    println!("cargo:rerun-if-env-changed=VNT_CLANG");
+    let clang = env::var_os("VNT_CLANG").unwrap_or_else(|| "clang++".into());
+    let status = Command::new(clang)
+        .args([
+            "-std=c++17",
+            "-O3",
+            "-S",
+            "--cuda-device-only",
+            "--cuda-gpu-arch=sm_52",
+            "-nocudainc",
+            "-nocudalib",
+            "-o",
+        ])
+        .arg(&ptx)
+        .arg("native/linux_nv12.cu")
+        .status()
+        .expect("clang++ with NVPTX support is required for Linux NVENC");
+    assert!(status.success(), "could not compile the NVENC color kernel");
+    let source = fs::read_to_string(ptx).unwrap();
+    fs::write(
+        out.join("linux_nv12.ptx.h"),
+        format!("static const char nv12_ptx[] = R\"ptx({source})ptx\";\n"),
+    )
+    .unwrap();
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(out)
+        .file("native/linux.cpp")
+        .compile("vnt_linux_encoder");
+    println!("cargo:rerun-if-changed=native");
+    for library in ["avcodec", "avutil", "va", "EGL", "GL"] {
+        println!("cargo:rustc-link-lib={library}");
+    }
 }
 
 fn build_native(manifest: &std::path::Path) {

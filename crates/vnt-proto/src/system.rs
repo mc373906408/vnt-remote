@@ -19,10 +19,12 @@ pub fn from_wire(value: i32) -> Result<OperatingSystem, &'static str> {
     }
 }
 
-/// Android renders whole SDR 4:2:0 frames directly to a MediaCodec Surface.
-/// It cannot compose desktop atlases or present extended color formats.
+/// Android and Linux support whole SDR 4:2:0 frames. Check both endpoints.
 pub fn video_capabilities(system: i32, advertised: u32) -> u32 {
-    if system == OperatingSystem::Android as i32 {
+    if cfg!(target_os = "linux")
+        || system == OperatingSystem::Android as i32
+        || system == OperatingSystem::Linux as i32
+    {
         0
     } else {
         advertised
@@ -54,7 +56,14 @@ mod tests {
             0
         );
         for system in [OperatingSystem::Windows, OperatingSystem::Macos] {
-            assert_eq!(video_capabilities(system as i32, desktop), desktop);
+            assert_eq!(
+                video_capabilities(system as i32, desktop),
+                if cfg!(target_os = "linux") {
+                    0
+                } else {
+                    desktop
+                }
+            );
         }
     }
 

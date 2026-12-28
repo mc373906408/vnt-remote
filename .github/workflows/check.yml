@@ -1,7 +1,21 @@
 name: Checks
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Select a platform for validation
+        type: choice
+        default: all
+        options: [all, windows, macos, linux]
+      macos_runner:
+        description: macOS runner for arm64 (Intel cross-compiles only)
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15, macos-15-intel]
 jobs:
   checks:
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -43,15 +57,43 @@ jobs:
           'runtime' | Set-Content -NoNewline "$stage/runtime.dll"
           'license' | Set-Content -NoNewline "$stage/licenses/test-license.txt"
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          Push-Location src-tauri/installer
+          Push-Location desktop/installer
           & $iscc "/DAppVersion=$version" 'vnt-remote.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
+      - name: Build the installed desktop and SDK for upgrade testing
+        if: github.event_name == 'workflow_dispatch'
+        run: npm run build:installed
+      - name: Verify service migration from 0.2.1
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          VNT_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-windows-upgrade.ps1
+      - name: Package the Windows SDK and load it from the extracted archive
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          python scripts/package-sdk.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "vnt-remote-$version-windows-x64-sdk"
+          Expand-Archive -LiteralPath "target/release/bundle/sdk/$name.zip" -DestinationPath target/unpacked-sdk
+          $loaded = & "target/unpacked-sdk/$name/lib/vnt_example.exe" --version
+          if ($LASTEXITCODE -or $loaded -ne $version) { throw 'Windows SDK version mismatch.' }
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: windows-x64
+          path: |
+            target/release/bundle/inno/*-windows-x64-setup.exe
+            target/release/bundle/sdk/*-windows-x64-sdk.zip
+          if-no-files-found: error
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
       - run: npm run build
-      - run: node scripts/build-service.mjs --debug
+      - run: cargo check -p vnt-remote -p vnt-host --features installed --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude vnt-remote --exclude vnt-host --locked
@@ -59,8 +101,39 @@ jobs:
         run: cargo test -p vnt-host --locked -- --test-threads=1
       - run: cargo test -p vnt-remote --lib --locked
 
+  linux:
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake libclang-dev protobuf-compiler dpkg-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libsecret-1-dev \
+            clang libva-dev libdrm-dev libegl-dev libgl-dev libffmpeg-nvenc-dev \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxtst-dev libx11-dev \
+            libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - run: bash scripts/package-linux.sh
+      - name: Exercise the packaged library and C++ example on X11
+        run: |
+          mkdir target/unpacked-sdk
+          tar -xf target/release/bundle/sdk/*-linux-x64-sdk.tar.gz --strip-components=1 -C target/unpacked-sdk
+          target/unpacked-sdk/bin/vnt_example --version
+          cmake -S target/unpacked-sdk -B target/sdk-tests -DVNT_TEST_X11=ON
+          cmake --build target/sdk-tests
+          ctest --test-dir target/sdk-tests --output-on-failure
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-x64
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/sdk/*.tar.gz
+
   macos:
-    runs-on: macos-15
+    if: github.event_name == 'pull_request' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
     steps:
@@ -72,7 +145,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: test "$(uname -m)" = arm64
+          targets: aarch64-apple-darwin
+      - name: Check the macOS build architecture
+        env:
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
+        run: |
+          if [[ "$MACOS_RUNNER" == macos-15-intel ]]; then
+            test "$(uname -m)" = x86_64
+            echo 'CARGO_BUILD_TARGET=aarch64-apple-darwin' >> "$GITHUB_ENV"
+          else
+            test "$(uname -m)" = arm64
+          fi
       - run: brew install nasm pkg-config
       - uses: actions/setup-python@v6
         with:
@@ -86,12 +169,34 @@ jobs:
       - run: npm run format:check
       - run: npm test
       - run: npm run build
+        if: runner.arch == 'ARM64'
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude vnt-remote --locked
+        if: runner.arch == 'ARM64'
       - run: cargo test -p vnt-remote --lib --locked
+        if: runner.arch == 'ARM64'
       - run: npm run build:macos-dmg
+      - run: python3 scripts/package-sdk.py
+      - name: Verify the unpacked Apple Silicon SDK
+        run: |
+          mkdir target/unpacked-sdk
+          tar -xf target/release/bundle/sdk/*-macos-arm64-sdk.tar.gz --strip-components=1 -C target/unpacked-sdk
+          for binary in target/unpacked-sdk/lib/*.dylib target/unpacked-sdk/bin/vnt_example; do
+            test "$(lipo -archs "$binary")" = arm64
+            codesign --verify --strict "$binary"
+          done
+          otool -L target/unpacked-sdk/bin/vnt_example | grep -F '@rpath/libvnt_remote.dylib'
+      - name: Load the SDK and verify its version on Apple Silicon
+        if: runner.arch == 'ARM64'
+        run: test "$(target/unpacked-sdk/bin/vnt_example --version)" = "$(node -p "require('./package.json').version")"
       - uses: actions/upload-artifact@v6
         with:
           name: macos-arm64-dmg
           path: target/release/bundle/dmg/*-macos-arm64.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: macos-arm64-sdk
+          path: target/release/bundle/sdk/*-macos-arm64-sdk.tar.gz
+          if-no-files-found: error

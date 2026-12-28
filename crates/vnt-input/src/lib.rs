@@ -46,8 +46,12 @@ pub use win::SendInputInjector;
 #[cfg(windows)]
 pub use windows::Win32::Graphics::Gdi::HMONITOR;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "linux")]
+pub use linux::{set1, LinuxInputInjector};
 #[cfg(target_os = "macos")]
 pub use macos::{mac_key, MacInputInjector};
 
@@ -58,11 +62,13 @@ pub fn paste_shortcut() -> InputResult<()> {
     let input = SendInputInjector::primary()?;
     #[cfg(target_os = "macos")]
     let input = MacInputInjector::for_display(0)?;
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let input = LinuxInputInjector::for_display("")?;
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         paste_with(&input, cfg!(target_os = "macos"))
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Err(InputError::Os("当前系统不支持粘贴".into()))
     }

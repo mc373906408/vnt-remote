@@ -48,7 +48,7 @@ struct DxCanvas {
             // Match source texel centers, including the luma half of a packed picture.
             VntFrameInfo source=f;
             if (pass==2) source.height=h;
-            painter->draw(view.Get(),&source,{0,0,f.width,h,f.width,h},0,pass);
+            painter->draw_offscreen(view.Get(),source,{0,0,f.width,h,f.width,h},pass);
         }
         return slot;
     }

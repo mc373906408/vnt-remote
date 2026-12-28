@@ -69,8 +69,8 @@ extern "C" void *vnt_decoder_create(const char *name, uint32_t width, uint32_t h
         ctx->get_format = select_format;
         if (hardware) {
             decoder->gpu = std::make_unique<PlatformDecoder>(device);
-            decoder->hardware_format = PlatformDecoder::format;
             check_av(decoder->gpu->create_hw(&ctx->hw_device_ctx));
+            decoder->hardware_format = decoder->gpu->format;
         }
         check_av(avcodec_open2(ctx, codec, nullptr));
         return decoder.release();

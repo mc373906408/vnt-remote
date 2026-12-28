@@ -28,6 +28,8 @@ use crate::bridge::{BridgeHandle, BridgeMsg};
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
     #[serde(default)]
+    pub view_only: bool,
+    #[serde(default)]
     pub encoder_mode: pb::EncoderMode,
     #[serde(default)]
     pub chroma_sampling: String,
@@ -189,6 +191,8 @@ pub struct ClientSessionInfo {
 
 struct SessionEnd {
     closed: AtomicBool,
+    local_close: AtomicBool,
+    control_available: Arc<AtomicBool>,
     cancel: CancellationToken,
     sink: Arc<dyn EventSink>,
     session_id: u32,
@@ -198,7 +202,13 @@ struct SessionEnd {
 impl SessionEnd {
     fn finish(&self, reason: &str) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            tracing::info!(session_id = self.session_id, reason, "远程控制会话结束");
+            self.control_available.store(false, Ordering::Release);
+            tracing::info!(
+                session_id = self.session_id,
+                local_close = self.local_close.load(Ordering::Acquire),
+                reason,
+                "远程控制会话结束"
+            );
             self.cancel.cancel();
             let _ = self.bridge_shutdown.send(true);
             self.sink.emit_json(
@@ -222,7 +232,7 @@ pub struct ClientHandle {
     disconnect_writer:
         Option<vnt_net::tcp::TcpWriter<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
     pub control_tx: mpsc::Sender<ControlMessage>,
-    control_available: Arc<AtomicBool>,
+    input_reset: Arc<tokio::sync::Notify>,
     sas_allowed: bool,
     paste_allowed: bool,
     paste_pending: Arc<
@@ -315,11 +325,11 @@ impl ClientHandle {
     }
 
     pub fn control_flag(&self) -> Arc<AtomicBool> {
-        self.control_available.clone()
+        self.end.control_available.clone()
     }
 
     pub fn control_available(&self) -> bool {
-        self.control_available.load(Ordering::Acquire)
+        self.end.control_available.load(Ordering::Acquire)
     }
 
     pub fn end(&self, reason: &str) {
@@ -327,8 +337,12 @@ impl ClientHandle {
     }
 
     pub fn failure_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let end = self.end.clone();
-        Arc::new(move || end.finish("键盘输入通道拥塞或已断开"))
+        let reset = self.input_reset.clone();
+        Arc::new(move || reset.notify_one())
+    }
+
+    pub fn request_input_reset(&self) {
+        self.input_reset.notify_one();
     }
 
     pub fn disconnect(self) {
@@ -338,6 +352,8 @@ impl ClientHandle {
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
+        self.end.local_close.store(true, Ordering::Release);
+        self.end.control_available.store(false, Ordering::Release);
         self.bridge.shutdown();
         let tasks = std::mem::take(&mut self.tasks);
         let clipboard = self.clipboard.take();
@@ -494,6 +510,13 @@ impl InputArg {
     }
 }
 
+fn path_probe_interval() -> tokio::time::Interval {
+    let mut probes = tokio::time::interval(Duration::from_millis(50));
+    // Replaying missed ticks after suspension queues two stale probes per tick.
+    probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    probes
+}
+
 /// 连接并建立会话，返回句柄与前端需要的会话信息。
 ///
 /// `clipboard` 是进程内剪贴板同步服务：本会话注册后，本机剪贴板变化
@@ -549,6 +572,7 @@ pub async fn connect_with(
     let system = vnt_proto::system::local() as i32;
     channel
         .send(&ControlMessage::Hello(pb::Hello {
+            view_only: params.view_only,
             encoder_mode: params.encoder_mode as i32,
             mouse_mode: i32::from(params.mouse_mode == "relative"),
             system,
@@ -607,12 +631,14 @@ pub async fn connect_with(
     let welcome = tokio::time::timeout(Duration::from_secs(30), channel.recv())
         .await
         .map_err(|_| "等待 Welcome 超时".to_string())?;
-    let welcome = match welcome {
+    let mut welcome = match welcome {
         Ok(Some(ControlMessage::Welcome(w))) => w,
         Ok(Some(ControlMessage::Denied(d))) => return Err(format!("被拒绝: {}", d.reason)),
         Ok(_) => return Err("连接被关闭".into()),
         Err(e) => return Err(format!("握手失败: {e}")),
     };
+    // Protocol 5 hosts predating the optional request ignore it. Enforce it locally too.
+    welcome.view_only |= params.view_only;
     if welcome.proto_ver != vnt_proto::PROTO_VER {
         return Err("协议版本不匹配".into());
     }
@@ -770,6 +796,8 @@ pub async fn connect_with(
         mpsc::channel::<crate::clipboard::InboundClipboard>(crate::clipboard::INBOUND_QUEUE);
     let end = Arc::new(SessionEnd {
         closed: AtomicBool::new(false),
+        local_close: AtomicBool::new(false),
+        control_available: control_available.clone(),
         cancel: CancellationToken::new(),
         sink: sink.clone(),
         session_id: welcome.session_id,
@@ -948,9 +976,18 @@ pub async fn connect_with(
                             _ = end.cancel.cancelled() => break,
                             result = tokio::time::timeout(Duration::from_secs(2), writer.send_owned(msg)) => result,
                         };
-                        if !matches!(result, Ok(Ok(()))) {
-                            end.finish("控制通道发送失败或超时");
-                            break;
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::warn!(session_id=end.session_id, code="CONTROL_WRITE_ERROR", %error, "控制通道写入失败");
+                                end.finish(&format!("控制通道发送失败: {error}"));
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!(session_id=end.session_id, code="CONTROL_WRITE_TIMEOUT", "写入控制通道超过 2 秒");
+                                end.finish("控制通道发送超时");
+                                break;
+                            }
                         }
                         if !input_sent && is_input {
                             input_sent = true;
@@ -973,8 +1010,12 @@ pub async fn connect_with(
             }
         }));
     }
+    let input_reset = Arc::new(tokio::sync::Notify::new());
     {
         let end = end.clone();
+        let reset = input_reset.clone();
+        let screens = screen_state.clone();
+        let view_only = welcome.view_only;
         let heartbeat_tx = control_tx.clone();
         let pending_ping = pending_ping.clone();
         let clock = clock.clone();
@@ -982,12 +1023,25 @@ pub async fn connect_with(
         tasks.push(tokio::spawn(async move {
             // Keep a 50 ms path sample for pacing/FEC feedback. QUIC's own RTT
             // remains authoritative; this probe captures application delay too.
-            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            let mut interval = path_probe_interval();
             loop {
                 tokio::select! {
                     biased;
                     _ = end.cancel.cancelled() => break,
+                    _ = reset.notified(), if !view_only => {
+                        // A hook cannot wait for capacity. Queue one ordered reset after
+                        // earlier key downs, without blocking the window or closing video.
+                        if !end.control_available.load(Ordering::Acquire) { continue; }
+                        if let Some(message) = screens::input(&screens, ControlMessage::ResetInput(Default::default()), None) {
+                            tracing::warn!(session_id=session, "本地输入队列异常，复位远端按键和鼠标");
+                            tokio::select! {
+                                _ = end.cancel.cancelled() => break,
+                                result = heartbeat_tx.send(message) => if result.is_err() { break; }
+                            }
+                        }
+                    }
                     _ = interval.tick() => {
+                        if heartbeat_tx.capacity() < 2 { continue; }
                         let probe = clock.lock().unwrap().request(session, vnt_proto::transport::now_us());
                         let _ = heartbeat_tx.try_send(ControlMessage::ClockSync(probe));
                         let ts = std::time::SystemTime::now()
@@ -998,10 +1052,7 @@ pub async fn connect_with(
                             if pending.len() == 8 { pending.pop_front(); }
                             pending.push_back((ts, tokio::time::Instant::now()));
                         }
-                        if heartbeat_tx.try_send(ControlMessage::Ping(pb::Ping { timestamp_ms: ts })).is_err() {
-                            end.finish("控制通道拥塞或已关闭");
-                            break;
-                        }
+                        let _ = heartbeat_tx.try_send(ControlMessage::Ping(pb::Ping { timestamp_ms: ts }));
                     }
                 }
             }
@@ -1155,7 +1206,8 @@ pub async fn connect_with(
                 };
                 let msg = match result {
                     Ok(Ok(Some(msg))) => msg,
-                    Ok(Ok(None)) => break "连接已断开".to_string(),
+                    Ok(Ok(None)) if end.local_close.load(Ordering::Acquire) => break "客户端主动断开".to_string(),
+                    Ok(Ok(None)) => break "控制通道关闭（EOF，未收到结束原因）".to_string(),
                     Ok(Err(e)) => break format!("连接错误: {e}"),
                     Err(_) => break "连接无响应（心跳超时）".to_string(),
                 };
@@ -1223,7 +1275,7 @@ pub async fn connect_with(
                                 })).await;
                             }
                             if state.available { media_generation.fetch_add(1, Ordering::AcqRel); }
-                            control_available.store(state.available, Ordering::Release);
+                            control_available.store(state.available && !end.local_close.load(Ordering::Acquire) && !end.closed.load(Ordering::Acquire), Ordering::Release);
                             clipboard.control_changed(clipboard_key, state.available);
                         }
                         if state.kind == 1 { clipboard.transport_changed(clipboard_key, state.available); }
@@ -1292,14 +1344,8 @@ pub async fn connect_with(
                         if let Some(tx)=paste_pending.lock().unwrap().remove(&result.request_id){let _=tx.send(result);}
                     }
                     ControlMessage::SessionEnd(se) => break se.reason,
-                    ControlMessage::Ping(p)
-                        if control_tx
-                            .try_send(ControlMessage::Pong(pb::Pong {
-                                timestamp_ms: p.timestamp_ms,
-                            }))
-                            .is_err() =>
-                    {
-                        break "控制通道拥塞".to_string()
+                    ControlMessage::Ping(p) => {
+                        let _ = control_tx.try_send(ControlMessage::Pong(pb::Pong { timestamp_ms: p.timestamp_ms }));
                     }
                     msg @ (ControlMessage::ClipboardImageReady(_) | ControlMessage::ClipboardImage(_) | ControlMessage::ClipboardImageChunk(_) | ControlMessage::ClipboardImageCancel(_) | ControlMessage::ClipboardText(_) | ControlMessage::ClipboardOffer(_)
                         | ControlMessage::ClipboardRequest(_) | ControlMessage::ClipboardReply(_)) => {
@@ -1323,7 +1369,7 @@ pub async fn connect_with(
             bridge,
             disconnect_writer,
             control_tx,
-            control_available,
+            input_reset,
             sas_allowed: welcome.host_edition == pb::HostEdition::Installed as i32
                 && !welcome.view_only,
             paste_allowed: info.clipboard_enabled
@@ -1455,6 +1501,20 @@ pub async fn send_input_events(
         send_input(tx, event).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn path_probes_skip_suspended_time_without_flooding_control() {
+    use futures_util::FutureExt;
+
+    let mut probes = path_probe_interval();
+    probes.tick().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    probes.tick().await;
+    assert!(probes.tick().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(probes.tick().now_or_never().is_some());
 }
 
 #[cfg(test)]

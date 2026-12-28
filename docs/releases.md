@@ -1,12 +1,12 @@
 # Release
 
-公开发布仓库和默认目标为 `vnt-dev/vnt-remote`。普通 push 不运行 Checks，PR 运行校验。推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包和 macOS arm64 DMG。
+公开发布仓库和默认目标为 `vnt-dev/vnt-remote`。PR 运行 Checks。推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包、macOS arm64 DMG、Ubuntu 24.04 x64 DEB 和三端 C SDK。
 
 ## 发布配置
 
 在运行工作流的 GitHub 仓库 Settings → Secrets and variables → Actions 中配置发布目标。
 
-- Secret `TAURI_SIGNING_PRIVATE_KEY` 保存 Tauri updater 私钥，Secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 保存其密码。公钥保存在 `src-tauri/tauri.conf.json` 的 updater 配置中。
+- Secret `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 沿用原有更新签名密钥和密码。工作流把它们传给 `tools/update-signer`，客户端使用 `desktop/updater.pub` 验签。
 - 可选 Variable `RELEASE_REPOSITORY` 指定发布仓库，默认 `vnt-dev/vnt-remote`。
 - 可选 Variable `ANDROID_RELEASE_REPOSITORY` 指定安卓发布仓库，默认 `vnt-dev/vnt-remote-app`。生成下载表格时查询与桌面端相同的版本标签，仅在对应 Release 已发布且包含 `arm64-v8a` 或 `x86_64` Release APK 时加入下载链接。找不到 Release、仍为草稿或没有 APK 时跳过安卓附件。查询遇到其他错误会让发布流程失败。
 - 从私有源码仓库发布到其他仓库时，配置 Secret `RELEASE_TOKEN`，授予目标仓库 Contents 读写权限。在公开仓库自身发布可使用 `GITHUB_TOKEN`。
@@ -14,15 +14,15 @@
 
 ## 发布步骤
 
-1. 将 `package.json`、`Cargo.toml` 的 workspace 版本和 `src-tauri/tauri.conf.json` 版本设置为同一个值，并同步 npm 与 Cargo 锁文件中的本项目版本。
+1. 将 `package.json` 和 `Cargo.toml` 的 workspace 版本设置为同一个值，并同步 npm 与 Cargo 锁文件中的本项目版本。
 2. 提交后创建并推送相同版本标签。手动运行 Release 时填写源码仓库中已有的版本标签。直接在源码仓库发布时，创建草稿前会用 `--verify-tag` 检查远端标签。
 3. 工作流验证版本后创建 Draft Release。SemVer 预发布版本会设置 prerelease 和 `latest=false`。Windows 作业上传 `*-windows-x64-setup.exe` 及其签名，macOS 作业上传 `*-macos-arm64.dmg` 和签名的 `*.app.tar.gz` 更新载荷。
-4. 两个平台上传成功后，工作流从 Windows 安装程序和 macOS `.app.tar.gz` 的签名生成 `latest.json`，再在 Release notes 末尾写入系统版本、架构、安装类型和下载链接。自动更新载荷及签名不进入下载表格。安卓同标签 Release 已发布并包含目标 APK 时也会加入链接。重跑会替换已有下载表格，并保留表格之外的说明。
+4. 三个平台上传成功后，工作流从 Windows 安装程序和 macOS `.app.tar.gz` 的签名生成 `latest.json`，再在 Release notes 末尾写入安装包与 SDK 的系统版本、架构、类型和下载链接。安卓同标签 Release 已发布并包含目标 APK 时也会加入链接。重跑会替换已有下载表格，并保留表格之外的说明。
 5. 检查产物和说明后，在 GitHub 发布草稿。稳定版成为最新发布版本，预发布版本不会取代稳定版本。
 
 ## 本地构建
 
-Windows x64 生成一个 Inno Setup 安装程序，普通启动显示安装向导，应用内更新通过同一文件静默升级。macOS Release 同时生成 DMG 安装包和 Tauri updater 所需的签名 `.app.tar.gz`。Release job 生成包含 Windows 与 macOS 签名和下载地址的 `latest.json`。Windows x64 本地构建使用 `npm run build:installed`，macOS arm64 使用 `npm run build:macos-dmg`。首次启动与授权步骤见 [macOS 文档](macos.md)。
+Windows x64 用 `npm run build:installed` 构建 Inno Setup 安装程序，交互安装与应用内静默升级使用同一文件。macOS arm64 用 `npm run build:macos-dmg` 构建 DMG 和更新归档。两个平台在 Release 构建后运行 `npm run package:sdk`。Ubuntu 24.04 x64 用 `bash scripts/package-linux.sh` 构建 DEB 和 SDK。SDK 打包时编译示例并核对实际加载的动态库版本。[macOS 授权](macos.md) · [SDK 集成](../sdk/README.md)
 
 ## 升级应用
 

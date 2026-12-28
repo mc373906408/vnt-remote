@@ -4,6 +4,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VNT_VIDEO_SDK");
     println!("cargo:rerun-if-changed=native");
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "linux" {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("native/linux.cpp")
+            .compile("vnt_linux_decoder");
+        for lib in ["avcodec", "avutil", "swscale"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+        return;
+    }
     if !matches!(target.as_str(), "windows" | "macos") {
         return;
     }
@@ -73,9 +84,26 @@ fn main() {
             sdk.join("bin").display()
         );
     }
-    // Cargo and tauri dev binaries need the same app-local DLLs as release ZIPs.
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Downstream test binaries do not inherit this crate's rpath. Cargo adds
+    // cc's OUT_DIR to dyld's fallback search path, but not the external SDK.
+    if target == "macos" {
+        for entry in std::fs::read_dir(sdk.join("lib")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some((lib, major)) = name.strip_suffix(".dylib").and_then(|s| s.split_once('.'))
+            else {
+                continue;
+            };
+            if matches!(lib, "libavcodec" | "libavutil") && major.parse::<u32>().is_ok() {
+                println!("cargo:rerun-if-changed={}", entry.path().display());
+                std::fs::copy(entry.path(), out_dir.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    // Developer builds load the same app-local DLLs as the installer.
     if target == "windows" {
-        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let profile = out_dir
             .ancestors()
             .find(|dir| dir.file_name().is_some_and(|name| name == "build"))

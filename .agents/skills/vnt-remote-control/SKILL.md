@@ -25,7 +25,7 @@ Resolve a requested target from `devices.list` and match its exact `id` or `conn
 
 ## Session workflow
 
-Open view-only unless the user explicitly requests keyboard or mouse control. If
+Open with `viewOnly:true` unless the user explicitly requests keyboard or mouse control. If
 `sessions.list` already shows the requested connected viewer, call
 `session.requestControl` with `confirm:true` instead of opening another session;
 it reuses the existing media window and only issues an input lease. Keep
@@ -36,7 +36,7 @@ history can still retain input; do not use this pattern for passwords or lease
 tokens.
 
 ```sh
-printf '%s' '{"transport":"vnt","serverConfigId":"<profileId>","serverNodeId":"<device.id>","serverNetworkCode":"<networkCode>","host":"<connectionId>","port":29875,"password":"","clipboardEnabled":false,"audioEnabled":false}' |
+printf '%s' '{"transport":"vnt","serverConfigId":"<profileId>","serverNodeId":"<device.id>","serverNetworkCode":"<networkCode>","host":"<connectionId>","port":29875,"password":"","viewOnly":true,"clipboardEnabled":false,"audioEnabled":false}' |
   node "${CODEX_HOME:-$HOME/.codex}/skills/vnt-remote-control/scripts/vnt-agent.mjs" session.open -
 ```
 

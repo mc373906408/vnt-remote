@@ -8,13 +8,21 @@ Windows 应用内更新和 macOS 应用更新都需要客户端可验证的签�
 
 ## Decision
 
-Windows 发布只构建一个 `*-windows-x64-setup.exe`。Tauri updater 传入 `/UPDATE` 和 `/R`，另用 `windows.installerArgs` 传入 Inno Setup 识别的 `/SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
+Windows 发布只构建一个 `*-windows-x64-setup.exe`。[桌面更新模块](../../../../desktop/src/updates.rs) 校验版本、平台和签名，传入 `/UPDATE /R /SP- /SILENT /SUPPRESSMSGBOXES /NORESTART`。安装程序通过管理员 manifest 请求提权，显示进度，成功后重启应用。普通启动显示安装向导。发布流程为同一个安装包签名，通用 Windows updater 清单指向这个安装包。
 
 Windows 安装版按用户偏好 `vnt.automaticUpdates` 决定是否在空闲时更新，默认关闭。主窗口初始化或用户打开开关时启动一次，随后每六小时检查稳定版。主控端正在连接、已有主控窗口、被控会话活跃或服务状态异常时，等待一分钟再检查。检查或下载失败后等三十分钟。验签成功后再检查一次，交给 Windows 服务准备升级后复核会话和开关。此时发现会话或用户关闭开关，就撤销交接并保留本次已验签的下载。启动安装失败可手动重试，避免每分钟弹出管理员确认。
 
 macOS Release 同时发布用户下载的 DMG 和 updater 使用的 `*-macos-arm64.app.tar.gz`。归档包含完成运行库暂存和代码签名的 `.app`，Tauri updater 私钥为归档签名，清单平台标识为 `darwin-aarch64`。设置页在 Windows 安装版和 macOS 中都提供检查、下载与安装流程，Mac 安装步骤替换当前应用包。
 
-Release job 等 Windows 与 macOS 载荷都上传后，用两个签名生成 `latest.json`。下载表只列 Windows setup、macOS DMG 和 Android APK，updater 载荷与签名不作为安装类型展示。
+Release job 等三个桌面平台的载荷都上传后，用 Windows 和 macOS 的签名生成 `latest.json`。下载表列 Windows setup、macOS DMG、Ubuntu DEB、三端 SDK 和可用的 Android APK。Linux 通过系统包管理器更新。
+
+客户端切换到原生界面的约束见 [CPUI 桌面与 GPUI 窗口](../architecture/2026-12-27-native-desktop.md)。
+
+### 0.3.0 的 Mac 归档签名
+
+Windows 和 Ubuntu 由 [Release 工作流](https://github.com/vnt-dev/vnt-remote/actions/runs/52287773901)构建。Apple M2 从同一标签 `v0.3.0` 的源码归档构建 DMG、应用更新归档和 SDK。分开构建时，文件名和版本号相同也可能来自不同的提交。
+
+[一次性签名任务](https://github.com/vnt-dev/vnt-remote/actions/runs/52291082477)只接受草稿 `500728277`。任务核对标签对象 `fd1edd5`、源码提交 `de83376` 和八份已上传文件的 SHA-256，再使用该提交的签名工具处理 Mac 归档。签名凭据只传给签名步骤。清单与下载表由标签中的脚本生成。重新构建任一文件都需要重新核对摘要。
 
 ## 关联笔记审计
 
@@ -33,6 +41,7 @@ Release job 等 Windows 与 macOS 载荷都上传后，用两个签名生成 `la
 
 ## Alternatives considered
 
+- 在托管 Mac 上重跑能让打包和签名在同一台机器完成。[标签发布](https://github.com/vnt-dev/vnt-remote/actions/runs/52280961047)两次申请 macOS 15，手动发布申请 macOS 26，三次均因容量不足在分配运行器前取消。实机构建可以完成交付，代价是要另外核对源码、镜像和签名载荷。
 - 单靠 Tauri 的 passive 模式可以省去额外参数。插件 2.14 给 exe 传入的 `/P` 属于 NSIS 参数，Inno Setup 仍会打开交互向导。使用 Inno 的 `/SILENT` 让用户看到安装进度，`/NORESTART` 防止系统在更新后自动重启。
 - 只在开始下载前检查空闲状态能减少服务调用。下载和验签期间用户可能建立远控会话，因此在启动安装程序前复核。已经启动的安装由 Windows 接管。
 - 两个平台都只提供 DMG 或 setup 并让用户手动替换，可以取消签名 updater 载荷；这会移除已有应用内更新能力，因此保留签名更新。
@@ -49,4 +58,16 @@ Windows 只有一个安装程序文件，手动安装和应用内更新共用同
 
 ## Verification
 
-updater manifest 单元测试覆盖 Windows setup 和 macOS app archive 两个平台、标签与仓库校验以及签名必填。应用更新单测覆盖 Windows 安装版、macOS app bundle、下载进度、签名失败和安装 handoff。Inno Setup 使用同一个脚本编译单一 setup 文件，实际编译需由 Windows Checks 执行。macOS 发布构建在配置 Tauri signing secrets 时生成并签名 `.app.tar.gz`，本机无发布私钥时只验证 DMG 打包。
+[发布提交的 Windows 安装验证](https://github.com/mc373906408/vnt-remote/actions/runs/52281285287/job/161681953202)覆盖 0.2.1 自动启动服务的运行中升级和手动启动服务的停机重装。两次都核对了 16 个二进制文件、配置、设备标识和共享开关。兼容性检查用当前公钥验证 0.2.0 与 0.2.1 的 Windows 和 Mac 更新载荷，四份原件均通过，每份改变一个字节后均被拒绝。
+
+Apple M2 核对源码归档的哈希后在独立目录构建。挂载 DMG 后的应用与 `.app.tar.gz` 解出的应用逐文件一致，`codesign --verify --deep --strict` 通过。主程序与动态库均为 arm64，最低系统版本为 14.0。SDK 的 CMake 示例重建后报告 0.3.0，25 个 ABI 函数均可解析，三轮引擎创建、查询和销毁通过。
+
+从 [0.3.0 发布页](https://github.com/vnt-dev/vnt-remote/releases/tag/v0.3.0)匿名下载全部十个附件，逐字节比对构建文件并核对 GitHub 公布的 SHA-256。发布时，客户端的 `releases/latest/download/latest.json` 与该标签的清单一致。用两份独立签名和清单中的发布时间可重建相同清单。按客户端逻辑从 0.2.1 选择更新，Windows 安装程序和 Mac 归档的地址、Minisign 签名、受信任文件名和版本均通过校验。各改动一个字节后，两个载荷均被拒绝。
+
+手动运行 Checks 时按平台选择验收环境。Windows 使用干净的托管运行器执行 [原位升级测试](../../../../scripts/test-windows-upgrade.ps1)。0.3.0 的基线为 0.2.1 发布安装器，按发布附件的 SHA-256 校验后安装并启动服务。覆盖安装后核对新服务进程、启动方式、安装目录和每个二进制文件。停服并改为手动启动后再装一次。两次都检查配置、设备标识和被控开关的文件哈希。运行器的无交互测试覆盖服务，桌面登录后的设备列表和连接行为需单独验收。
+
+Windows [Checks 52162105801](https://github.com/mc373906408/vnt-remote/actions/runs/52162105801/job/161297211555) 在提交 `8acc7fc` 上完成运行中升级及停机重装，两次均核对配置、设备标识、共享开关和 16 个二进制文件。随后 Clippy 拒绝旧设置导入用的固定长度分组。UTF-16 解析现在把完整的双字节组和残余字节分开，遇到截断仍报错。
+
+Windows 手动检查归档通过升级验证的安装器和 SDK。SDK 解包后用包内 C++ 示例加载 DLL 并核对版本。macOS 检查将 DMG 与 SDK 分开归档，解包后检查架构、签名和示例链接路径，Apple Silicon 运行器另行加载动态库并核对版本。
+
+updater manifest 单元测试覆盖 Windows setup 和 macOS app archive 两个平台、标签与仓库校验以及签名必填。桌面单测检查稳定版本选择和平台匹配。Inno Setup 使用同一个脚本编译单一 setup 文件。用旧版安装验证签名交接、服务状态和重启。macOS 发布构建在配置签名凭据时生成并签名 `.app.tar.gz`。

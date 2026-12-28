@@ -105,11 +105,15 @@ pub fn secure_log_directory() -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&folder)?;
     // Users may read diagnostics; only administrators and SYSTEM may write them.
     set_acl(&folder, true)?;
-    for name in ["vnt-remote.log", "vnt-installer.log"] {
-        for suffix in ["", ".1", ".2"] {
-            let path = folder.join(format!("{name}{suffix}"));
+    let _guard = crate::logging::directory_lock(&folder)?;
+    for entry in std::fs::read_dir(&folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == crate::logging::LOCK || crate::logging::managed_name(&name) {
+            let path = entry.path();
             reject_link(&path)?;
-            if path.exists() {
+            if path.is_file() {
                 set_acl(&path, true)?;
             }
         }
@@ -125,6 +129,19 @@ struct Stored {
     server_secrets: Vec<u8>,
 }
 fn crypt(bytes: &[u8], protect: bool) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, protect, CRYPTPROTECT_LOCAL_MACHINE)
+}
+
+/// Saved destinations belong to the interactive user, independently of the service.
+pub fn protect_user(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, true, 0)
+}
+
+pub fn unprotect_user(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    crypt_with_scope(bytes, false, 0)
+}
+
+fn crypt_with_scope(bytes: &[u8], protect: bool, scope: u32) -> anyhow::Result<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB {
             cbData: bytes.len() as u32,
@@ -138,7 +155,7 @@ fn crypt(bytes: &[u8], protect: bool) -> anyhow::Result<Vec<u8>> {
                 None,
                 None,
                 None,
-                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                scope | CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out,
             )?;
         } else {

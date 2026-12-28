@@ -528,6 +528,11 @@ struct Link {
     cancel: CancellationToken,
     generation: u64,
 }
+
+fn ends_session(msg: &Msg) -> bool {
+    matches!(msg, Msg::SessionEnd(_) | Msg::Denied(_))
+}
+
 struct Supervisor {
     server: Option<(SessionListener, IpAddr)>,
     address: Option<Dialer>,
@@ -675,7 +680,11 @@ impl Supervisor {
                             tokio::select! { _=stop.cancelled()=>return, result=application.send(delivery)=>if result.is_err() {return;} }
                         }
                     }
-                    _ => break,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!("code=STREAM_READ_ERROR lane={kind} generation={generation} kind={:?} os_code={:?} {error}", error.kind(), error.raw_os_error());
+                        break;
+                    }
                 }
             }
             let _ = events.send(Event::Down { kind, generation }).await;
@@ -686,7 +695,18 @@ impl Supervisor {
             loop {
                 let msg = tokio::select! { _=stop.cancelled()=>return, msg=rx.recv()=>match msg { Some(m)=>m, None=>return } };
                 let result = tokio::select! { _=stop.cancelled()=>return, result=tokio::time::timeout(Duration::from_secs(5), writer.send(&msg))=>result };
-                if !matches!(result, Ok(Ok(()))) { break; }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        log::warn!("code=STREAM_WRITE_ERROR lane={kind} generation={generation} kind={:?} os_code={:?} {error}", error.kind(), error.raw_os_error());
+                        break;
+                    }
+                    Err(_) => {
+                        log::warn!("code=STREAM_WRITE_TIMEOUT lane={kind} generation={generation}");
+                        break;
+                    }
+                }
+                if ends_session(&msg) { return; }
             }
             let _ = events.send(Event::Down { kind, generation }).await;
         });
@@ -723,6 +743,11 @@ impl Supervisor {
         let Some(link) = self.links[kind].take() else {
             return Ok(());
         };
+        log::info!(
+            "code=LANE_DOWN session_id={} lane={kind} generation={}，等待独立恢复",
+            self.id,
+            link.generation
+        );
         link.cancel.cancel();
         self.lost[kind].get_or_insert(Instant::now());
         self.next_retry[kind] = Instant::now();
@@ -793,12 +818,16 @@ impl Supervisor {
         }
     }
     fn replay(&mut self, kind: usize) -> io::Result<()> {
-        let keys: &[u8] = if kind == CONTROL {
-            &[1, 4, 5]
-        } else if kind == MEDIA {
-            &[2, 3]
-        } else {
-            &[4]
+        let keys: &[u8] = match kind {
+            CONTROL => &[1, 4, 5],
+            MEDIA => &[2, 3],
+            // Only offers and image headers depend on the file stream. Text
+            // already delivered on the control stream must not be written again.
+            FILES => match self.snapshots.get(&4) {
+                Some(Msg::ClipboardOffer(_) | Msg::ClipboardImage(_)) => &[4],
+                _ => return Ok(()),
+            },
+            _ => return Err(error("invalid replay channel")),
         };
         for key in keys {
             if let Some(msg) = self.snapshots.get(key).cloned() {
@@ -988,15 +1017,29 @@ impl Supervisor {
                 self.pending[FILES] = None;
             }
         }
-        let ending = matches!(msg, Msg::SessionEnd(_) | Msg::Denied(_));
-        match self.links[kind].as_ref().unwrap().tx.try_send(msg) {
+        let tx = &self.links[kind].as_ref().unwrap().tx;
+        if ends_session(&msg) {
+            log::info!(
+                "code=LOCAL_END session_id={}，本端发送会话结束消息",
+                self.id
+            );
+            // Keep the writer alive through the final write, including queue
+            // backpressure. A stalled peer still has the normal write deadline.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                if tx.send(msg).await.is_ok() {
+                    tx.closed().await;
+                    // A QUIC write only queues bytes. Keep the endpoint alive
+                    // for the existing drain interval after the writer finishes.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            return Ok(false);
+        }
+        match tx.try_send(msg) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(msg)) => self.pending[kind] = Some(msg),
             Err(mpsc::error::TrySendError::Closed(_)) => self.down(kind)?,
-        }
-        if ending {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return Ok(false);
         }
         Ok(true)
     }
@@ -1014,6 +1057,9 @@ impl Supervisor {
         }
         if kind == CONTROL {
             self.last_control_rx = Instant::now();
+        }
+        if ends_session(&msg) {
+            log::info!("code=PEER_END session_id={}，收到对端会话结束消息", self.id);
         }
         if self.lost[CONTROL].is_some() && (matches!(&msg, Msg::InputEvent(_)) || is_paste(&msg)) {
             return Ok(());
@@ -1479,7 +1525,7 @@ impl Supervisor {
                         // Preserve that reply instead of letting the biased
                         // closed branch discard it and start peer recovery.
                         while let Ok(message) = control.try_recv() {
-                            if matches!(&message, Msg::Denied(_) | Msg::SessionEnd(_)) {
+                            if ends_session(&message) {
                                 self.outgoing(message, CONTROL).await?;
                                 break;
                             }
@@ -1531,6 +1577,11 @@ impl Supervisor {
             }
         }.await;
         if let Err(e) = result {
+            log::warn!(
+                "code=TRANSPORT_END session_id={} kind={:?} {e}",
+                self.id,
+                e.kind()
+            );
             let _ = self.deliver(Msg::SessionEnd(pb::SessionEnd {
                 reason: e.to_string(),
             }));

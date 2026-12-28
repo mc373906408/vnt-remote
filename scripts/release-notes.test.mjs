@@ -19,6 +19,10 @@ const desktop = {
     { name: 'vnt-remote-0.1.0-windows-x64-update.exe' },
     { name: 'VNT-windows-x64-portable.zip' },
     { name: 'vnt-remote-0.1.0-macos-arm64.dmg' },
+    { name: 'vnt-remote-0.1.0-linux-x64.deb' },
+    { name: 'vnt-remote-0.1.0-linux-x64-sdk.tar.gz' },
+    { name: 'vnt-remote-0.1.0-macos-arm64-sdk.tar.gz' },
+    { name: 'vnt-remote-0.1.0-windows-x64-sdk.zip' },
     { name: 'vnt-remote-0.1.0-macos-arm64.app.tar.gz' },
     { name: 'vnt-remote-0.1.0-macos-arm64.app.tar.gz.sig' },
     { name: 'latest.json' },
@@ -53,6 +57,14 @@ describe('release download table', () => {
     expect(body).not.toContain('windows-x64-update.exe');
     expect(body).toContain('| macOS 14+ | Apple Silicon (arm64) | DMG 安装版 |');
     expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-macos-arm64.dmg');
+    for (const suffix of [
+      'linux-x64.deb',
+      'linux-x64-sdk.tar.gz',
+      'windows-x64-sdk.zip',
+      'macos-arm64-sdk.tar.gz',
+    ]) {
+      expect(body).toContain(desktopBase + 'vnt-remote-0.1.0-' + suffix);
+    }
     expect(body).not.toContain('portable');
     expect(body).not.toContain('.sig');
     expect(body).not.toContain('app.tar.gz');
