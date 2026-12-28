@@ -18,6 +18,12 @@ Release job 等三个桌面平台的载荷都上传后，用 Windows 和 macOS �
 
 客户端切换到原生界面的约束见 [CPUI 桌面与 GPUI 窗口](../architecture/2026-12-27-native-desktop.md)。
 
+### 0.3.0 的 Mac 归档签名
+
+Windows 和 Ubuntu 由 [Release 工作流](https://github.com/vnt-dev/vnt-remote/actions/runs/52287773901)构建。Apple M2 从同一标签 `v0.3.0` 的源码归档构建 DMG、应用更新归档和 SDK。分开构建时，文件名和版本号相同也可能来自不同的提交。
+
+[一次性签名任务](https://github.com/vnt-dev/vnt-remote/actions/runs/52291082477)只接受草稿 `500728277`。任务核对标签对象 `fd1edd5`、源码提交 `de83376` 和八份已上传文件的 SHA-256，再使用该提交的签名工具处理 Mac 归档。签名凭据只传给签名步骤。清单与下载表由标签中的脚本生成。重新构建任一文件都需要重新核对摘要。
+
 ## 关联笔记审计
 
 - [Release 仅发布安装包和 DMG](2026-12-22-release-installers-only.md)：部分取代。本篇保留安装包和 DMG 作为用户下载项，恢复应用内更新所需的签名元数据和 macOS 归档。
@@ -35,6 +41,7 @@ Release job 等三个桌面平台的载荷都上传后，用 Windows 和 macOS �
 
 ## Alternatives considered
 
+- 在托管 Mac 上重跑能让打包和签名在同一台机器完成。[标签发布](https://github.com/vnt-dev/vnt-remote/actions/runs/52280961047)两次申请 macOS 15，手动发布申请 macOS 26，三次均因容量不足在分配运行器前取消。实机构建可以完成交付，代价是要另外核对源码、镜像和签名载荷。
 - 单靠 Tauri 的 passive 模式可以省去额外参数。插件 2.14 给 exe 传入的 `/P` 属于 NSIS 参数，Inno Setup 仍会打开交互向导。使用 Inno 的 `/SILENT` 让用户看到安装进度，`/NORESTART` 防止系统在更新后自动重启。
 - 只在开始下载前检查空闲状态能减少服务调用。下载和验签期间用户可能建立远控会话，因此在启动安装程序前复核。已经启动的安装由 Windows 接管。
 - 两个平台都只提供 DMG 或 setup 并让用户手动替换，可以取消签名 updater 载荷；这会移除已有应用内更新能力，因此保留签名更新。
@@ -51,9 +58,11 @@ Windows 只有一个安装程序文件，手动安装和应用内更新共用同
 
 ## Verification
 
-[Windows 0.3.0 安装验证](https://github.com/mc373906408/vnt-remote/actions/runs/52254054793/job/161591857833)覆盖 0.2.1 自动启动服务的运行中升级和手动启动服务的停机重装。两次都核对了 16 个二进制文件、配置、设备标识和共享开关。兼容性检查用当前公钥验证 0.2.0 与 0.2.1 的 Windows 和 Mac 更新载荷，四份原件均通过，每份改变一个字节后均被拒绝。
+[发布提交的 Windows 安装验证](https://github.com/mc373906408/vnt-remote/actions/runs/52281285287/job/161681953202)覆盖 0.2.1 自动启动服务的运行中升级和手动启动服务的停机重装。两次都核对了 16 个二进制文件、配置、设备标识和共享开关。兼容性检查用当前公钥验证 0.2.0 与 0.2.1 的 Windows 和 Mac 更新载荷，四份原件均通过，每份改变一个字节后均被拒绝。
 
-Apple M2 上用打包脚本的归档参数生成 0.3.0 的 `.app.tar.gz`，解压后逐文件对比应用包、核对 arm64 和版本，执行 `codesign --verify --deep --strict`。应用代码签名覆盖包内文件，更新器另行验证整个压缩归档的 Minisign 签名和受信任的文件名、版本。
+Apple M2 核对源码归档的哈希后在独立目录构建。挂载 DMG 后的应用与 `.app.tar.gz` 解出的应用逐文件一致，`codesign --verify --deep --strict` 通过。主程序与动态库均为 arm64，最低系统版本为 14.0。SDK 的 CMake 示例重建后报告 0.3.0，25 个 ABI 函数均可解析，三轮引擎创建、查询和销毁通过。
+
+从 [0.3.0 发布页](https://github.com/vnt-dev/vnt-remote/releases/tag/v0.3.0)匿名下载全部十个附件，逐字节比对构建文件并核对 GitHub 公布的 SHA-256。发布时，客户端的 `releases/latest/download/latest.json` 与该标签的清单一致。用两份独立签名和清单中的发布时间可重建相同清单。按客户端逻辑从 0.2.1 选择更新，Windows 安装程序和 Mac 归档的地址、Minisign 签名、受信任文件名和版本均通过校验。各改动一个字节后，两个载荷均被拒绝。
 
 手动运行 Checks 时按平台选择验收环境。Windows 使用干净的托管运行器执行 [原位升级测试](../../../../scripts/test-windows-upgrade.ps1)。0.3.0 的基线为 0.2.1 发布安装器，按发布附件的 SHA-256 校验后安装并启动服务。覆盖安装后核对新服务进程、启动方式、安装目录和每个二进制文件。停服并改为手动启动后再装一次。两次都检查配置、设备标识和被控开关的文件哈希。运行器的无交互测试覆盖服务，桌面登录后的设备列表和连接行为需单独验收。
 
