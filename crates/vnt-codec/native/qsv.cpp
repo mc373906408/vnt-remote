@@ -292,7 +292,8 @@ struct Qsv:Backend {
             throw std::runtime_error("QSV returned an invalid bitstream range");
         const auto *data = stream.Data + stream.DataOffset;
         size_t length = stream.DataLength;
-        if (params.mfx.CodecId == MFX_CODEC_AVC && params.mfx.RateControlMethod == MFX_RATECONTROL_CBR
+        const bool annex_b_codec = params.mfx.CodecId == MFX_CODEC_AVC || params.mfx.CodecId == MFX_CODEC_HEVC;
+        if (annex_b_codec && params.mfx.RateControlMethod == MFX_RATECONTROL_CBR
             && length >= 6 && data[0] == 0 && data[1] == 0
             && (data[2] == 1 || (data[2] == 0 && data[3] == 1))) {
             // QSV pads small Annex B access units up to the CBR budget. Only
