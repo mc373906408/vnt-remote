@@ -84,9 +84,26 @@ fn main() {
             sdk.join("bin").display()
         );
     }
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Downstream test binaries do not inherit this crate's rpath. Cargo adds
+    // cc's OUT_DIR to dyld's fallback search path, but not the external SDK.
+    if target == "macos" {
+        for entry in std::fs::read_dir(sdk.join("lib")).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some((lib, major)) = name.strip_suffix(".dylib").and_then(|s| s.split_once('.'))
+            else {
+                continue;
+            };
+            if matches!(lib, "libavcodec" | "libavutil") && major.parse::<u32>().is_ok() {
+                println!("cargo:rerun-if-changed={}", entry.path().display());
+                std::fs::copy(entry.path(), out_dir.join(entry.file_name())).unwrap();
+            }
+        }
+    }
     // Developer builds load the same app-local DLLs as the installer.
     if target == "windows" {
-        let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
         let profile = out_dir
             .ancestors()
             .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
