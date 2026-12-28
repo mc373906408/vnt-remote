@@ -16,6 +16,8 @@ ABI 1 的结构和返回码以 [C 头文件](../../../../sdk/include/vnt_remote.
 
 SDK 回读线程从本会话的空闲列表取出一块主存。Windows 和 macOS 的直接 YUV 下载、需要重排的公开平面和各平台的 BGRA 输出都可复用这块内存。打包的硬件纹理另有临时下载区，解包期间源和目标独立。每次成功交付生成新编号。只有按原会话释放该编号后，内存才能回到空闲列表。工作线程和宿主分别持有互斥的槽，合计最多三槽。
 
+macOS 对外的 `vnt_input` 接受会话和事件数组，内部 `vnt_macos_input` 接受显示器、类型、两项数值和按键状态。两个 C 符号同名时，Apple 链接器在 Release 构建中报告重复定义，生成的动态库仍可能通过版本测试。跨平台测试同时检查被控桌面实际收到的键鼠事件。Mac 的 `monitorIndex` 是 CoreGraphics 显示器 ID，省略时选择主屏，显式 ID 失效时返回错误。屏幕录制与键鼠授权属于加载 SDK 的宿主应用。
+
 VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和像素准备耗时。统计区间用快照差值，单次取帧后读取 lastCaptureStartUs 可去重。窗口提交单独进入 renderer 的流水线统计。[示例与测量口径](../../../../sdk/README.md)
 
 ## 关联笔记审计
@@ -28,9 +30,13 @@ VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和�
 
 ## Testing
 
+Apple M2 解压 macOS arm64 SDK，分别运行包内示例和 CMake 重建的示例。通过 QUIC 连接 Ubuntu 24.04 的 1280×720 测试桌面，NVENC 与 VideoToolbox 交付双平面 NV12 和按需转换的单平面 BGRA，两轮结束时持有数均为零。主显示器 ID 为 5。通过公开 C 接口发送归一化位置 (0.25, 0.25)、左键和左 Shift，X11 在 (320, 180) 收到按下、释放及键码 50 的一对事件。记录在本机 `target/verify030-resume/mac-linux-xevents.txt`。
+
 [C++ 示例](../../../../sdk/example.cpp)在首帧直接按有符号步长读取各平面，对比同一租约的紧密副本。只检查副本长度会漏过色度行偏移或行尾填充错误。NV12 和 P010 的 UV 平面交错，I420 的 U、V 分离，奇数尺寸的色度宽高分别向上取整。Ubuntu 24.04 用 5×3 的六种格式分别检查带填充的正、负步长，修改每组副本最后一个可见字节，12 组都能识别差异。示例在校验或复制出错时也要释放帧，避免后续断开返回忙。
 
 从 [Checks 52177268932](https://github.com/mc373906408/vnt-remote/actions/runs/52177268932) 解压两端 SDK。Windows 主控通过 QUIC 收到 Linux 的 1280×720 NV12，X11 测试窗口收到 (320, 180) 处的移动、按下、释放和键码 38 的按下与释放。反向连接收到 Windows 的 1920×1080 I420，测试窗口在 (360, 230) 收到按下、释放和左 Shift 的完整按键，位置误差 0 像素。双方交还帧后持有数都是零。Windows 0.2.0 被控与上述 Ubuntu SDK 另测 H.264 和 HEVC，反向 D3D11VA 收到 149 张独立画面。记录在本机 `target/verify030-resume/ci521772-input.json`、`ci521772-020-host.json` 与 `ci521772-020-view/result.json`。
+
+以发布标签 `v0.2.1` 构建 Windows 被控和原生远控窗口探针，与 Ubuntu 0.3.0 SDK 双向协商 QUIC。0.2.1 被控发送 3840×2160，Linux 分别读取 113 张 H.264 I420 和 18 张由 HEVC 转换的 BGRA，结束时均无租约。反向由 0.2.1 主控在 D3D11VA 窗口提交 150 张 1280×720 H.264 独立画面，渲染错误为零。这组测试覆盖画面互通。记录在本机 `target/verify030-resume/updated-plan-021-host.json` 与 `updated-plan-021-view/result.json`。
 
 Windows UHD 630（驱动 31.0.101.2140）的探针通过 HEVC Main10，强制 4:4:4 硬解未通过。用解压后的 0.3.0 SDK 请求 HEVC、HDR 与 4:4:4，允许硬解时协商到 HDR 4:2:0，D3D11VA 回读 1920×1080 P010，每帧 6220800 字节。关闭硬解时协商到 SDR 4:2:0，FFmpeg 输出 I420，每帧 3110400 字节。两轮结束均无未释放帧，见本地 `target/verify030-resume/windows-format-fallback.json`。
 

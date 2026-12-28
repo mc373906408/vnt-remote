@@ -44,7 +44,7 @@ unsafe extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> isize;
-    fn vnt_input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> bool;
+    fn vnt_macos_input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> bool;
     fn vnt_encoder_open(
         hevc: bool,
         full_chroma: bool,
@@ -338,7 +338,7 @@ impl Drop for Stream {
     }
 }
 pub fn input(display: u32, kind: i32, a: f64, b: f64, down: bool) -> Result<(), String> {
-    if unsafe { vnt_input(display, kind, a, b, down) } {
+    if unsafe { vnt_macos_input(display, kind, a, b, down) } {
         Ok(())
     } else {
         Err("无法注入输入，请检查辅助功能权限和显示器状态".into())
@@ -673,6 +673,12 @@ mod tests {
         let permissions = query(1).unwrap();
         assert!(permissions["screenRecording"].is_boolean());
         assert!(permissions["accessibility"].is_boolean());
+        assert!(permissions["accessibilityLimited"].is_boolean());
+        assert!(permissions["accessibilityScopes"].is_boolean());
+        if permissions["accessibilityLimited"] == true {
+            assert_eq!(permissions["accessibility"], false);
+            assert_eq!(permissions["accessibilityScopes"], true);
+        }
         for monitor in query(0).unwrap().as_array().unwrap() {
             assert!(monitor["primary"].is_boolean());
             assert!(monitor["width"].as_u64().unwrap() > 0);

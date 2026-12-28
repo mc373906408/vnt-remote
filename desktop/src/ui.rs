@@ -41,6 +41,8 @@ struct Desktop {
     page: u8,
     message: String,
     pending: bool,
+    #[cfg(target_os = "macos")]
+    permission_check: crate::platform::PermissionCheck,
     store: preferences::Store,
     prefs: Preferences,
     writable: bool,
@@ -92,6 +94,10 @@ pub(super) fn run(
     };
     let mut cfg = app.state.config.lock().unwrap().clone();
     cfg.password.clear();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::platform::platform_info() {
+        tracing::warn!(%error, "读取 macOS 权限失败");
+    }
     let refresh = std::sync::Arc::new(tokio::sync::Notify::new());
     let poll = refresh.clone();
     let worker = app.clone();
@@ -123,6 +129,8 @@ pub(super) fn run(
             page: 0,
             message,
             pending: false,
+            #[cfg(target_os = "macos")]
+            permission_check: Default::default(),
             store,
             prefs,
             writable,
@@ -258,6 +266,15 @@ impl App for Desktop {
         }
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(target_os = "macos")]
+        if let Some(permission) = self
+            .permission_check
+            .on_focus(ui.window_focused(), self.pending)
+        {
+            self.message = permission
+                .check_after_return()
+                .unwrap_or_else(|error| error);
+        }
         ui.set_appearance(match self.prefs.theme.as_str() {
             "light" => cpui::Appearance::Light,
             "dark" => cpui::Appearance::Dark,
@@ -520,6 +537,78 @@ impl Desktop {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_permissions(&mut self, ui: &mut Ui<'_>) {
+        use crate::platform::{self, Permission, PermissionCheck};
+
+        let snapshot = platform::platform_info();
+        let info = snapshot.as_ref().ok();
+        let scoped = info.is_some_and(|info| info.accessibility_scopes);
+        let needs_control = info.is_none_or(|info| !info.accessibility);
+        for (permission, label, purpose) in [
+            (
+                Permission::ScreenRecording,
+                "屏幕录制",
+                "共享屏幕和系统声音",
+            ),
+            (
+                Permission::Accessibility,
+                "辅助功能",
+                if scoped {
+                    "系统与 App 保护覆盖"
+                } else {
+                    "允许远端操作键盘和鼠标"
+                },
+            ),
+        ] {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.text(label);
+                ui.text(permission.status(info));
+                ui.text(purpose).muted();
+                ui.spacer();
+                if let Some(action) = permission.request_label(info) {
+                    if ui.button(action).disabled(self.pending).clicked() {
+                        self.permission_check = PermissionCheck::Requested(permission);
+                        self.run_action("正在请求系统授权…", permission.request());
+                    }
+                }
+                if ui.button("打开系统设置").ghost().clicked() {
+                    match permission.open_settings() {
+                        Ok(()) => {
+                            self.permission_check = PermissionCheck::Requested(permission);
+                            self.message.clear();
+                        }
+                        Err(error) => self.message = error,
+                    }
+                }
+            });
+        }
+        if scoped && needs_control {
+            ui.text(
+                "在系统设置的主列表点「＋」添加 vnt-remote。整机控制请在添加时选「覆盖系统保护」。",
+            )
+            .muted();
+        }
+        ui.row().w_fill().items_center().gap(12).children(|ui| {
+            if needs_control || info.is_none_or(|info| !info.screen_recording) {
+                if ui.button("在访达中显示应用").clicked() {
+                    self.message = platform::reveal_app().err().unwrap_or_default();
+                }
+                ui.text("从「选取 App…」添加访达中选中的应用。").muted();
+            }
+            ui.spacer();
+            if ui
+                .button("刷新权限")
+                .ghost()
+                .disabled(self.pending)
+                .clicked()
+            {
+                self.permission_check = PermissionCheck::Idle;
+                self.message = platform::refresh_permissions().err().unwrap_or_default();
+            }
+        });
+    }
+
     fn host(&mut self, ui: &mut Ui<'_>) {
         ui.card().gap(12).children(|ui| {
             ui.row().w_fill().items_center().gap(12).children(|ui| {
@@ -594,19 +683,7 @@ impl Desktop {
                 ui.checkbox(&mut self.cfg.capture_border, "采集边框");
             });
             #[cfg(target_os = "macos")]
-            ui.row().gap(8).children(|ui| {
-                for (label, key) in [
-                    ("屏幕录制权限", "screenRecording"),
-                    ("辅助功能权限", "accessibility"),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.run_action("正在打开系统设置…", async move {
-                            crate::platform::request_platform_permission(key.into(), true).await?;
-                            Ok("授权后请重新启动应用".into())
-                        });
-                    }
-                }
-            });
+            self.mac_permissions(ui);
         });
         ui.card().gap(10).children(|ui| {
             ui.heading("共享屏幕");

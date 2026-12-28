@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::oneshot};
 use vnt_engine::{
-    client::InputArg,
+    client::{InputArg, ScreenInputTarget},
     clipboard::ClipboardService,
     link::{LinkTarget, ServerLinks},
     server, EventSink, Session,
@@ -164,7 +164,7 @@ fn clipboard(enable: bool) -> Result<Arc<ClipboardService>, String> {
 struct HostOptions {
     password: String,
     port: u16,
-    monitor_index: u32,
+    monitor_index: Option<u32>,
     allow_control: bool,
     clipboard: bool,
     audio: bool,
@@ -175,7 +175,7 @@ impl Default for HostOptions {
         Self {
             password: String::new(),
             port: 29875,
-            monitor_index: 0,
+            monitor_index: None,
             allow_control: false,
             clipboard: false,
             audio: false,
@@ -202,16 +202,27 @@ pub unsafe extern "C" fn vnt_host_start(engine: Option<&Engine>, options: *const
                 ended.stop().await;
             }
             let clip = clipboard(opts.allow_control && opts.clipboard)?;
+            #[cfg(target_os = "linux")]
+            let monitor_index = opts.monitor_index.unwrap_or_default();
             #[cfg(not(target_os = "linux"))]
-            let monitors = vnt_capture::list_available_monitors().map_err(|e| e.to_string())?;
-            #[cfg(not(target_os = "linux"))]
-            if !monitors.iter().any(|m| m.index == opts.monitor_index) {
-                return Err("unknown monitor".into());
-            }
+            let monitor_index = {
+                let monitors = vnt_capture::list_available_monitors().map_err(|e| e.to_string())?;
+                // macOS reports CGDirectDisplayID values, not zero-based indices.
+                // Only an omitted choice may select the primary display.
+                monitors
+                    .iter()
+                    .find(|monitor| match opts.monitor_index {
+                        Some(index) => monitor.index == index,
+                        None if cfg!(target_os = "macos") => monitor.primary,
+                        None => monitor.index == 0,
+                    })
+                    .ok_or("unknown monitor")?
+                    .index
+            };
             let cfg = server::ServerConfig {
                 password: opts.password,
                 port: opts.port,
-                monitor_index: opts.monitor_index,
+                monitor_index,
                 region: None,
                 fps: 60,
                 bitrate_kbps: 30000,
@@ -297,15 +308,20 @@ impl Remote {
             .filter(|s| !s.handle.is_closed())
             .ok_or_else(|| "session not connected".into())
     }
-    fn current(&self) -> Result<(u32, u32, u64), String> {
+    fn current(&self) -> Result<Option<ScreenInputTarget>, String> {
         let session = self.active()?;
         let state = session.handle.screens.lock().unwrap();
-        let screen = state
+        // The control session can be live while the capture worker starts or
+        // recovers. Never send input to an unavailable screen or show stale pixels.
+        Ok(state
             .screens
             .iter()
             .find(|s| s.stream_id == state.active_stream_id && s.available)
-            .ok_or("no active display")?;
-        Ok((screen.stream_id, screen.generation, state.revision))
+            .map(|screen| ScreenInputTarget {
+                stream_id: screen.stream_id,
+                generation: screen.generation,
+                revision: state.revision,
+            }))
     }
 }
 /// # Safety
@@ -407,12 +423,7 @@ pub unsafe extern "C" fn vnt_input(remote: Option<&Remote>, input: *const c_char
         {
             return Err("control unavailable".into());
         }
-        let (stream_id, generation, revision) = remote.current()?;
-        let target = vnt_engine::client::ScreenInputTarget {
-            stream_id,
-            generation,
-            revision,
-        };
+        let target = remote.current()?.ok_or("no active display")?;
         let events: Vec<InputArg> = parse(input)?;
         remote
             .runtime
@@ -546,7 +557,7 @@ pub unsafe extern "C" fn vnt_query(
             5 => {
                 let r = remote.ok_or("missing session")?;
                 let s = r.active()?;
-                let (id, _, _) = r.current()?;
+                let id = s.handle.screens.lock().unwrap().active_stream_id;
                 json!({
                     "info": s.info,
                     "activeStreamId": id,
@@ -626,11 +637,18 @@ pub extern "C" fn vnt_view_resize(remote: Option<&mut Remote>, width: u32, heigh
 pub extern "C" fn vnt_view_present(remote: Option<&mut Remote>) -> i32 {
     ffi(|| {
         let remote = remote.ok_or("invalid session")?;
-        let (id, generation, _) = remote.current()?;
-        let Some(frame) = remote.active()?.video.renderer.window_frame(id) else {
+        let Some(target) = remote.current()? else {
             return Ok(AGAIN);
         };
-        if frame.stamp[1] != generation as u64 {
+        let Some(frame) = remote
+            .active()?
+            .video
+            .renderer
+            .window_frame(target.stream_id)
+        else {
+            return Ok(AGAIN);
+        };
+        if frame.stamp[1] != target.generation as u64 {
             return Ok(AGAIN);
         }
         let display = remote.display.as_mut().ok_or("no drawable")?;

@@ -22,6 +22,10 @@ Android 使用真实系统标识。共享客户端构造 Hello、普通被控端
 
 ## Testing
 
+Legion Y70（Android 16、ARM64）通过局域网连接 Ubuntu 24.04 SDK 的独立 Xvfb 桌面。隔离测试包加载 0.3.0 原生库，硬解使用 `OMX.qcom.video.decoder.avc.low_latency`，软解使用 `OMX.google.h264.decoder`。默认、历史 TCP、混合、QUIC 四种配置均协商 QUIC 和 H.264。每次首次连接、Surface 重建和后台停留 4.2 秒后返回时，用 PixelCopy 检查 640×360 画面交替出现红、绿两色。两种解码器各 12 次检查通过。新 Surface 尚无缓冲时等待首帧再试，旧解码计数无法证明新 Surface 已经显示。
+
+点击测试通过 Android Instrumentation 向窗口分发触摸，切换键盘会重置输入，因此分开执行点击与切换。X11 收到的左键按下和释放分别位于 (160, 90)、(479, 269)、(320, 180)，对应可见区域宽高减一后按 25%、75%、50% 取整。接着收到 A 和 Ctrl+C，Ctrl 在 C 抬起后释放。单独的 PipeWire 会话向虚拟输出播放 997 Hz 测试音，三种历史连接配置都读到非静音 PCM，AudioTrack 播放头均推进至少 4800 帧。证据见本机 `target/verify030-resume/` 下的 `y70-qa-hw-life.log`、`y70-awake-sw-life.log`、`y70-taps-real-xevents.txt` 与 `y70-current-audio.log`。
+
 协议回归用真实 Android 系统标识完成握手，核对整帧能力和 SDR 4:2:0 格式。手工构造的主控发送 SessionEnd 后保留 QUIC 端点，等待主机回收会话，再启动桌面主控。直接丢弃控制流会走断线重挂路径，影响后续的会话数断言。
 
 0.3.0 的 Ubuntu 24.04 SDK 被控端在 Xvfb 上发送变化中的 640×360 H.264 画面。x86_64 模拟器使用调试 APK 加载本次编译的 Android 原生库。Desktop020InstrumentedTest 对默认、历史 TCP、混合和 QUIC 四种配置逐一断言实际协商 QUIC、编码器状态、Surface 重建和相同会话继续出图。模拟器内用 run-as 在首次完整后台切换时暂停进程，两次读取状态均为 T。请求硬解和软解时 STOPPED 到 RESUMED 分别间隔 4.509 秒和 4.511 秒，两组均通过。模拟器的硬解选项只验证请求路径。原始记录在本机 target/verify030-resume/stopped-hw.log、stopped-sw.log 及对应的生命周期日志。

@@ -58,7 +58,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
     let client_addr =
         std::net::SocketAddr::from(([127, 0, 0, 1], receiver.local_addr().unwrap().port()));
     let peer = Arc::new(RwLock::new(Some(relay_addr)));
-    let (repair, _worker) = VideoRepair::start(server.clone(), peer);
+    let (repair, worker) = VideoRepair::start(server.clone(), peer);
     let (events, mut event_rx) = mpsc::channel(128);
     receiver.set_recovery_sender(events);
     let (a, b) = tokio::io::duplex(65536);
@@ -89,7 +89,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
             }
         }
     }));
-    let _relay = Task(tokio::spawn(async move {
+    let mut relay = Task(tokio::spawn(async move {
         let mut buf = vec![0; 65536];
         let mut dropped_marker = false;
         loop {
@@ -147,6 +147,7 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
             1,
             "fec={fec} whole={whole} routed={routed}"
         );
+        receiver
     });
     let mut sender = UdpFrameSender::default();
     sender.set_repair(Some(repair));
@@ -171,16 +172,24 @@ async fn recover_over_relay(fec: bool, whole: bool, routed: bool, idle: bool) {
                 .unwrap();
         }
     }
-    tokio::time::timeout(Duration::from_secs(2), receive)
-        .await
-        .unwrap_or_else(|_| {
+    let receiver = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(2), receive) => result.unwrap_or_else(|_| {
             panic!(
-                "repair deadline fec={fec} whole={whole} routed={routed}, nack={}, idr={}",
+                "repair deadline fec={fec} whole={whole} routed={routed} idle={idle}, nack={}, idr={}",
                 repairs.load(Ordering::Relaxed),
                 idrs.load(Ordering::Relaxed)
             )
-        })
-        .unwrap();
+        }).unwrap(),
+        result = &mut relay.0 => panic!("relay stopped fec={fec} whole={whole} routed={routed} idle={idle}: {result:?}"),
+    };
+    drop(worker);
+    // Completion markers and duplicated repairs can still be in the relay.
+    // Keep the destination bound until forwarding stops so Winsock cannot
+    // turn a datagram sent after playback into a spurious connection reset.
+    relay.0.abort();
+    let result = (&mut relay.0).await;
+    assert!(matches!(result, Err(error) if error.is_cancelled()));
+    drop(receiver);
     assert!(repairs.load(Ordering::Relaxed) >= 1);
     assert_eq!(idrs.load(Ordering::Relaxed), 0);
 }

@@ -106,9 +106,11 @@ pub extern "C" fn vnt_frame_acquire(
         if remote.ready()? == AGAIN {
             return Ok(AGAIN);
         }
-        let (id, generation, _) = remote.current()?;
+        let Some(target) = remote.current()? else {
+            return Ok(AGAIN);
+        };
         let renderer = remote.active()?.video.renderer.clone();
-        let frame = renderer.window_frame(id);
+        let frame = renderer.window_frame(target.stream_id);
         let out = &mut remote.output;
         // Drain an in-flight worker even on a screen switch. Dropping its
         // receiver alone cannot stop a blocking GPU transfer.
@@ -134,7 +136,7 @@ pub extern "C" fn vnt_frame_acquire(
                     if frame.as_ref().is_some_and(|f| {
                         !f.is_held()
                             && f.stamp[..3] == picture.stamp[..3]
-                            && f.stamp[1] == generation as u64
+                            && f.stamp[1] == target.generation as u64
                     }) {
                         static NEXT: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(1);
@@ -154,7 +156,7 @@ pub extern "C" fn vnt_frame_acquire(
         }
         let Some(frame) = frame else { return Ok(AGAIN) };
         if frame.is_held()
-            || frame.stamp[1] != generation as u64
+            || frame.stamp[1] != target.generation as u64
             || out.last.is_some_and(|v| v == frame.stamp[..4])
         {
             return Ok(AGAIN);

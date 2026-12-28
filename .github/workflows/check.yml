@@ -64,7 +64,7 @@ jobs:
       - name: Build the installed desktop and SDK for upgrade testing
         if: github.event_name == 'workflow_dispatch'
         run: npm run build:installed
-      - name: Verify service migration from 0.2.0
+      - name: Verify service migration from 0.2.1
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:

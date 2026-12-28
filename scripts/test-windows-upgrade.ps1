@@ -11,10 +11,12 @@ if ($env:VNT_RUNNER_ENVIRONMENT -ne 'github-hosted' -or (Test-Path $install) -or
 $bundle = Resolve-Path 'target/release/bundle/inno'
 $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
 $setup = Get-Item -LiteralPath "$bundle/vnt-remote-$version-windows-x64-setup.exe"
-$baseline = Join-Path $env:RUNNER_TEMP 'vnt-remote-0.2.0-windows-x64-setup.exe'
-Invoke-WebRequest 'https://github.com/vnt-dev/vnt-remote/releases/download/v0.2.0/vnt-remote-0.2.0-windows-x64-setup.exe' -OutFile $baseline
-if ((Get-FileHash $baseline).Hash -ne '6bd0acf441d034833e312a5773f8fdca5969270a6e062ebe2d711206caf6301a') {
-    throw 'Unexpected v0.2.0 installer digest.'
+$baselineVersion = '0.2.1'
+$baselineName = "vnt-remote-$baselineVersion-windows-x64-setup.exe"
+$baseline = Join-Path $env:RUNNER_TEMP $baselineName
+Invoke-WebRequest "https://github.com/vnt-dev/vnt-remote/releases/download/v$baselineVersion/$baselineName" -OutFile $baseline
+if ((Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ne 'da9bff059754a6363913503bc26c084e0a3ecb5bdb670369ef3913a37295097b') {
+    throw "Unexpected v$baselineVersion installer digest."
 }
 
 function Install-Desktop([string]$File, [string]$ExpectedVersion, [switch]$Update) {
@@ -56,7 +58,7 @@ function Confirm-Upgrade($StateFiles) {
     Write-Host "Verified configuration, device ID, sharing preference and $($binaries.Count) binaries."
 }
 
-Install-Desktop $baseline '0.2.0'
+Install-Desktop $baseline $baselineVersion
 Get-ServiceState Stopped Manual | Out-Null
 Set-Service $serviceName -StartupType Automatic
 Start-Service $serviceName
@@ -71,7 +73,7 @@ Install-Desktop $setup.FullName $version -Update
 $after = Get-ServiceState Running Auto
 if ($before.ProcessId -eq $after.ProcessId) { throw 'The service process did not restart.' }
 Confirm-Upgrade $state
-Write-Host "Verified running service migration from 0.2.0 to $version."
+Write-Host "Verified running service migration from $baselineVersion to $version."
 
 Stop-Service $serviceName
 Set-Service $serviceName -StartupType Manual

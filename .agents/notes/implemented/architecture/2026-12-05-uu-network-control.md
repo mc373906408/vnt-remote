@@ -97,6 +97,8 @@ uulan 的帧尾检测、RTT 码控及局域网假设由[源码研究](2026-12-08
 
 ## Testing
 
+[UDP 修复测试](../../../../crates/vnt-net/tests/video_repair.rs)收到最后一张画面时，转发任务仍可能在发送重复修复片和完成标记。先释放接收套接字时，Winsock 在中继的下一次接收中报 10054，负载测试第 15 轮出现重置并触发超时。测试保留目的端口，停止修复任务、取消并等待中继退出后再释放。中继提前退出直接报告任务结果，恢复时限仍为两秒。Windows 和 Ubuntu 24.04 上分别连续 80 和 45 轮通过。原始记录在本机 `target/verify030-resume/ci521856-repair-load.log`、`repair-stress-fixed.log` 和 `ubuntu-repair-cleanup.log`。
+
 [音频设备故障回归](../../../../desktop/tests/audio.rs)用合成音频和 QUIC 连接检查控制与视频。Windows 全量测试曾在故障通知到达后立即结束服务端循环，此时控制任务还没处理首个 Ping。现在服务端回复过 Ping 才接受退出信号，主控收到故障通知后才订阅画面，必须再收到屏幕 1 的视频。三项共用原来的四秒期限。单纯推迟退出仍然依赖调度顺序，也无法发现视频已中断。此用例在 Windows 和 Ubuntu 24.04 各连续通过 25 轮。
 
 Ubuntu 24.04 的 `clipboard_text_syncs_over_the_control_channel` 在两端共用记录器时偶尔写入三次，预期为两次。[会话测试](../../../../crates/vnt-net/src/session_tests.rs)先交付文本，再断开文件流，等两端都报告新一代可用后发送另一段文本。修复前先收到了旧值。修复后，文件流重连与控制流恢复两项用例连续通过 30 轮，后者每次恢复都收到一次当前文本和文件回复。

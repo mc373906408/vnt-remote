@@ -40,7 +40,9 @@ Ubuntu 24.04 的 Xvfb 运行 SDK 的 sdk-x11 用例。Sway 无显卡测试使用
 
 Ubuntu 24.04 使用 Mutter 46.2 嵌套 Wayland、发行版 GNOME Portal 46.2 与 PipeWire。对话框授予键鼠和剪贴板，主控在独立 Xvfb 连接。800×600 屏幕的归一化位置 (0.32, 0.65) 在 GTK 应用收到 (256, 389)，点击有按下与释放，扫描码 30 对应键码 38。修复前可以粘贴到 Wayland，反向复制时可观察到 SelectionOwnerChanged，缺少 SelectionRead。修复后的 Release 动态库在一次授权下连续三次连接，再用四个全新桌面分别授权，七轮均收到输入并双向传递带中文和希腊字母的文本。单测 portal_text_accepts_plain_and_gnome_mime_lists 覆盖两种列表和非文本输入。
 
-在 NVIDIA 机器上运行 vnt-render 的 linux_deferred_readback_recycles_without_pinning_decoder_surfaces，H.264 和 HEVC 均覆盖硬件表面的延迟读取、单帧多次复用、六槽用尽、归还和解码器销毁后的有效性。Intel 与 AMD 的 VA-API 实机结果待验收。
+在 NVIDIA 机器上运行 vnt-render 的 linux_deferred_readback_recycles_without_pinning_decoder_surfaces，H.264 和 HEVC 均覆盖硬件表面的延迟读取、单帧多次复用、六槽用尽、归还和解码器销毁后的有效性。
+
+在 Ubuntu 24.04.5、Intel UHD 770（8086:a780）和 iHD 24.1.0 上解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52185666187)。Xvfb 的 1920×1080 移动画面经 QUIC 回环，两端实际使用 FFmpeg VA-API。每轮预热 4 秒，再交付至少 60 秒。H.264 与 HEVC 分别取得 3584、3558 张独立 NV12，交付率为 59.733、59.299 fps，准备时间 P95 为 7.977、7.841 ms。两轮显式读取并释放每张帧，结束时无租约，停顿为零。原始统计在本地 `target/verify030-resume/intel-uhd770-vaapi-1080p60.json`。AMD VA-API 实机仍待验收。
 
 ## Consequences
 

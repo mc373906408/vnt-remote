@@ -40,6 +40,8 @@ int32_t vnt_host_start(VntEngine engine, const char *options);
 int32_t vnt_host_stop(VntEngine engine);
 int32_t vnt_link_configure(VntEngine engine, const char *profiles);
 int32_t vnt_client_connect(VntEngine engine, const char *options, VntSession *out);
+/* A ready session can still be waiting for its capture source. In that case
+   vnt_frame_acquire and vnt_view_present return VNT_AGAIN. */
 int32_t vnt_client_ready(VntSession session);
 int32_t vnt_client_disconnect(VntSession session);
 int32_t vnt_screen_select(VntSession session, uint32_t stream_id);
