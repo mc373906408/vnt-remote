@@ -43,6 +43,7 @@ vnt-clip = { workspace = true }
 vnt-audio = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 gpui = { version = "=0.3.0", default-features = false }
 raw-window-handle = "0.6"
 

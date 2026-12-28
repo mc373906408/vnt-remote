@@ -280,6 +280,15 @@ impl App for Desktop {
             "dark" => cpui::Appearance::Dark,
             _ => cpui::Appearance::System,
         });
+        match ui.file_dialog_outcome("export-logs") {
+            Some(cpui::FileDialogOutcome::Chosen([directory])) => {
+                self.run_action("正在打包日志…", crate::logging::export(directory.clone()));
+            }
+            Some(cpui::FileDialogOutcome::Unavailable) => {
+                self.message = "无法打开目录选择器".into();
+            }
+            _ => {}
+        }
         ui.column().w_fill().h_fill().p(24).gap(16).children(|ui| {
             ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.image(&self.icon).size(32, 32);
@@ -935,6 +944,19 @@ impl Desktop {
                     }
                 }
             }
+        });
+        ui.card().gap(12).children(|ui| {
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
+                ui.heading("诊断日志");
+                ui.text("保留 3 天，合计最多 100 MiB").muted();
+                ui.spacer();
+                if ui.button("导出日志").disabled(self.pending).clicked() {
+                    ui.show_file_dialog(
+                        "export-logs",
+                        cpui::FileDialog::open_folder().title("选择日志压缩包的保存目录"),
+                    );
+                }
+            });
         });
         ui.card().gap(12).children(|ui| {
             ui.heading(format!("VNT Remote  {}", env!("CARGO_PKG_VERSION")));

@@ -105,11 +105,15 @@ pub fn secure_log_directory() -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&folder)?;
     // Users may read diagnostics; only administrators and SYSTEM may write them.
     set_acl(&folder, true)?;
-    for name in ["vnt-remote.log", "vnt-installer.log"] {
-        for suffix in ["", ".1", ".2"] {
-            let path = folder.join(format!("{name}{suffix}"));
+    let _guard = crate::logging::directory_lock(&folder)?;
+    for entry in std::fs::read_dir(&folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == crate::logging::LOCK || crate::logging::managed_name(&name) {
+            let path = entry.path();
             reject_link(&path)?;
-            if path.exists() {
+            if path.is_file() {
                 set_acl(&path, true)?;
             }
         }
