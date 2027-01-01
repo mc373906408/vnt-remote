@@ -57,7 +57,8 @@ def main():
         if mode == "Debug":
             settings.update(SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG", ENABLE_TESTABILITY="YES", ONLY_ACTIVE_ARCH="YES")
         project_configs.append(add("project " + mode, "XCBuildConfiguration", buildSettings=settings, name=mode))
-        native = dict(PRODUCT_BUNDLE_IDENTIFIER="com.rustvnt.remote.sharedqa", PRODUCT_NAME="VNTRemote", PRODUCT_MODULE_NAME="VNTRemote", INFOPLIST_FILE="Info.plist", SWIFT_OBJC_BRIDGING_HEADER="include/vnt_mobile.h", ENABLE_USER_SCRIPT_SANDBOXING="NO", VNT_RUST_CARGO="cargo")
+        version = json.loads((ROOT / "package.json").read_text())["version"]
+        native = dict(PRODUCT_BUNDLE_IDENTIFIER="com.rustvnt.remote.sharedqa" if mode == "Debug" else "com.rustvnt.remote", VNT_DISPLAY_NAME="VNT Remote QA" if mode == "Debug" else "VNT Remote", MARKETING_VERSION=version, CURRENT_PROJECT_VERSION="5", PRODUCT_NAME="VNTRemote", PRODUCT_MODULE_NAME="VNTRemote", INFOPLIST_FILE="Info.plist", SWIFT_OBJC_BRIDGING_HEADER="include/vnt_mobile.h", ENABLE_USER_SCRIPT_SANDBOXING="NO", VNT_RUST_CARGO="cargo")
         native["LIBRARY_SEARCH_PATHS"] = ["$(inherited)", "$(BUILT_PRODUCTS_DIR)/vnt-rust"]
         native["CODE_SIGN_ENTITLEMENTS"] = "VNTRemote.entitlements"
         native["OTHER_LDFLAGS"] = ["$(inherited)", "-lvnt_remote_ios", "-lresolv"] + [flag for framework in ["UIKit", "WebKit", "AVFoundation", "VideoToolbox", "CoreMedia", "CoreVideo", "AudioToolbox", "QuartzCore", "Security", "SystemConfiguration", "CoreFoundation"] for flag in ["-framework", framework]]

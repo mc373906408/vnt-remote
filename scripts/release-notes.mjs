@@ -20,6 +20,8 @@ export function appendDownloadTable(
     ['Windows', 'x64', 'C SDK', /-windows-x64-sdk\.zip$/i, true],
     ['macOS 14+', 'Apple Silicon (arm64)', 'C SDK', /-macos-arm64-sdk\.tar\.gz$/i, true],
     ['Ubuntu 24.04', 'x64', 'C SDK', /-linux-x64-sdk\.tar\.gz$/i, true],
+    ['iOS / iPadOS 17+', 'arm64', '未签名 IPA（需自行签名）', /-ios-arm64-unsigned\.ipa$/i, true],
+    ['iOS 模拟器', 'Apple Silicon (arm64)', '模拟器应用 ZIP', /-ios-simulator-arm64\.zip$/i, true],
   ];
   const rows = [];
   for (const [system, arch, edition, pattern, optional] of platforms) {
