@@ -1,17 +1,17 @@
 # VNT Remote
 
-通过桌面端、Android 或浏览器查看和操作 Windows、macOS 或 Linux。远控支持多屏、系统声音和文本剪贴板。Windows 与 macOS 还支持区域共享和图片剪贴板，Windows 之间可直接复制文件和文件夹。
+通过桌面端、Android、iOS 或浏览器查看和操作 Windows、macOS 或 Linux。远控支持多屏、系统声音和文本剪贴板。Windows 与 macOS 还支持区域共享和图片剪贴板，Windows 之间可直接复制文件和文件夹。
 
 使用桌面主控时，两台电脑都需要运行 VNT Remote：被操作的电脑称为「被控端」，用来操作它的电脑称为「控制端」。同一台电脑也可以同时承担这两种角色。浏览器主控通过独立部署的网页和信令服务连接被控端。
 
-[桌面端下载与更新](https://github.com/vnt-dev/vnt-remote/releases) · [Android 主控端下载](https://github.com/vnt-dev/vnt-remote-app/releases)
+[桌面端下载与更新](https://github.com/vnt-dev/vnt-remote/releases) · [Android 主控端下载](https://github.com/vnt-dev/vnt-remote-app/releases) · [iOS 下载与签名说明](mobile/ios/README.md)
 
 ## 0.4.0 新增功能
 
 - **虚拟屏**：会话内创建扩展屏或独占屏，调整分辨率、方向和刷新率，退出后恢复显示布局；可用模式取决于系统与驱动。
-- **键盘映射**：内置预设、自定义组合键与按键录制，桌面端、Android 和 C SDK 使用相同映射规则。
+- **键盘映射**：内置预设、自定义组合键与按键录制，桌面端、Android、iOS 和 C SDK 使用相同映射规则。
 - **浏览器主控**：支持 H.265 / H.264 自动协商、声音、输入、切屏和断线恢复，提供自建信令服务及 TURN 部署配置。
-- **共享移动界面**：Android 更新至 0.4.0，并与后续 iOS 接入共用移动会话和离线界面核心。
+- **共享移动界面**：Android 与 iOS 共用移动会话和离线界面核心。iOS 提供需自行签名的设备 IPA 和 Apple Silicon 模拟器应用。
 
 [0.4.0 发布说明与已知限制](docs/release-0.4.0.md) · [自建网页与信令服务](deploy/README.md)
 
@@ -24,6 +24,8 @@
 | Ubuntu 24.04，64 位                   | 文件名以 `-linux-x64.deb` 结尾的安装包                     | 使用软件安装器或 `apt install ./文件名.deb`，在已登录的 X11 或 Wayland 桌面启动 |
 
 Android 7.0 及以上的 64 位手机和平板可以控制电脑。大多数手机请选择 `arm64-v8a` APK，x86_64 设备和模拟器请选择 `x86_64` APK。安卓端接收 SDR 4:2:0 画面，每次显示一块屏幕。
+
+iOS / iPadOS 17 及以上提供 arm64 设备包和 Apple Silicon 模拟器应用。设备 IPA 需要自行签名；Apple 正式分发和实体设备视频、触摸、键盘验收仍待完成。详见 [iOS 客户端](mobile/ios/README.md)。
 
 macOS 被控端仅使用 VideoToolbox 硬件编码，连接 Mac 时请选择自动或硬件编码。Windows 的 HEVC 和 AV1 编码使用硬件。首次协商到 H.264 软件编码时，被控端自动从 MSYS2 下载并校验固定版本的 x264 运行库，后续使用本地缓存。独立的 `vnt-x264-worker.exe` 通过管道交付编码帧，安装包随附该工具的源码和 GPL 许可。[x264 编码进程](tools/x264-worker/README.md)
 

@@ -14,7 +14,7 @@ Windows 安装版按用户偏好 `vnt.automaticUpdates` 决定是否在空闲时
 
 macOS Release 同时发布用户下载的 DMG 和 updater 使用的 `*-macos-arm64.app.tar.gz`。归档包含完成运行库暂存和代码签名的 `.app`，Tauri updater 私钥为归档签名，清单平台标识为 `darwin-aarch64`。设置页在 Windows 安装版和 macOS 中都提供检查、下载与安装流程，Mac 安装步骤替换当前应用包。
 
-Release job 等三个桌面平台的载荷都上传后，用 Windows 和 macOS 的签名生成 `latest.json`。下载表列 Windows setup、macOS DMG、Ubuntu DEB、三端 SDK 和可用的 Android APK。Linux 通过系统包管理器更新。
+Release job 等三个桌面平台与 iOS 的附件上传后，用 Windows 和 macOS 的签名生成 `latest.json`。下载表列 Windows setup、macOS DMG、Ubuntu DEB、三端 SDK、可用的 Android APK 和 [iOS 附件](2027-01-01-ios-release.md)。iOS 设备包标明未签名，模拟器包单独列出，不进入桌面更新清单。Linux 通过系统包管理器更新。
 
 客户端切换到原生界面的约束见 [CPUI 桌面与 GPUI 窗口](../architecture/2026-12-27-native-desktop.md)。
 

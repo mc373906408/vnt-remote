@@ -43,6 +43,18 @@ Status: implemented
 
 Windows 11 26100 使用 `dual74/dpi12.rs` 借用原本禁用的第三方设备，在扩展屏上将 2560×1440、60 Hz 的缩放从 125% 调到 200%。三次采集均读回 14,745,600 字节。首次正常释放后恢复 125%。第二次在采集后以 42 退出，仍有两块屏并保留借用和缩放记录。独立清理进程返回 0，重新打开同一目标时再次读到初始档位 1（125%）。每次清理后仅余原来的 2560×1440、60 Hz 输出，设备禁用，借用、缩放和安装归属记录均为空。见 Windows 11 测试机的 `dpi13standard-extend.out`、`dpi13crash.out`、`dpi13crash-recover.out` 和 `dpi13reopen-extend.out`。本地缩放范围、镜像源和布局等 5 项测试通过，见 `dual74/monitor13.log`。
 
+### 0.4.0 正式发布与 iOS 附件
+
+核心 [PR #26](https://github.com/vnt-dev/vnt-remote/pull/26)与 Android [PR #4](https://github.com/vnt-dev/vnt-remote-app/pull/4)均由维护者合并。[桌面正式版](https://github.com/vnt-dev/vnt-remote/releases/tag/v0.4.0)和 [Android 正式版](https://github.com/vnt-dev/vnt-remote-app/releases/tag/v0.4.0)均已公开为稳定版。桌面发布工作流 `53138321316` 的三个桌面构建及发布清单均成功，成品来源为 `48198dfaa11b1354474f82388e92787d0fcc71a3`；后续 lint 与排版提交没有移动标签。完整 PR Checks `53140264835` 通过。
+
+`target/verify040/release040/core-assets-verified.json` 记录 10 项桌面附件的独立下载摘要，以及使用 `desktop/updater.pub` 对 Windows 安装包和 macOS 更新载荷的验签。Linux 100 与本地离线复核均通过；更新清单的版本、平台、签名文本和规范 URL 均对应同一组附件。本轮没有新增 Mac 桌面应用运行测试。
+
+新增 iOS 从 `1e85670634e2d4da4e9f79271f5948c0931eb08b` 构建，Xcode 27.3，版本 0.4.0、构建号 5，最低系统 17.0。arm64 设备与 Apple Silicon 模拟器 Release 原生构建均成功，应用标识为 `com.rustvnt.remote`。设备 IPA 为 4,725,598 字节，SHA-256 为 `7dcd231a6e1527259592dca4896959a4ac34dc8adf51152ee7e24a7d6d4a2021`；模拟器 ZIP 为 4,748,202 字节，SHA-256 为 `14adfa325fbbdc0ce0a24e9906b5412fbe4f488bb03c2ef831d8cb491c02c94c`。两包通过身份、版本、平台、架构、设备族、12 项共享资源、测试附件缺席、CRC 和执行位检查；模拟器临时签名严格验证通过。回传后再次核对摘要与归档属性，见 `ios544-result.json` 和 `ios-assets-verified.json`。这不是实体 iOS 视频、触摸、键盘或恢复的新增验收。
+
+完整交付 ZIP 更新为 223,009,120 字节，SHA-256 为 `40ab3f67cb78ddc029ccf149cda9b0990b5ce46f9837ab8de217d7a300c51ee8`，根清单覆盖 1,148 个文件，ZIP 共 1,149 项。桌面安装包、SDK、Android 签名 APK 与正式 Release 一致，新增 iOS 成品、更新元数据及三个精确来源的源码快照，包内不再存在未签名 Android Release APK，Linux 信令执行位保留。`delivery-final-verified.json` 记录包内摘要和 CRC；原第 501 轮 ZIP 另存为 `target/release/bundle/vnt-remote-0.4.0-delivery-501-pre-formal.zip`。
+
+新增流程由正式 [PR #27](https://github.com/vnt-dev/vnt-remote/pull/27)持有。下载表 13 项回归、定向 lint、格式、Shell 语法和 Python 编译检查通过。首轮 GitHub iOS 与 macOS 作业没有取得 hosted runner，15 分钟后取消，注释报告 macOS arm64 容量不足；没有开始构建，不能描述为代码检查通过或失败。实际 iOS 成品由上述 Mac 构建机验证。末次笔记门禁收据保存在 `release040/notes-final.json`。Apple 正式分发仍需要有效身份和描述文件，其余实体验收缺口不因公开 Release 清除。
+
 ### Windows 第三方设备占用与独立安装
 
 Windows 10 19045 的 74 上，`dual74/conflict207.rs` 直接引用当前驱动、布局、缩放和枚举模块。用户卸载 UULAN 之前，测试进程将最初禁用的 `ROOT\UULANVDD\0000` 置于已启动状态。该设备运行 26.12.3.103，尚无对应显示目标。扩展和独占两个入口均在 1 ms 内报告该实例已被占用。调用恢复入口后，该设备仍为 `CM_PROB_NONE`，原屏位置、1920×1080 60 Hz 模式及数量一致。测试进程随后释放设备，重新借用时等待 10.149 秒仍无目标，完成超时回滚。六次采样均无借用、缩放和安装归属记录，服务持续运行。测试进程、计划任务和临时目录已清理。`dual74/conflict207/observations.zip` 的 SHA-256 为 `11462b7ec7623dc5ba6b4b8eec5447ad2091728675768f92cbfbbc68b37fd9bf`。此处模拟启动设备的另一使用者，覆盖了已启动但尚未出图的窗口。
@@ -181,7 +193,7 @@ Android Chrome 133 模拟器的 `dual74/mobile11.log`、`mac-android-avc3.log` �
 
 第 356 至 358 轮在 Linux 100、Mac 46、Windows 74 上验证 0.3.0 旧调用者加载第 344 轮交付库。三端示例换库后都返回 0.4.0。Linux 另以完全相同的旧版测试程序先后加载两份库，前后均通过 X11 视频、输入、并发会话、帧租约和重连。三端头文件逐字节一致。[ABI 1 的复核范围](../architecture/2026-12-27-engine-sdk.md#testing)
 
-当前交付为 `target/release/bundle/vnt-remote-0.4.0-delivery.zip`，共 170,715,273 字节，SHA-256 为 `5c184486e41c6a4cdc226aca41b115ebcb75cc94a7d8793c50d2fd54690c52a0`。第 383 轮修复[独立信令程序的执行位](../architecture/2026-12-28-web-signaling.md)。相对第 371 轮，仅 `deploy/README.md` 和根目录 `SHA256SUMS` 的内容变化，只有 `vnt-signal` 的权限从 0644 变为 0755。Linux 100 用 `unzip` 从工作区回传包解压，直接启动信令，两次 WebSocket 登记均正常关闭，重启后设备码一致且 SQLite 内只有一条设备记录。核对 1,133 条校验和、25 项交付文件、25 个 Cargo 成员、两份 APK 清单、Wasm 和两套 Compose 配置。见 `dual74/qa212/hw224/delivery383.json` 和 `roundtrip383.json`。Android Release APK 仍待发行签名。
+第 383 轮交付留档共 170,715,273 字节，SHA-256 为 `5c184486e41c6a4cdc226aca41b115ebcb75cc94a7d8793c50d2fd54690c52a0`。第 383 轮修复[独立信令程序的执行位](../architecture/2026-12-28-web-signaling.md)。相对第 371 轮，仅 `deploy/README.md` 和根目录 `SHA256SUMS` 的内容变化，只有 `vnt-signal` 的权限从 0644 变为 0755。Linux 100 用 `unzip` 从工作区回传包解压，直接启动信令，两次 WebSocket 登记均正常关闭，重启后设备码一致且 SQLite 内只有一条设备记录。核对 1,133 条校验和、25 项交付文件、25 个 Cargo 成员、两份 APK 清单、Wasm 和两套 Compose 配置。见 `dual74/qa212/hw224/delivery383.json` 和 `roundtrip383.json`。Android Release APK 仍待发行签名。
 
 第 371 轮的包为 171,381,554 字节，SHA-256 为 `ea299cca92a189650da8a528d331f7f68036fd47fca590dd8fa44e44d5ebf33d`。该轮更新网页选屏逻辑、入口 HTML、编译后的 JavaScript 和根目录校验和。与第 344 轮逐项比对三个安装包、三个 SDK、Android 安装包和两个信令程序，摘要全部相同。旧验证脚本解压后补过执行权限，首次独立启动失败见 `android379/mode644/move379.log`。
 
@@ -1094,7 +1106,7 @@ iPhone 和 iPad 模拟器使用 Safari 27.3，经 WebRTC P2P 控制隔离的 Lin
 
 当前可用设备仍不足以完成实体验收。Windows 74 的 1920×1080 输出为 60 Hz，驱动报告最高 60 Hz，没有枚举到移动设备接口。通过 5037 端口的既有进程路径调用 ADB，仅列出 MEmu 的 `127.0.0.1:21503`，没有替换或重启该服务器。直接按普通分隔符拼接的路径未命中，该结果不能作为没有 ADB 的依据。Linux 100、101 均未发现移动 USB 设备或运行中的图形桌面进程。Mac 46 的 CoreDevice 成功枚举 iPhone、iPad 两项，但均为 `simulated`、`sameMachine`、`shutdown`。第 536 轮原始结果见 `dual74/qa212/hw224/environment536.json`；早期有限枚举保留在 `availability355.json`。
 
-Android Release 使用的 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 在 Windows 74、Linux 100/101 和 Mac 的本地构建环境中均未配置，Windows 当前用户及计算机环境也为空。发布预检另确认，上游 `vnt-dev/vnt-remote-app` 已配置四个既有 Android 发行签名 Secret，核心仓库也已配置 Windows/macOS 更新签名所需 Secret；此次仅查询名称和更新时间，未读取密钥或密码。0.4.0 按用户要求沿用上游正式发布工作流完成构建、签名和附件校验，具体通过结果以该次 Actions 与 Release 记录为准。现有本地未签名 APK 和临时测试证书不计入正式签名交付。
+Android 的本地构建环境仍未配置发行签名变量；0.4.0 正式签名已由上游既有 CI Secret 完成。[Android 正式版](https://github.com/vnt-dev/vnt-remote-app/releases/tag/v0.4.0)的两份 APK 均通过签名、ABI、JNI 和对齐检查，独立下载的摘要与上传摘要一致。证书 SHA-256 为 `d962d6d10790122fbbdf8b42db9ca98fd99c0b7b157a0d621da6e6659c70a31f`，两种 ABI 与 0.2.0 相同。`target/verify040/release040/android-signed-verified.json` 保留签名及证书连续性的独立核对，发行签名从剩余条件移除。原本地未签名 APK 和临时测试证书仍只作为历史证据。发布预检和本轮只查询 Secret 名称及更新时间，没有读取密钥或密码。
 
 0.4.0 的发布说明保留实体设备、实体显示和物理延迟的待验收范围，见[发布说明](../../../../docs/release-0.4.0.md)。本次发布不改变原生和浏览器性能门槛，也不把尚缺实测的项目改为通过。
 

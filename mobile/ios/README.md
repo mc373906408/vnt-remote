@@ -12,7 +12,7 @@
 
 ## 从源码构建
 
-在 Apple Silicon Mac 安装 Xcode 和 Rust，为当前 Rust 工具链安装 `wasm32-unknown-unknown`、`aarch64-apple-ios`、`aarch64-apple-ios-sim` 三个目标，然后在仓库根目录运行：
+在 Apple Silicon Mac 安装 Xcode、Python 3.11 及以上版本和 Rust，为当前 Rust 工具链安装 `wasm32-unknown-unknown`、`aarch64-apple-ios`、`aarch64-apple-ios-sim` 三个目标，然后在仓库根目录运行：
 
 ```sh
 python3 scripts/package-ios.py --release-tag v0.4.0

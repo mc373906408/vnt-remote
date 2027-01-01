@@ -1,6 +1,6 @@
 # VNT Remote 0.4.0
 
-0.4.0 增加虚拟屏、键盘映射和浏览器主控，并让 Android 与后续 iOS 接入共享移动会话与界面。桌面与 Android 继续通过 QUIC / VNT 连接，浏览器通过 WebRTC 连接同一套被控核心。
+0.4.0 增加虚拟屏、键盘映射和浏览器主控，并让 Android 与 iOS 接入共享移动会话与界面。桌面与移动客户端通过 QUIC / VNT 连接，浏览器通过 WebRTC 连接同一套被控核心。
 
 ## 新增功能
 
@@ -9,7 +9,7 @@
 - 键盘映射支持内置预设、自定义组合键、录制与冲突检查，并在断线、切屏和控制权变化时释放按住的按键。
 - Web 主控优先协商 H.265，不支持时自动回退 H.264；支持 Opus 系统音频、DataChannel 输入、切屏、动态分辨率和连接恢复。
 - 独立信令程序提供设备登记、邀请授权与断线恢复，附带 Docker Compose、HTTPS/WSS 和 coturn 配置。
-- Android 0.4.0 使用共享移动会话和离线界面，接入虚拟屏、键盘映射和连接恢复；iOS 的共享核心、原生视频适配及模拟器工程一同提供，实体 iOS 验收继续保留。
+- Android 与 iOS 0.4.0 使用共享移动会话和离线界面，接入虚拟屏、键盘映射和连接恢复；iOS 提供未签名设备 IPA、Apple Silicon 模拟器应用和 Xcode 工程，实体 iOS 验收继续保留。
 - C SDK 继续使用 ABI 1，追加虚拟屏和键盘映射入口，并提供三端 SDK 与 C++ 示例。
 
 ## 下载与安装
@@ -20,6 +20,7 @@
 - macOS 14+ Apple Silicon：打开 DMG，将应用拖入“应用程序”；首次共享需要屏幕录制和辅助功能权限。
 - Ubuntu 24.04 x86_64：安装 DEB，在已登录的 X11 或 Wayland 会话使用；Wayland 共享与控制需要系统 Portal 授权。
 - Android 7.0+：按设备选择 arm64-v8a 或 x86_64 Release APK，沿用既有发行证书签名。
+- iOS / iPadOS 17+：设备 IPA 需要使用自己的 Apple 开发者身份重新签名后安装；模拟器 ZIP 用于 Apple Silicon Mac。设备包没有 Apple 发行签名，不是 App Store 或 TestFlight 发行。安装与源码构建见 [iOS 说明](../mobile/ios/README.md)。
 
 自建浏览器入口见[部署说明](../deploy/README.md)，原生集成见 [C SDK](../sdk/README.md)。
 

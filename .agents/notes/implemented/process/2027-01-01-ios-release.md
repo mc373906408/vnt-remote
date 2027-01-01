@@ -16,7 +16,7 @@ Release 使用 `com.rustvnt.remote` 和“VNT Remote”；Debug 保留 `com.rust
 
 ## 关联笔记审计
 
-[共享移动架构](../architecture/2026-12-30-shared-mobile.md)部分重叠，继续持有 Rust 核心、Dioxus 离线界面及平台媒体边界，本篇持有 iOS 发布身份与附件契约。[应用内签名更新](2026-12-22-signed-in-app-updates.md)部分重叠，继续持有桌面安装包签名和更新清单，本篇不改变其验签边界。[发布流程加固](2026-12-13-release-workflow-hardening.md)部分重叠，继续持有版本校验与共享草稿；[默认发布目标](2026-12-12-release-target-default-branch.md)继续持有跨仓库发布规则。[跨平台验收](../testing/2026-12-28-cross-platform.md)继续保留模拟器、设备 SDK 和真机之间的证据边界。活跃 proposed 与 rejected 中没有同一 iOS 附件决定。
+[共享移动架构](../architecture/2026-12-30-shared-mobile.md)部分重叠，继续持有 Rust 核心、Dioxus 离线界面及平台媒体边界，本篇持有 iOS 发布身份与附件契约。[应用内签名更新](2026-12-22-signed-in-app-updates.md)部分重叠，继续持有桌面安装包签名和更新清单，本篇不改变其验签边界。[发布流程加固](2026-12-13-release-workflow-hardening.md)部分重叠，继续持有版本校验与共享草稿；[默认发布目标](2026-12-12-release-target-default-branch.md)继续持有跨仓库发布规则。[跨平台验收](../testing/2026-12-28-cross-platform.md)继续保留模拟器、设备 SDK 和真机之间的证据边界。[UU 调研](../architecture/2026-12-08-uulan-research.md)涉及媒体路线，与本次 iOS 发布附件无关。活跃提案中没有同一 iOS 附件决定，仓库没有 rejected 目录。
 
 ## Alternatives considered
 
@@ -26,3 +26,7 @@ Release 使用 `com.rustvnt.remote` 和“VNT Remote”；Debug 保留 `com.rust
 ## Consequences
 
 iOS 与桌面、Android 一起具有可下载且可核对来源的构建入口，Release 与 Debug 不会覆盖彼此的应用数据。CI 增加一个 Mac 构建作业。设备 IPA 需要使用者自行签名；Apple 正式发行和实体设备视频、触摸、键盘、恢复仍分别待完成，不能从打包通过推断。
+
+## Verification
+
+Mac 的两个 Release 目标均构建成功。设备与模拟器归档检查及签名边界验证通过，传回后的独立离线核对也通过；`target/verify040/release040/ios544-result.json` 与 `ios-assets-verified.json` 保留完整结果。Linux 100 的下载表 13 项回归、定向 lint、格式、Shell 与 Python 静态检查通过。GitHub 首轮 Mac 托管作业因 arm64 runner 容量不足而未启动并取消，不能计入构建通过；实际产品验证来自本轮 Mac 构建机。两仓库末次笔记门禁结果保存在 `target/verify040/release040/notes-final.json`。
