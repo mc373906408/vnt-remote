@@ -29,4 +29,6 @@ iOS 与桌面、Android 一起具有可下载且可核对来源的构建入口�
 
 ## Verification
 
+GitHub 的 `53149633073` 在 Xcode 26.6 完成 Rust Release 编译后，因 `lipo -verify_arch` 的参数顺序失败：该选项接收后续架构参数，末尾的静态库路径被识别为未知架构。`build-ios-core.sh` 将输入库放在选项之前，使用 `lipo <输入库> -verify_arch <架构列表>`；继续校验 Xcode 请求的架构，不放宽检查。Mac 上使用真实 `/usr/bin/xcrun` 对设备和模拟器 arm64 库分别验证：要求 arm64 均退出 0，要求缺失的 x86_64 均退出 1。回归和后续 CI 证据保存在 `target/verify040/release040/ci-fix/`。
+
 Mac 的两个 Release 目标均构建成功。设备与模拟器归档检查及签名边界验证通过，传回后的独立离线核对也通过；`target/verify040/release040/ios544-result.json` 与 `ios-assets-verified.json` 保留完整结果。Linux 100 的下载表 13 项回归、定向 lint、格式、Shell 与 Python 静态检查通过。GitHub 首轮 Mac 托管作业因 arm64 runner 容量不足而未启动并取消，不能计入构建通过；实际产品验证来自本轮 Mac 构建机。两仓库末次笔记门禁结果保存在 `target/verify040/release040/notes-final.json`。

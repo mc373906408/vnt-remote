@@ -25,4 +25,4 @@ for arch in ${ARCHS:?Xcode must provide ARCHS}; do
 done
 mkdir -p "$output"
 xcrun lipo -create "$@" -output "$output/libvnt_remote_ios.a"
-xcrun lipo -verify_arch $ARCHS "$output/libvnt_remote_ios.a"
+xcrun lipo "$output/libvnt_remote_ios.a" -verify_arch $ARCHS
