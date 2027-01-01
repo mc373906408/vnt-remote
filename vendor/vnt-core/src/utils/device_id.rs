@@ -2,7 +2,7 @@ use anyhow::Context;
 use std::fs;
 use std::path::PathBuf;
 pub fn get_device_id() -> anyhow::Result<String> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     match machine_uid::get() {
         Ok(id) => return Ok(id),
         Err(e) => {

@@ -15,6 +15,8 @@ pub struct Bootstrap {
 pub struct Metadata {
     pub desktop: String,
     pub monitors: Vec<vnt_capture::MonitorInfo>,
+    #[serde(default)]
+    pub headless: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -37,12 +39,15 @@ pub struct OpenSession {
     pub metadata: bool,
     #[serde(default)]
     pub available_only: bool,
+    #[serde(default)]
+    pub allow_unavailable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 // Bootstrap messages are serialized immediately; keeping the payload inline avoids an extra allocation.
 #[allow(clippy::large_enum_variant)]
 pub enum RootRequest {
+    VirtualMonitor(String),
     Open(OpenSession),
     CaptureBorder(bool),
 }
@@ -83,7 +88,7 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
         } else {
             vnt_capture::enable_service_desktop(secure);
             (
-                vnt_capture::list_monitors()
+                super::virtual_monitor::allow_empty(vnt_capture::list_monitors(), &desktop, false)
                     .map_err(|e| anyhow::anyhow!("Windows 会话 {session}，桌面 {desktop}：{e}"))?,
                 None,
             )
@@ -105,6 +110,7 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
         &Ok::<_, String>(Metadata {
             desktop: desktop.clone(),
             monitors: monitors.clone(),
+            headless: super::virtual_monitor::fallback_only(),
         }),
     )
     .await?;
@@ -215,6 +221,7 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
                 metadata: Metadata {
                     desktop: snapshot.desktop.unwrap_or_default(),
                     monitors: snapshot.monitors,
+                    headless: super::virtual_monitor::fallback_only(),
                 },
                 capture_ready: snapshot.capture_ready,
                 reason: snapshot.error.chars().take(256).collect(),
@@ -239,9 +246,15 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
         }
     });
     let mut tasks = tokio::task::JoinSet::new();
+    let mut display_tasks = tokio::task::JoinSet::new();
     let result = loop {
         tokio::select! {
             _=cancel.cancelled()=>break Ok(()),
+            Some(result) = display_tasks.join_next(), if !display_tasks.is_empty() => {
+                if let Err(e) = result {
+                    tracing::warn!("虚拟屏代理任务异常：{e}");
+                }
+            },
             Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
                 if let Err(e) = result {
                     tracing::warn!("代理会话任务异常：{e}");
@@ -249,6 +262,16 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
             },
             request=requests.recv()=>{
                 let request = match request {
+                    Some(Ok(RootRequest::VirtualMonitor(name)))=>{
+                        anyhow::ensure!(!user && name.starts_with(r"\\.\pipe\VntRemote.Session."),"虚拟屏请求无效");
+                        let cancel = cancel.clone();
+                        display_tasks.spawn(async move {
+                            if let Err(error) = super::virtual_monitor::agent(name, parent, cancel).await {
+                                tracing::warn!("虚拟屏代理结束：{error:#}");
+                            }
+                        });
+                        continue;
+                    }
                     Some(Ok(RootRequest::Open(r))) => r,
                     Some(Ok(RootRequest::CaptureBorder(enabled))) => {
                         vnt_capture::set_capture_border(enabled);
@@ -298,18 +321,19 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
                                         anyhow::bail!("代理已停止");
                                     }
                                     let before = native::desktop_name()?;
-                                    let monitors = tokio::task::spawn_blocking(move || {
-                                        if request.available_only {
+                                    let (monitors, headless) = tokio::task::spawn_blocking(move || {
+                                        let monitors = if request.available_only {
                                             vnt_capture::list_available_monitors()
                                         } else {
                                             vnt_capture::list_monitors()
-                                        }
+                                        };
+                                        (monitors, super::virtual_monitor::fallback_only())
                                     }).await?;
                                     if native::desktop_name().ok().as_ref() == Some(&before) {
-                                        let monitors = monitors.map_err(|error| anyhow::anyhow!(
+                                        let monitors = super::virtual_monitor::allow_empty(monitors, &before, request.allow_unavailable).map_err(|error| anyhow::anyhow!(
                                             "Windows 会话 {session}，桌面 {before}：{error}"
                                         ))?;
-                                        return Ok::<_, anyhow::Error>(Metadata { desktop: before, monitors });
+                                        return Ok::<_, anyhow::Error>(Metadata { desktop: before, monitors, headless });
                                     }
                                     tokio::time::sleep(Duration::from_millis(50)).await;
                                 }
@@ -339,7 +363,9 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
                     if let Err(error) = response { tracing::warn!("显示模式请求失败：{error:#}"); }
                     continue;
                 }
-                if tasks.len() >= crate::server::MAX_CONNECTIONS { continue; }
+                if tasks.len() + display_tasks.len() >= crate::server::MAX_CONNECTIONS {
+                    continue;
+                }
                 let host = host.clone();
                 let boot = boot.clone();
                 let cancel = cancel.clone();
@@ -378,6 +404,16 @@ pub async fn run(name: &str, parent: u32, user: bool) -> anyhow::Result<()> {
     tasks.abort_all();
     audio.stop();
     watcher.abort();
+    // A desktop change can retire this root while Windows is still restoring
+    // the display. Keep the private reply pipe until the broker's deadline.
+    if tokio::time::timeout(super::virtual_monitor::RESTORE_TIMEOUT, async {
+        while display_tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!("等待虚拟屏代理恢复超时");
+    }
     result
 }
 

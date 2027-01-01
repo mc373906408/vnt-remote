@@ -1,3 +1,4 @@
+mod remote_options;
 use crate::AppHandle;
 use cpui::{App, AppControl, Bitmap, Options, Ui, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
@@ -25,6 +26,8 @@ pub(crate) enum UiEvent {
     Audio(Vec<vnt_audio::PlaybackDevice>),
     Finished(Result<String, String>),
     Loaded(Box<AppConfig>),
+    #[cfg(target_os = "macos")]
+    SharingRestored(Result<(), String>),
     Profiles(Vec<LinkConfig>),
     Update(crate::updates::Status),
     #[cfg(any(windows, target_os = "macos"))]
@@ -47,6 +50,10 @@ struct Desktop {
     prefs: Preferences,
     writable: bool,
     device: Device,
+    global_keymap: vnt_client::keymap::Config,
+    device_editor: remote_options::Editor,
+    global_editor: remote_options::Editor,
+    qr: Option<(String, Bitmap)>,
     active_devices: std::collections::HashMap<String, String>,
     audio: Vec<vnt_audio::PlaybackDevice>,
     cfg: AppConfig,
@@ -95,6 +102,10 @@ pub(super) fn run(
     let mut cfg = app.state.config.lock().unwrap().clone();
     cfg.password.clear();
     #[cfg(target_os = "macos")]
+    let restoring = cfg.share_on_startup;
+    #[cfg(not(target_os = "macos"))]
+    let restoring = false;
+    #[cfg(target_os = "macos")]
     if let Err(error) = crate::platform::platform_info() {
         tracing::warn!(%error, "读取 macOS 权限失败");
     }
@@ -102,6 +113,11 @@ pub(super) fn run(
     let poll = refresh.clone();
     let worker = app.clone();
     let task = tokio::spawn(async move {
+        #[cfg(target_os = "macos")]
+        if restoring {
+            let result = commands::server_start(&worker).await;
+            worker.post(UiEvent::SharingRestored(result));
+        }
         loop {
             let result = async {
                 let status = commands::server_status(&worker).await?;
@@ -128,10 +144,14 @@ pub(super) fn run(
             icon,
             page: 0,
             message,
-            pending: false,
+            pending: restoring,
             #[cfg(target_os = "macos")]
             permission_check: Default::default(),
             store,
+            global_keymap: prefs.keymap.clone(),
+            device_editor: Default::default(),
+            global_editor: Default::default(),
+            qr: None,
             prefs,
             writable,
             device,
@@ -231,6 +251,15 @@ impl App for Desktop {
                     Err(error) => self.message = error,
                 },
                 UiEvent::Audio(audio) => self.audio = audio,
+                #[cfg(target_os = "macos")]
+                UiEvent::SharingRestored(result) => {
+                    self.pending = false;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "启动时未能恢复共享");
+                        self.page = 2;
+                        self.message = format!("未恢复共享。{error}");
+                    }
+                }
                 UiEvent::Finished(result) => {
                     self.pending = false;
                     self.message = match result {
@@ -366,7 +395,7 @@ impl Desktop {
     }
 
     fn connect(&mut self, ui: &Ui<'_>) {
-        let params = match self.device.connect(&self.audio) {
+        let mut params = match self.device.connect(&self.audio) {
             Ok(p) => p,
             Err(error) => {
                 self.message = error;
@@ -379,6 +408,9 @@ impl Desktop {
                 (m.bounds.h * m.scale).round() as u32,
             )
         });
+        if self.device.keymap.is_none() {
+            params.keymap = self.prefs.keymap.clone();
+        }
         let id = self.device.id.clone();
         let app = self.app.clone();
         self.run_action("正在打开远程窗口…", async move {
@@ -413,6 +445,7 @@ impl Desktop {
         }
         if self.save(next) {
             self.device = device;
+            self.apply_maps();
         }
     }
     fn connection(&mut self, ui: &mut Ui<'_>) {
@@ -496,6 +529,7 @@ impl Desktop {
                 }
             });
         });
+        self.device_options(ui);
     }
     fn devices(&mut self, ui: &mut Ui<'_>) {
         if self.prefs.devices.is_empty() {
@@ -693,10 +727,38 @@ impl Desktop {
                 ui.checkbox(&mut self.cfg.capture_border, "采集边框");
             });
             #[cfg(target_os = "macos")]
-            self.mac_permissions(ui);
+            {
+                let mut auto = self.app.state.config.lock().unwrap().share_on_startup;
+                ui.row().items_center().gap(12).children(|ui| {
+                    let disabled = self.pending || (!self.status.running && !auto);
+                    if ui
+                        .checkbox(&mut auto, "启动时自动开启共享")
+                        .disabled(disabled)
+                        .changed()
+                    {
+                        let app = self.app.clone();
+                        self.run_action("正在保存启动设置…", async move {
+                            commands::set_startup_sharing(&app, auto).await?;
+                            Ok("启动设置已保存".into())
+                        });
+                    }
+                    ui.text(if self.status.running || auto {
+                        "停止共享时会同时关闭此选项。"
+                    } else {
+                        "请先开启共享。"
+                    })
+                    .muted();
+                });
+                self.mac_permissions(ui);
+            }
         });
         ui.card().gap(10).children(|ui| {
             ui.heading("共享屏幕");
+            ui.row().gap(16).children(|ui|{
+                ui.checkbox(&mut self.cfg.virtual_display,"允许虚拟屏").disabled(!self.cfg.allow_control);
+                ui.checkbox(&mut self.cfg.exclusive_display,"允许独占虚拟屏").disabled(!self.cfg.allow_control || !self.cfg.virtual_display);
+            });
+            if cfg!(windows) && !self.status.installed {ui.text("创建虚拟屏需要 Windows 安装版及显示驱动。").muted();}
             #[cfg(target_os="linux")]
             if vnt_linux::wayland(){ui.text("开启共享时，在系统授权窗口中选择屏幕。系统仅提供屏幕共享时，请关闭允许键鼠控制。").muted();}
             for monitor in &self.status.monitors {
@@ -726,6 +788,7 @@ impl Desktop {
                 if ui.button("保存被控配置").primary().disabled(self.pending).clicked(){self.save_host(false);}
             });
         });
+        self.browser_options(ui);
         if self.status.installed {
             ui.row().items_center().gap(12).children(|ui| {
                 ui.text(format!("Windows 服务  {}", self.status.service_state));
@@ -909,6 +972,7 @@ impl Desktop {
         });
     }
     fn settings(&mut self, ui: &mut Ui<'_>) {
+        self.keymap_settings(ui);
         ui.card().gap(14).children(|ui| {
             ui.heading("外观");
             let mut theme = self.prefs.theme.clone();
@@ -1030,7 +1094,7 @@ fn video_options(ui: &mut Ui<'_>, v: &mut Video, audio: &[vnt_audio::PlaybackDev
             ],
         )
         .w(120);
-        ui.text("编码器");
+        ui.text("被控端编码");
         ui.select(
             &mut v.encoder_mode,
             &[
@@ -1040,6 +1104,7 @@ fn video_options(ui: &mut Ui<'_>, v: &mut Video, audio: &[vnt_audio::PlaybackDev
             ],
         )
         .w(120);
+        #[cfg(any(windows, target_os = "linux"))]
         ui.checkbox(&mut v.hw_decode, "硬件解码");
     });
     ui.row().items_center().gap(12).children(|ui| {

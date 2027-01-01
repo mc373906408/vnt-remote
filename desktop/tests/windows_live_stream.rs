@@ -480,6 +480,7 @@ async fn native_quic_region_delivery() {
     }
     let warmup = start + Duration::from_secs(3);
     let end = start + Duration::from_secs(seconds);
+    let mut unique_frames_by_second = vec![0u32; (end - warmup).as_secs() as usize];
     let mut last_present = warmup;
     let mut route_samples = 0u64;
     let mut last_route_second = None;
@@ -519,6 +520,11 @@ async fn native_quic_region_delivery() {
         let now = tokio::time::Instant::now();
         let returned_us = vnt_proto::transport::now_us();
         first_present_us.get_or_insert(returned_us);
+        // A Present can finish after the deadline. Keep it in the trace for
+        // flip correlation, but only bin submissions in [warmup, end).
+        let steady_second = (warmup..end)
+            .contains(&now)
+            .then(|| (now - warmup).as_secs());
         if record_display {
             // Statistics refer to an earlier flip. Preserve both IDs and both
             // refresh counts so offline analysis can reject ambiguous samples.
@@ -535,7 +541,7 @@ async fn native_quic_region_delivery() {
                 });
             display_samples.push(serde_json::json!({
                 "id": present_id, "captureUs": frame.capture_start_us(), "stamp": stamp,
-                "returnUs": returned_us, "flip": stats
+                "returnUs": returned_us, "flip": stats, "steadySecond": steady_second
             }));
         }
         if now >= end {
@@ -579,7 +585,7 @@ async fn native_quic_region_delivery() {
             moves.push(serde_json::json!({"sentUs":sent_us, "x":x, "y":0.4}));
             next_move = now + Duration::from_millis(200);
         }
-        if now >= warmup {
+        if let Some(second) = steady_second {
             // Measure encoded payload between successful Presents. Exclude
             // startup traffic and the partial interval before the first one.
             payload_end = meter
@@ -590,6 +596,7 @@ async fn native_quic_region_delivery() {
                 .capture_start_us()
                 .is_some_and(|t| t != 0 && captures.insert(t))
             {
+                unique_frames_by_second[second as usize] += 1;
                 if let Some(age) = frame.capture_age_us(returned_us) {
                     capture_to_present.push(age);
                 }
@@ -723,6 +730,7 @@ async fn native_quic_region_delivery() {
             "hardwareEncode": info.hardware, "decoder": stats.decoder_name,
             "hardwareDecode": stats.hardware_decode, "seconds": duration,
             "uniqueFrames": captures.len(), "uniqueFps": capture_fps,
+            "uniqueFramesBySecond": unique_frames_by_second,
             "presentedFrames": submitted, "presentedFps": fps, "maxRttMs": rtt,
             "connectUs": connect_us, "firstPresentUs": first_present_us,
             "largestGapMs": largest_gap.as_secs_f64() * 1000.0, "gapsOver50Ms": long_gaps,

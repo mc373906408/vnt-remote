@@ -23,9 +23,40 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+pub(crate) struct KeyboardRoute {
+    pub screens: crate::client::screens::State,
+    pub target: crate::client::ScreenInputTarget,
+    pub enabled: Arc<AtomicBool>,
+}
+
+impl KeyboardRoute {
+    fn id(&self) -> (u32, u32, u64) {
+        (
+            self.target.stream_id,
+            self.target.generation,
+            self.target.revision,
+        )
+    }
+
+    fn input(&self, event: ControlMessage) -> Option<ControlMessage> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        crate::client::screens::input(&self.screens, event, Some(self.id()))
+    }
+}
+
+#[derive(Default)]
+struct KeyCounts {
+    received: u64,
+    route_rejected: u64,
+    queued: u64,
+    queue_failed: u64,
+}
+
 struct Capture {
-    screens: Option<crate::client::screens::State>,
-    target: Option<crate::client::ScreenInputTarget>,
+    route: Option<KeyboardRoute>,
+    counts: KeyCounts,
     hwnd: usize,
     area: Arc<Mutex<KeyboardCaptureArea>>,
     active: Arc<AtomicBool>,
@@ -68,47 +99,39 @@ unsafe fn own_raw_mouse(window: HWND, enabled: bool) -> windows::core::Result<()
     Ok(())
 }
 
+pub(crate) fn pointer_inside(window: usize, area: KeyboardCaptureArea) -> bool {
+    unsafe {
+        let hwnd = HWND(window as *mut _);
+        if window == 0 || GetForegroundWindow() != hwnd {
+            return false;
+        }
+        if area.relative {
+            return true;
+        }
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).is_ok()
+            && GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd
+            && ScreenToClient(hwnd, &mut point).as_bool()
+            && (area.left..area.right).contains(&point.x)
+            && (area.top..area.bottom).contains(&point.y)
+    }
+}
+
 impl Capture {
     fn pointer_window(&self) -> usize {
         #[cfg(test)]
         if let Some(window) = self.pointer_override {
             return window;
         }
-        unsafe {
-            if self.area.lock().unwrap().relative {
-                return if GetForegroundWindow().0 as usize == self.hwnd {
-                    self.hwnd
-                } else {
-                    usize::MAX
-                };
-            }
-            let mut point = POINT::default();
-            if self.hwnd == 0 || GetCursorPos(&mut point).is_err() {
-                return usize::MAX;
-            }
-            let hwnd = HWND(self.hwnd as *mut _);
-            if GetAncestor(WindowFromPoint(point), GA_ROOT) != hwnd
-                || !ScreenToClient(hwnd, &mut point).as_bool()
-            {
-                return usize::MAX;
-            }
-            let area = *self.area.lock().unwrap();
-            if point.x >= area.left
-                && point.x < area.right
-                && point.y >= area.top
-                && point.y < area.bottom
-            {
-                self.hwnd
-            } else {
-                usize::MAX
-            }
+        let area = *self.area.lock().unwrap();
+        if pointer_inside(self.hwnd, area) {
+            self.hwnd
+        } else {
+            usize::MAX
         }
     }
 
-    fn send(&mut self, scancode: u32, extended: bool, down: bool) {
-        if !self.connected.load(Ordering::Acquire) {
-            return;
-        }
+    fn send(&mut self, scancode: u32, extended: bool, down: bool) -> bool {
         let event = pb::InputEvent {
             order: None,
             ev: Some(pb::input_event::Ev::Key(pb::KeyEvent {
@@ -117,54 +140,48 @@ impl Capture {
                 down,
             })),
         };
-        self.send_event(event);
+        self.send_event(event)
     }
 
-    fn send_event(&mut self, event: pb::InputEvent) {
+    fn send_event(&mut self, event: pb::InputEvent) -> bool {
         if !self.connected.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         // Never block the low-level hook. A dropped edge needs a reset, but a
         // late heartbeat during teardown must not report an input failure.
         let heartbeat = matches!(event.ev, Some(pb::input_event::Ev::Heartbeat(_)));
-        let message = if let Some(screens) = &self.screens {
-            let route = {
-                let state = screens.lock().unwrap();
-                if self.target.is_some_and(|target| {
-                    state.active_stream_id != target.stream_id
-                        || !state.screens.iter().any(|s| {
-                            s.stream_id == target.stream_id
-                                && s.generation == target.generation
-                                && s.available
-                        })
-                }) {
-                    return;
+        let key = matches!(event.ev, Some(pb::input_event::Ev::Key(_)));
+        let mut message = ControlMessage::InputEvent(event);
+        if let Some(route) = &self.route {
+            let Some(packet) = route.input(message) else {
+                if key {
+                    self.counts.route_rejected += 1;
                 }
-                state
-                    .screens
-                    .iter()
-                    .find(|screen| screen.stream_id == state.active_stream_id)
-                    .map(|screen| (screen.stream_id, screen.generation, state.revision))
+                return false;
             };
-            crate::client::screens::input(screens, ControlMessage::InputEvent(event), route)
-        } else {
-            Some(ControlMessage::InputEvent(event))
-        };
-        let Some(message) = message else {
-            return;
-        };
-        self.enqueue(message, heartbeat);
+            message = packet;
+        }
+        let queued = self.enqueue(message, heartbeat);
+        if key {
+            if queued {
+                self.counts.queued += 1;
+            } else {
+                self.counts.queue_failed += 1;
+            }
+        }
+        queued
     }
 
-    fn enqueue(&mut self, message: ControlMessage, heartbeat: bool) {
+    fn enqueue(&mut self, message: ControlMessage, heartbeat: bool) -> bool {
         match self.tx.try_send(message) {
-            Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(_)) if heartbeat => return,
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Full(_)) if heartbeat => return false,
             Err(mpsc::error::TrySendError::Full(_)) => self.failed = true,
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
         self.active.store(false, Ordering::Release);
         unsafe { PostQuitMessage(0) };
+        false
     }
 
     fn release(&mut self) {
@@ -174,12 +191,8 @@ impl Capture {
     }
     fn reset(&mut self) {
         self.release();
-        if let Some(screens) = &self.screens {
-            if let Some(reset) = crate::client::screens::input(
-                screens,
-                ControlMessage::ResetInput(Default::default()),
-                self.target.map(|t| (t.stream_id, t.generation, t.revision)),
-            ) {
+        if let Some(route) = &self.route {
+            if let Some(reset) = route.input(ControlMessage::ResetInput(Default::default())) {
                 self.enqueue(reset, false);
             }
         }
@@ -191,18 +204,7 @@ impl Capture {
             self.pressed.clear();
             return false;
         }
-        let owns_screen = self.target.is_none_or(|target| {
-            self.screens.as_ref().is_some_and(|screens| {
-                let state = screens.lock().unwrap();
-                state.active_stream_id == target.stream_id
-                    && state.screens.iter().any(|s| {
-                        s.stream_id == target.stream_id
-                            && s.generation == target.generation
-                            && s.available
-                    })
-            })
-        });
-        if !self.active.load(Ordering::Acquire) || pointer_window != self.hwnd || !owns_screen {
+        if !self.active.load(Ordering::Acquire) || pointer_window != self.hwnd {
             self.release();
             return false;
         }
@@ -216,16 +218,17 @@ impl Capture {
         let Some(scan) = scan_code(key) else {
             return false;
         };
+        self.counts.received += 1;
+        if !down && !self.pressed.remove(&scan) {
+            // Pass through the release of a key pressed outside this capture.
+            return false;
+        }
+        if !self.send(scan.0, scan.1, down) {
+            self.pressed.clear();
+            return false;
+        }
         if down {
             self.pressed.insert(scan);
-            self.send(scan.0, scan.1, true);
-        } else if self.pressed.remove(&scan) {
-            self.send(scan.0, scan.1, false);
-        } else {
-            // A down may have reached the webview before capture was enabled,
-            // or after Windows skipped/removed the hook. Let its matching up
-            // use that same DOM path instead of swallowing the only release.
-            return false;
         }
         true
     }
@@ -271,15 +274,9 @@ unsafe extern "system" fn raw_mouse_window(
                         return;
                     }
                     let route = capture
-                        .screens
+                        .route
                         .as_ref()
-                        .and_then(|s| {
-                            let s = s.lock().unwrap();
-                            s.screens
-                                .iter()
-                                .find(|v| v.stream_id == s.active_stream_id && v.available)
-                                .map(|v| (v.stream_id, v.generation, s.revision))
-                        })
+                        .map(KeyboardRoute::id)
                         .unwrap_or_default();
                     let total = RELATIVE.with_borrow_mut(|(previous, total)| {
                         if *previous != route {
@@ -362,8 +359,7 @@ impl KeyboardCapture {
         area: KeyboardCaptureArea,
         tx: mpsc::Sender<ControlMessage>,
         connected: Arc<AtomicBool>,
-        screens: crate::client::screens::State,
-        target: Option<crate::client::ScreenInputTarget>,
+        route: KeyboardRoute,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         let hwnd = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize;
@@ -380,9 +376,9 @@ impl KeyboardCapture {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 CAPTURE.with_borrow_mut(|slot| {
                     *slot = Some(Capture {
-                        screens: Some(screens),
+                        route: Some(route),
+                        counts: KeyCounts::default(),
                         hwnd,
-                        target,
                         area: bounds,
                         active: enabled,
                         tx,
@@ -456,7 +452,6 @@ impl KeyboardCapture {
                                     capture.pressed.clear();
                                 }
                                 let active = capture.pointer_window() == capture.hwnd
-                                    && GetForegroundWindow().0 as usize == capture.hwnd
                                     && capture.active.load(Ordering::Acquire);
                                 let relative = active && capture.area.lock().unwrap().relative;
                                 if let Err(error) = own_raw_mouse(raw_window, relative) {
@@ -501,6 +496,17 @@ impl KeyboardCapture {
                 let failed = CAPTURE.with_borrow_mut(|slot| {
                     let mut capture = slot.take().unwrap();
                     capture.reset();
+                    let counts = capture.counts;
+                    if counts.received != 0 {
+                        tracing::info!(
+                            target_screen = ?capture.route.as_ref().map(KeyboardRoute::id),
+                            received = counts.received,
+                            route_rejected = counts.route_rejected,
+                            queued = counts.queued,
+                            queue_failed = counts.queue_failed,
+                            "键盘捕获统计"
+                        );
+                    }
                     capture.failed
                 });
                 if failed {
@@ -557,6 +563,7 @@ mod tests {
     fn child_capture_rejects_other_screens_and_changed_generations_without_misrouting_releases() {
         let (tx, mut rx) = mpsc::channel(16);
         let screens = Arc::new(Mutex::new(pb::ScreensState {
+            display_error: String::new(),
             revision: 7,
             active_stream_id: 2,
             screens: vec![pb::ScreenInfo {
@@ -567,12 +574,16 @@ mod tests {
             }],
         }));
         let mut capture = Capture {
-            screens: Some(screens.clone()),
-            target: Some(crate::client::ScreenInputTarget {
-                stream_id: 2,
-                generation: 3,
-                revision: 7,
+            route: Some(KeyboardRoute {
+                screens: screens.clone(),
+                enabled: Arc::new(AtomicBool::new(true)),
+                target: crate::client::ScreenInputTarget {
+                    stream_id: 2,
+                    generation: 3,
+                    revision: 7,
+                },
             }),
+            counts: Default::default(),
             hwnd: 42,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),
@@ -616,6 +627,27 @@ mod tests {
             rx.try_recv().is_err(),
             "a replacement capture generation must not inherit a stale hook"
         );
+        screens.lock().unwrap().screens[0].generation = 3;
+        assert!(!capture.route(&key, true, 42), "stale revision");
+        let route = capture.route.as_mut().unwrap();
+        route.target.revision = 8;
+        let enabled = route.enabled.clone();
+        enabled.store(false, Ordering::Release);
+        assert!(!capture.route(&key, true, 42), "switch pending");
+        assert!(rx.try_recv().is_err());
+        enabled.store(true, Ordering::Release);
+        for down in [true, false] {
+            assert!(capture.route(&key, down, 42));
+            let ControlMessage::ScreenPacket(packet) = rx.try_recv().unwrap() else {
+                panic!("expected refreshed screen route");
+            };
+            assert_eq!(
+                (packet.stream_id, packet.generation, packet.revision),
+                (2, 3, 8)
+            );
+        }
+        assert_eq!(capture.counts.route_rejected, 4);
+        assert_eq!(capture.counts.queued, 3);
     }
 
     #[test]
@@ -623,8 +655,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let connected = Arc::new(AtomicBool::new(true));
         let mut capture = Capture {
-            screens: None,
-            target: None,
+            route: None,
+            counts: Default::default(),
             hwnd: 42,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),
@@ -670,8 +702,8 @@ mod tests {
     fn forwards_other_software_injection_but_consumes_our_own_tag_without_feedback() {
         let (tx, mut rx) = mpsc::channel(16);
         let mut capture = Capture {
-            screens: None,
-            target: None,
+            route: None,
+            counts: Default::default(),
             hwnd: 42,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),
@@ -727,8 +759,15 @@ mod tests {
             test_area(),
             tx,
             Arc::new(AtomicBool::new(true)),
-            Default::default(),
-            None,
+            KeyboardRoute {
+                screens: Default::default(),
+                target: crate::client::ScreenInputTarget {
+                    stream_id: 1,
+                    generation: 1,
+                    revision: 1,
+                },
+                enabled: Arc::new(AtomicBool::new(true)),
+            },
             || {},
         )
         .expect("Windows keyboard hook must install successfully");
@@ -740,8 +779,8 @@ mod tests {
     fn keyup_without_a_native_keydown_passes_through_to_the_dom() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut capture = Capture {
-            screens: None,
-            target: None,
+            route: None,
+            counts: Default::default(),
             hwnd: 42,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),
@@ -783,8 +822,8 @@ mod tests {
         // Inject only the pointer hit-test; all callback routing remains real.
         CAPTURE.with_borrow_mut(|slot| {
             *slot = Some(Capture {
-                screens: None,
-                target: None,
+                route: None,
+                counts: Default::default(),
                 hwnd: 42,
                 area: Arc::new(Mutex::new(test_area())),
                 active: Arc::new(AtomicBool::new(true)),
@@ -829,8 +868,8 @@ mod tests {
     fn alt_tab_repeats_in_order_and_focus_loss_releases_the_modifier() {
         let (tx, mut rx) = mpsc::channel(16);
         let mut capture = Capture {
-            screens: None,
-            target: None,
+            route: None,
+            counts: Default::default(),
             hwnd: 42,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),
@@ -911,8 +950,8 @@ mod tests {
     fn releases_each_held_key_and_treats_congestion_as_failure() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut capture = Capture {
-            screens: None,
-            target: None,
+            route: None,
+            counts: Default::default(),
             hwnd: 0,
             area: Arc::new(Mutex::new(test_area())),
             active: Arc::new(AtomicBool::new(true)),

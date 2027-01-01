@@ -105,6 +105,10 @@ use crate::*;
 pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+#[cfg(not(target_os = "macos"))]
+pub(super) use accesskit::Tree as TreeInfo;
+#[cfg(target_os = "macos")]
+pub(super) use accesskit::TreeInfo;
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -580,7 +584,7 @@ impl A11yNodeBuilder {
         let nodes = std::mem::take(&mut self.all_nodes);
         let update = TreeUpdate {
             nodes,
-            tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+            tree: Some(TreeInfo::new(ROOT_NODE_ID)),
             tree_id: accesskit::TreeId::ROOT,
             focus,
         };

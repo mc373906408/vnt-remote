@@ -7,11 +7,13 @@ pub mod region;
 pub mod resolution;
 pub mod screens;
 pub mod server;
+mod virtual_display;
 #[cfg(windows)]
 pub mod windows;
 pub use vnt_proto::{EventSink, NoopEventSink};
 
 pub mod status;
+pub use vnt_webrtc as web;
 #[cfg(windows)]
 pub use windows::store;
 #[cfg(unix)]

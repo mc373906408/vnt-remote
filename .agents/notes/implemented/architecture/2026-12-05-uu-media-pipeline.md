@@ -32,7 +32,7 @@ Windows 会话构造曾先创建 MF，默认适配器初始化失败时也会先
 
 ## Decision
 
-Windows 使用 D3D11VA 和 D3D11，macOS 使用 VideoToolbox 和 Metal。独立四槽 GPU 展示纹理池隔离解码参考帧。两端将视频与控件提交到同一 GPUI 窗口表面。缺少显示时间戳时实际显示项为空。硬解失败保留同格式软解。窗口与视口归属见 [GPUI 远控窗口](2026-12-10-gpui-remote-windows.md)。
+Windows 使用 D3D11VA 和 D3D11，macOS 使用 VideoToolbox 和 Metal。独立四槽 GPU 展示纹理池隔离解码参考帧。两端将视频与控件提交到同一 GPUI 窗口表面。缺少显示时间戳时实际显示项为空。Windows 和 Linux 保留同格式软件解码回退。macOS 只协商探测成功的硬件解码格式，解码失败时沿用硬件恢复路径。移动端的候选选择见[共享移动核心](2026-12-30-shared-mobile.md)。窗口与视口归属见 [GPUI 远控窗口](2026-12-10-gpui-remote-windows.md)。
 
 DXGI 优先，WGC/GDI 仅在启动时按能力兜底。会话保持已选 DXGI 后端；DXGI 指针已嵌入帧时通过帧标记避免重复叠加，不为分离指针而运行时切换到较慢采集路径，见 [DXGI 原生采集优先](../bug-fix/2026-12-17-windows-dxgi-capture-priority.md)。GPU 完成裁剪、缩放和 NV12 转换。Windows 会话在首帧配置时按采集适配器尝试 NVENC/AMF/QSV，随后尝试默认适配器。原生创建或配置失败后才创建 MF，再回退同格式软件。启动只对原生样本未验证通过的格式探测 MF。HDR 与 4:4:4 使用上层的带原因格式降级。重配区分热应用与重建，全部候选失败时保留原实例与已应用的参数。采集率与提交率分离。桌面会话始终请求编码器速度档；拥塞恢复和静止画面刷新不得切回均衡档。网络自适应只调整码率、帧率和分辨率，避免编码复杂度在高帧率链路上成为持续瓶颈。
 
@@ -68,7 +68,11 @@ QSV 的 H.264 CBR 输出在原生层复制前裁剪 Annex B 最后一段连续�
 
 `crates/vnt-render` 管理进程内 FFmpeg 解码和 GPU 绘制。`src-tauri/src/video.rs` 管理有界媒体队列，`gpui_viewer.rs` 管理窗口、流归属和输入。设备管理通过 Tauri 命令打开远控窗口，GPU 句柄与 AVFrame 保持在 Rust 原生链路内。Android 使用原生媒体实现，`dragFullWindows` 默认 false。
 
-Android 的 MediaCodec 错误按 renderer revision 隔离：Surface 销毁或替换后，旧实例返回的错误必须在状态锁内确认归属，过期结果不修改新代次的队列、失败标记或停滞次数。当前代次的真实错误继续按原规则恢复，不能在每次队列恢复重建时清零计数，否则连续三次停滞的回退失效。`abandoned_surface_error_cannot_fail_the_replacement_or_spend_its_retry` 回归覆盖旧错误隔离与当前错误恢复。
+Android 的 MediaCodec 错误按 renderer revision 隔离。解码线程在状态锁内确认错误归属，旧实例的回调不能修改新目标的队列、失败标记或停滞次数。连续停滞次数跟随当前会话、Surface、活动流和解码配置。更换任一目标或成功出帧时清零。同一目标内的恢复也会递增 revision，但保留计数，到第三次连续停滞才切换解码器。把计数留在线程局部变量会让新会话继承上次的失败。每次 revision 变化都清零又会让连续失败的解码器无限重建。
+
+`abandoned_surface_error_cannot_fail_the_replacement_or_spend_its_retry` 覆盖过期错误隔离。`decoder_fallback_starts_with_a_fresh_stall_budget` 在两个会话中分别连续注入三次停滞，检查两次重建与第三次回退。[移动端会话](2026-12-30-shared-mobile.md)记录解码器耗尽时的关闭通知。
+
+Android 的 `client://decoder` 事件从实际创建解码器的配置快照返回 `streamId`、`generation` 和 `decoderRevision`，连接 epoch 继续由共享会话封装。Kotlin 当前屏幕状态可能已经进入下一媒体代次，不能用它反推异步解码回调的归属。缩放验收在首帧后记录实际已初始化的目标；当前目标不允许额外初始化，后续单调递增的媒体代次各允许首次初始化一次。回到旧媒体代次、同代次重复初始化和目标缺失仍判为失败。主机自适应更换编码配置时的合法初始化不占用本地布局的重建预算，压缩队列积压仍沿用下文的原实例刷新规则。该事件是进程内诊断，不增加网络协议字段。
 
 Android 保留 3 帧、16 MiB、100 ms 的压缩队列上限。模拟器连续缩放时，两次“解码输入积压”后均创建了新 MediaCodec，主机在这段时间只发送过初始配置。队列的重置次数与 renderer revision 独立。积压只使旧参考链失效。解码线程丢弃待提交帧，清理时间戳并在锁外对用过的同步解码器调用 `AMediaCodec_flush`。首个输出或格式通知前刷新时，需在新关键帧之前重新提交配置数据。[Android MediaCodec 刷新约束](https://developer.android.com/reference/android/media/MediaCodec#flush%28%29)
 

@@ -8,6 +8,8 @@ Status: implemented
 
 ## Decision
 
+移动端会话包边界与 iOS 接入见[共享移动核心与界面](../architecture/2026-12-30-shared-mobile.md)。本篇的 Android 整帧、SDR 4:2:0 和 QUIC 握手约束继续适用。
+
 Android 使用真实系统标识。共享客户端构造 Hello、普通被控端和 Windows 服务接收 Hello 时都通过 `system::video_capabilities` 将 Android 的扩展视频能力置零。区域、分档和双图集需要持久画布，当前手机解码器直接输出到 Surface，只接收整幅 SDR 4:2:0 视频。编码格式、帧率、VNT 选路及文本剪贴板独立协商。
 
 控制端和被控端都使用协议 5。外部会话继续校验 QUIC、FEC 版本、访问密码和会话参数。Android 的旧协议版本仍须升级。桌面接收端按已声明的能力协商。

@@ -32,17 +32,37 @@ pub async fn connect_with_media(
     prepared: Option<vnt_net::overlay::Prepared>,
     media: Option<Arc<dyn vnt_client::bridge::MediaSink>>,
 ) -> Result<(ClientHandle, ClientSessionInfo), String> {
+    connect_with_media_and_cancel(
+        sink,
+        params,
+        clipboard,
+        prepared,
+        media,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn connect_with_media_and_cancel(
+    sink: Arc<dyn EventSink>,
+    params: ConnectParams,
+    clipboard: Arc<crate::clipboard::ClipboardService>,
+    prepared: Option<vnt_net::overlay::Prepared>,
+    media: Option<Arc<dyn vnt_client::bridge::MediaSink>>,
+    cancelled: tokio_util::sync::CancellationToken,
+) -> Result<(ClientHandle, ClientSessionInfo), String> {
     let outputs = vnt_client::platform::Outputs {
         client_name: "vnt-remote native".into(),
         media,
         audio: Arc::new(DesktopAudio),
     };
-    let (handle, info) = vnt_client::connect_with(
+    let (handle, info) = vnt_client::connect_with_cancel(
         sink,
         params,
         Arc::new(DesktopClipboard(clipboard)),
         outputs,
         prepared,
+        cancelled,
     )
     .await?;
     Ok((handle, info))

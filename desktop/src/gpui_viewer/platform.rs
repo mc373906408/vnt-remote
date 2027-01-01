@@ -85,6 +85,10 @@ mod native {
             unsafe { IsIconic(HWND(self.0 as *mut _)).as_bool() }
         }
 
+        pub(crate) fn pointer_inside(&self, area: KeyboardCaptureArea) -> bool {
+            crate::keyboard::pointer_inside(self.0, area)
+        }
+
         pub(crate) fn toggle_maximized(&self, window: &Window) {
             if window.is_maximized() {
                 let _ = unsafe { ShowWindowAsync(HWND(self.0 as *mut _), SW_RESTORE) };
@@ -105,8 +109,11 @@ mod native {
                 area,
                 handle.control_tx.clone(),
                 handle.control_flag(),
-                handle.screens.clone(),
-                route,
+                crate::keyboard::KeyboardRoute {
+                    screens: handle.screens.clone(),
+                    target: route.ok_or("屏幕尚未就绪")?,
+                    enabled: handle.screen_input_enabled.clone(),
+                },
                 move || fail(),
             )
         }

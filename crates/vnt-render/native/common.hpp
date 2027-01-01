@@ -49,6 +49,9 @@ static AVPixelFormat select_format(AVCodecContext *ctx, const AVPixelFormat *for
 extern "C" void *vnt_decoder_create(const char *name, uint32_t width, uint32_t height,
                                      int hardware, void *device, char *error, size_t capacity) {
     try {
+#ifdef __APPLE__
+        if (!hardware) throw std::runtime_error("VideoToolbox hardware decoding is required");
+#endif
         if (std::getenv("VNT_VIDEO_FFMPEG_DEBUG")) av_log_set_level(AV_LOG_DEBUG);
         auto decoder = std::make_unique<VideoDecoder>();
         const char *implementation = !hardware && !std::strcmp(name, "av1") ? "libdav1d" :
@@ -132,6 +135,8 @@ extern "C" int vnt_decoder_receive(void *opaque, void **out, VntFrameInfo *info,
         info->full_range = av->color_range == AVCOL_RANGE_JPEG;
         info->matrix = av->colorspace == AVCOL_SPC_BT470BG || av->colorspace == AVCOL_SPC_SMPTE170M ? 1 :
                        av->colorspace == AVCOL_SPC_BT2020_NCL ? 2 : 0;
+        if (decoder->hardware_format != AV_PIX_FMT_NONE && av->format != decoder->hardware_format)
+            throw std::runtime_error("Hardware decoder returned a software frame");
         if (av->format == decoder->hardware_format) {
             decoder->gpu->verify(decoder->codec);
             frame->gpu = decoder->gpu->import(av, *info, required != 0);

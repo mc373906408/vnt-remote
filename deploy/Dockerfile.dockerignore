@@ -1,0 +1,16 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/**
+!vendor/**
+!desktop/Cargo.toml
+!desktop/src/**
+!desktop/icons/64x64.png
+!vnt-signal
+!web/**
+!deploy/Caddyfile
+**/target/
+**/node_modules/
+**/.git/
+**/.env*
+web/src/generated/

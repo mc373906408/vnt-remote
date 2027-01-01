@@ -103,6 +103,7 @@ async fn multiscreen_recovery_replays_only_open_routes_and_gates_each_reference_
     };
     server
         .send(&Msg::ScreensState(pb::ScreensState {
+            display_error: String::new(),
             revision: 1,
             active_stream_id: 1,
             screens: vec![info(1), info(2)],
@@ -138,6 +139,7 @@ async fn multiscreen_recovery_replays_only_open_routes_and_gates_each_reference_
     }
     server
         .send(&Msg::ScreensState(pb::ScreensState {
+            display_error: String::new(),
             revision: 2,
             active_stream_id: 2,
             screens: vec![info(2)],

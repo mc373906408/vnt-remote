@@ -134,6 +134,7 @@ enum EncoderMode {
 }
 
 message Hello {
+  VirtualDisplay virtual_display = 29;
   reserved 25;
   bool view_only = 28; // Request stricter access; never overrides a view-only host.
   EncoderMode encoder_mode = 24; // Host encoder constraint for this session
@@ -189,6 +190,7 @@ enum HostEdition {
 
 // S→C 握手成功
 message Welcome {
+  VirtualDisplay virtual_display = 28;
   reserved 26;
   EncoderMode encoder_mode = 25; // Echo the accepted constraint
   string video_format_reason = 24;
@@ -232,6 +234,7 @@ message ScreenPacket {
   uint64 revision = 4; // Input ownership revision; telemetry uses zero.
 }
 message ScreenInfo {
+  VirtualDisplay virtual_display = 15;
   string video_format_reason = 13;
   VideoFormat video_format = 11;
   uint64 epoch = 12;
@@ -247,13 +250,22 @@ message ScreenInfo {
   uint32 generation = 10;
   uint32 video_capabilities = 14;
 }
+message VirtualDisplay {
+  string mode = 1; // auto, extend, exclusive, off
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 hz = 4;
+  bool hi_dpi = 5;
+}
 message ScreenCommand {
-  enum Action { SELECT = 0; CLOSE = 1; }
+  enum Action { SELECT = 0; CLOSE = 1; VIRTUAL = 2; }
+  VirtualDisplay virtual_display = 4;
   Action action = 1;
   uint32 stream_id = 2;
   uint64 revision = 3;
 }
 message ScreensState {
+  string display_error = 4;
   uint64 revision = 1;
   uint32 active_stream_id = 2;
   repeated ScreenInfo screens = 3;

@@ -50,6 +50,8 @@ async fn negotiated_fec_repairs_quic_video_and_preserves_raw_loss() {
     let (connection, info) = client::connect_split(
         events.clone(),
         client::ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,

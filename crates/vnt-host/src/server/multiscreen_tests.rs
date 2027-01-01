@@ -80,6 +80,7 @@ async fn native_full_display_and_region_stream_concurrently() {
     collect(&mut receiver, &[1, 2]).await;
     client
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
+            virtual_display: None,
             action: 0,
             stream_id: 2,
             revision: 0,
@@ -100,6 +101,7 @@ async fn native_full_display_and_region_stream_concurrently() {
     collect(&mut receiver, &[1, 2]).await;
     client
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
+            virtual_display: None,
             action: 1,
             stream_id: 1,
             revision: 0,
@@ -272,6 +274,7 @@ async fn exercise(depth: u32) {
     );
     first
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
+            virtual_display: None,
             action: 1,
             stream_id: 1,
             revision: 0,
@@ -294,6 +297,7 @@ async fn exercise(depth: u32) {
     collect(&mut other, &[1, 2]).await;
     first
         .send(&ControlMessage::ScreenCommand(pb::ScreenCommand {
+            virtual_display: None,
             action: 1,
             stream_id: 2,
             revision: state.revision,

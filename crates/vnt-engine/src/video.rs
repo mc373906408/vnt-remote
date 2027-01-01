@@ -44,10 +44,14 @@ pub async fn negotiate_on(
             c["codec"] == codec.as_str() && (c["hardware"] == true || c["software"] == true)
         })
     });
-    params.hardware_codecs.retain(|codec| {
-        caps.iter()
-            .any(|c| c["codec"] == codec.as_str() && c["hardware"] == true)
-    });
+    if vnt_render::SOFTWARE_DECODE_SUPPORTED {
+        params.hardware_codecs.retain(|codec| {
+            caps.iter()
+                .any(|c| c["codec"] == codec.as_str() && c["hardware"] == true)
+        });
+    } else {
+        params.hardware_codecs.clone_from(&params.codecs);
+    }
     params.hevc444 = params.hardware_codecs.iter().any(|c| c == "hevc")
         && caps
             .iter()

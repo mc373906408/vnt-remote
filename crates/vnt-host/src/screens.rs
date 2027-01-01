@@ -350,6 +350,15 @@ impl Worker {
         ))
     }
 
+    // Browsers publish one track. Newly attached workers also read this flag.
+    fn set_browser_visibility(&mut self, active: u32) {
+        let background = self.target.info.stream_id != active;
+        if self.background != background {
+            self.background = background;
+            self.send(Msg::ScreenThrottle(pb::ScreenThrottle { background }));
+        }
+    }
+
     fn send(&self, msg: Msg) {
         if let Some(tx) = &self.outgoing {
             if tx.try_send(msg).is_err() {
@@ -360,6 +369,8 @@ impl Worker {
 }
 
 pub struct Transport {
+    pub(crate) display: crate::virtual_display::Session,
+    pub(crate) browser: bool,
     pub moves: Option<tokio::sync::watch::Receiver<Option<pb::ScreenPacket>>>,
     pub session_id: u32,
     pub udp: Option<Arc<UdpSocket>>,
@@ -434,6 +445,7 @@ fn changes_screen_route(message: &Msg) -> bool {
 
 fn state(workers: &[Worker], active: u32, revision: u64) -> Msg {
     Msg::ScreensState(pb::ScreensState {
+        display_error: String::new(),
         revision,
         active_stream_id: active,
         screens: workers
@@ -669,7 +681,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     for worker in &mut workers {
         worker.target.info.video_capabilities = video_capabilities;
     }
-    let owner = workers
+    let mut owner = workers
         .iter()
         .position(|w| w.target.info.available)
         .ok_or("所有采集目标均不可用")?;
@@ -744,6 +756,8 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     };
     let mut welcome = first.backend.as_ref().unwrap().welcome.clone();
     welcome.session_id = transport.session_id;
+    welcome.virtual_display = transport.display.active();
+    welcome.capabilities |= transport.display.capabilities;
     welcome.transport = hello.transport;
     welcome.fec_version = if fec.is_some() {
         vnt_net::fec::VERSION
@@ -767,6 +781,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         .send(&Msg::Welcome(welcome))
         .await
         .map_err(|e| e.to_string())?;
+    transport.display.connected();
     let (mut reader, mut writer) = remote.into_split();
     let mut active = first.target.info.stream_id;
     let mut revision = 1;
@@ -782,14 +797,8 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
     let mut last_heartbeat = tokio::time::Instant::now();
     let established_at = last_heartbeat;
     let mut input_order = vnt_proto::input::Receiver::default();
-    let mut input_route = (
-        active,
-        workers
-            .iter()
-            .find(|w| w.target.info.stream_id == active)
-            .map_or(0, |w| w.target.info.generation),
-        revision,
-    );
+    let mut input_route = (0, 0, 0);
+    let mut display_change: Option<(CancellationToken, crate::virtual_display::Change)> = None;
     loop {
         let route = (
             active,
@@ -802,12 +811,64 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
         if input_route != route {
             input_route = route;
             input_order = Default::default();
+            if transport.browser {
+                for worker in &mut workers {
+                    worker.set_browser_visibility(active);
+                }
+            }
         }
+        let display_deadline = transport
+            .display
+            .reconnect_deadline()
+            .filter(|_| display_change.is_some() || transport.display.active().is_some());
         tokio::select! {
             biased;
             _=transport.cancel.cancelled()=>break,
+            _=async {
+                match display_deadline {
+                    Some(deadline)=>tokio::time::sleep_until(deadline).await,
+                    None=>std::future::pending().await,
+                }
+            }=>{
+                tracing::info!(code="DISPLAY_RECONNECT_EXPIRED",session_id=transport.session_id,"控制通道失联 15 秒，恢复显示布局");
+                break;
+            }
+            changed=async {
+                match &mut display_change {
+                    Some((_, change)) => change.await,
+                    None => std::future::pending().await,
+                }
+            }=>{
+                display_change=None;
+                let (display, result)=changed;
+                transport.display=display;
+                let Some(result)=result else {break;};
+                let error=match result {
+                    Ok((targets, display_error))=>{
+                        let generation=workers.iter().map(|w|w.target.info.generation).max().unwrap_or(0).saturating_add(1);
+                        workers=targets.into_iter().map(|mut t|{
+                            t.info.generation=generation;t.info.available=false;t.info.video_capabilities=video_capabilities;
+                            Worker::new(t,hello.bitrate_kbps)
+                        }).collect();
+                        owner=0;active=workers[0].target.info.stream_id;next=0;
+                        inner_hello.resolution_mode=if hello.resolution_mode==2 {1}else{hello.resolution_mode};
+                        display_error
+                    }
+                    Err(e)=>{
+                        for w in &mut workers {
+                            w.target.info.reason="虚拟屏切换失败，正在恢复画面".into();
+                            w.retry=tokio::time::Instant::now();
+                        }
+                        format!("{e:#}")
+                    }
+                };
+                revision+=1;
+                let Msg::ScreensState(mut state)=state(&workers,active,revision) else{unreachable!()};
+                state.display_error=error;
+                writer.send_owned(Msg::ScreensState(state)).await.map_err(|e|e.to_string())?;
+            }
             msg=reader.recv()=>{
-                let msg=msg.map_err(|e|e.to_string())?.ok_or("主控已断开")?;
+                let msg=match msg {Ok(Some(msg))=>msg,_=>return Err("主控已断开".into())};
                 match msg {
                     Msg::ClockSync(p)=>{
                         if let Some(reply)=vnt_proto::timing::reply(&p,transport.session_id){
@@ -831,10 +892,45 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     // Only this router may derive an encoder budget from
                     // authenticated arrival feedback. Never relay a client-
                     // supplied internal estimate to a capture worker.
+                    Msg::TransportEstimate(budget) if transport.browser=>{
+                        for worker in workers.iter().filter(|w|w.target.info.stream_id==active){worker.send(Msg::TransportEstimate(budget));}
+                    }
                     Msg::TransportEstimate(_)=>{}
                     Msg::SessionEnd(_)=>break,
                     Msg::Ping(p)=>{last_heartbeat=tokio::time::Instant::now(); for w in &workers {w.send(Msg::Ping(p));} writer.send_owned(Msg::Pong(pb::Pong{timestamp_ms:p.timestamp_ms})).await.map_err(|e|e.to_string())?;}
                     Msg::ScreenCommand(command)=>{
+                        if display_change.is_some() {
+                            let Msg::ScreensState(mut state)=state(&workers,active,revision) else{unreachable!()};
+                            state.display_error="正在切换虚拟屏，请稍后重试".into();
+                            writer.send_owned(Msg::ScreensState(state)).await.map_err(|e|e.to_string())?;
+                            continue;
+                        }
+                        if command.action==pb::screen_command::Action::Virtual as i32 {
+                            let mut error=String::new();
+                            if command.revision!=revision {error="屏幕已切换，请重试".into();}
+                            else if let Some(spec)=command.virtual_display {
+                                let cancel=CancellationToken::new();
+                                match transport.display.begin_change(spec,cancel.clone()) {
+                                    Ok(change)=>{
+                                        for w in &mut workers {
+                                            w.send(Msg::ResetInput(Default::default()));
+                                            if let Some(task)=w.opening.take(){task.abort();}
+                                            w.stop_backend();
+                                            w.target.info.available=false;
+                                            w.target.info.reason="正在切换虚拟屏".into();
+                                        }
+                                        revision+=1;
+                                        cursor=CursorFollow::default();observed_cursor=None;
+                                        display_change=Some((cancel,change));
+                                    }
+                                    Err(e)=>error=format!("{e:#}"),
+                                }
+                            }
+                            let Msg::ScreensState(mut state)=state(&workers,active,revision) else{unreachable!()};
+                            state.display_error=error;
+                            writer.send_owned(Msg::ScreensState(state)).await.map_err(|e|e.to_string())?;
+                            continue;
+                        }
 
                         let Some(i)=workers.iter().position(|w|w.open && !w.closing && w.target.info.stream_id==command.stream_id) else {continue;};
                         if command.action==pb::screen_command::Action::Select as i32 {
@@ -856,6 +952,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                     }
                     Msg::ScreenPacket(packet)=>{
                         if let Some(inner)=screen::unwrap(&packet) {
+                            if display_change.is_some() && matches!(inner,Msg::InputEvent(_)|Msg::ResetInput(_)|Msg::ClipboardPaste(_)) {continue;}
                             if let Some(w)=workers.iter_mut().find(|w|w.open && !w.closing && w.target.info.stream_id==packet.stream_id && w.target.info.generation==packet.generation) {
                                 if let Msg::VideoFormatDowngrade(request)=&inner {
                                     if request.epoch != w.target.info.epoch || w.target.info.video_format == 0 {continue;}
@@ -879,12 +976,19 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                         }
                     }
                     Msg::TransportState(ref state)=>{
+                        transport.display.transport_state(state);
                         for w in &workers {w.send(msg.clone()); if state.available && w.open {w.send(Msg::RequestKeyframe);}}
                     }
                     Msg::VideoNack(nack)=>{
                         if workers.iter().any(|w|w.open && !w.closing && w.target.info.stream_id==nack.stream_id && w.target.info.generation==nack.generation) { if let Some(repair)=&video_repair {repair.request(nack);} }
                     }
-                    Msg::RequestKeyframe=>{for w in workers.iter().filter(|w|w.open && !w.closing){w.send(Msg::RequestKeyframe);}}
+                    Msg::RequestKeyframe=>{
+                        for worker in workers.iter().filter(|w|w.open && !w.closing) {
+                            if !transport.browser || worker.target.info.stream_id == active {
+                                worker.send(Msg::RequestKeyframe);
+                            }
+                        }
+                    }
                     Msg::InputEvent(_)|Msg::ClipboardPaste(_)=>{} // Inputs must name the viewed stream.
                     Msg::LinkFeedback(report)=>{if let Some(fec)=&fec{fec.feedback(&report);}}
                     other=>{workers[owner].send(other);}
@@ -894,6 +998,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 Some(rx)=>{if rx.changed().await.is_ok(){rx.borrow_and_update().clone()}else{std::future::pending().await}},
                 None=>std::future::pending().await,
             }}=>{
+                if display_change.is_some(){continue;}
                 if let Some(packet)=packet {
                     if packet.stream_id!=active || packet.revision!=revision {continue;}
                     if let Some(w)=workers.iter().find(|w|w.open && !w.closing && w.target.info.stream_id==active && w.target.info.generation==packet.generation) {
@@ -904,7 +1009,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 }
             }
             update=transport.updates.recv()=>{if let Some(update)=update {writer.send_owned(update).await.map_err(|e|e.to_string())?;}}
-            (i,msg)=next_event(&mut workers,&mut next)=>{
+            (i,msg)=next_event(&mut workers,&mut next), if display_change.is_none()=>{
                 let Some(msg)=msg else {
                     workers[i].stop_backend(); workers[i].target.info.available=false; workers[i].target.info.reason="采集会话恢复中".into(); workers[i].retry=tokio::time::Instant::now()+Duration::from_secs(1);
                     if workers[i].closing {finish_close(&mut workers,i,&mut active,&mut revision);} else {revision+=1;}
@@ -987,12 +1092,19 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                 }
             }
             _=timer.tick()=>{
+                #[cfg(any(windows, target_os = "macos"))]
+                if transport.display.ended() {
+                    transport.display.close().await;
+                    writer.send_owned(Msg::SessionEnd(pb::SessionEnd{reason:"虚拟屏代理已退出或显示拓扑已变化".into()})).await.map_err(|e|e.to_string())?;
+                    break;
+                }
                 if last_heartbeat.elapsed()>Duration::from_secs(45) {return Err("主控心跳超时".into());}
                 if transport.udp.is_some() && established_at.elapsed()>Duration::from_secs(10) && transport.peer.read().await.is_none(){
                     writer.send_owned(Msg::SessionEnd(pb::SessionEnd{reason:"主控未建立 UDP 视频通道，请检查防火墙设置".into()})).await.map_err(|e|e.to_string())?;break;
                 }
                 let peer=*transport.peer.read().await;
                 if peer.is_some() && peer!=last_peer {last_peer=peer;writer.send_owned(Msg::UdpBindAck(pb::UdpBindAck{session_id:transport.session_id})).await.map_err(|e|e.to_string())?;for w in workers.iter().filter(|w|w.open){w.send(Msg::RequestKeyframe);}}
+                if display_change.is_some(){continue;}
                 for i in 0..workers.len() {
                     if workers[i].failed.swap(false,Ordering::AcqRel){
                         workers[i].stop_backend();workers[i].target.info.available=false;workers[i].target.info.reason="屏幕通道恢复中".into();workers[i].retry=tokio::time::Instant::now()+Duration::from_secs(1);
@@ -1024,6 +1136,12 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
             }
         }
     }
+    if let Some((cancel, change)) = display_change {
+        cancel.cancel();
+        let (display, _) = change.await;
+        transport.display = display;
+    }
+    transport.display.close().await;
     Ok(())
 }
 
@@ -1065,6 +1183,10 @@ fn geometry(workers: &[Worker]) -> Vec<(u32, bool, Rect)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "screens/display_change_tests.rs"]
+mod display_change_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1114,6 +1236,26 @@ mod tests {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);
         let config = AppConfig::initial(std::slice::from_ref(&monitor));
         Worker::new(targets(&config, &[monitor]).unwrap().remove(0), 8000)
+    }
+
+    #[test]
+    fn browser_throttles_inactive_workers_and_restores_the_selected_one() {
+        let mut worker = test_worker();
+        let (tx, mut rx) = mpsc::channel(2);
+        worker.outgoing = Some(tx);
+        worker.set_browser_visibility(1);
+        assert!(rx.try_recv().is_err());
+        for active in [2, 3, 1] {
+            worker.set_browser_visibility(active);
+        }
+        for background in [true, false] {
+            let Msg::ScreenThrottle(update) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(update.background, background);
+        }
+        assert!(!worker.background);
+        assert!(!worker.failed.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1263,7 +1405,15 @@ mod tests {
     async fn initial_failure_reports_the_backend_reason_to_the_controller() {
         let monitor = vnt_capture::synthetic_monitor(0, 100, 100);
         let config = AppConfig::initial(std::slice::from_ref(&monitor));
-        let targets = targets(&config, &[monitor]).unwrap();
+        let (display, targets) = crate::virtual_display::Session::prepare(
+            &config,
+            &pb::Hello::default(),
+            &[monitor],
+            false,
+            false,
+        )
+        .await
+        .unwrap();
         let (mut client, host) = vnt_net::session::local_pair();
         let (_updates, rx) = mpsc::channel(1);
         let open: Open = Arc::new(|_, _| {
@@ -1285,6 +1435,8 @@ mod tests {
             targets,
             open,
             Transport {
+                display,
+                browser: false,
                 moves: None,
                 session_id: 1,
                 udp: None,

@@ -9,6 +9,7 @@ name = "vnt_remote_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+vnt-mobile = { path = "../vnt-mobile" }
 vnt-client = { path = "../vnt-client" }
 vnt-link = { path = "../vnt-link" }
 vnt-proto.workspace = true

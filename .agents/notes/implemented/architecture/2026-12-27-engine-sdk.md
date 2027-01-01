@@ -8,11 +8,15 @@ Status: implemented
 
 ## Decision
 
+[共享移动核心与界面](2026-12-30-shared-mobile.md)使用同一输出所有权原则，通过平台适配接入 Android 与 iOS；桌面引擎和 C SDK 的既有边界继续适用。
+
 桌面与动态库复用 vnt-engine。C 调用者按会话取最新完整 YUV 画面，读完显式释放。屏幕、流代次、颜色、步长及独立光标与画面一起管理。原生绑定在宿主绘制线程进行。应用层持有 CPUI 和 GPUI，Linux 的屏幕和键鼠共享受桌面会话授权约束。
 
 ABI 1 的结构和返回码以 [C 头文件](../../../../sdk/include/vnt_remote.h) 为准。AUTO_YUV 保留 NV12 和 I420。十位 4:2:0 统一为高十位有效的 P010，4:4:4 统一为 I444 或低十位有效的 I44410。半平面和打包格式按可见范围解包。区域流只交付完成合成的画布。宿主按有符号步长读取各平面，主动调用 vnt_frame_read 时按可见行紧密复制。BGRA 由宿主显式选择。独立光标的修订号不产生新的画面租约。
 
 每个会话最多持有三张帧和一个在途任务。已有三张租约时返回 VNT_BUSY。没有新画面或回读未完成时返回 VNT_AGAIN。切屏时先收回在途任务的结果，按流、代次和 epoch 拦截过期结果。旧租约在原会话释放，持有租约时断开返回 VNT_BUSY。硬解回读保留独立存储，[Linux 实现](2026-12-27-linux-desktop.md)在同一画面上共享一次回读。软件解码直接持有像素缓冲区。
+
+SDK 的主动断开在返回前等待共享客户端的有界结束流程：保持接收任务和剪贴板注册，发送 `SessionEnd`，等待对端结束或既有的两秒期限，再回收会话。已经完成但尚未轮询的会话也由断开入口接管。握手过程中收到取消时，共享客户端保留原连接 Future，通过独立控制写端发送结束消息，在同一两秒期限内等待握手结束或接管刚完成的句柄；不能直接丢弃已经发送 `Hello` 的 Future，否则被控端可能已经创建虚拟屏，并按异常断线保留重连租约。尚未开始远程握手的 GPU 和链路准备仍可直接取消。桌面端、Android 和 SDK 的既有取消令牌进入同一握手关闭路径；Android 的三十秒连接期限到达时先取消子令牌并等待有界清理，再报告超时。调用者随后可以立即销毁引擎。只有进入运行时上下文而不等待异步任务，无法满足此契约；[Tokio 关闭约定](https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#shutdown)不保证已派生任务完成。桌面与 Android 的普通句柄析构继续使用异步结束路径。ABI 1、帧租约占用时返回忙及异常断线重连窗口保持原有契约。
 
 SDK 回读线程从本会话的空闲列表取出一块主存。Windows 和 macOS 的直接 YUV 下载、需要重排的公开平面和各平台的 BGRA 输出都可复用这块内存。打包的硬件纹理另有临时下载区，解包期间源和目标独立。每次成功交付生成新编号。只有按原会话释放该编号后，内存才能回到空闲列表。工作线程和宿主分别持有互斥的槽，合计最多三槽。
 
@@ -20,15 +24,33 @@ macOS 对外的 `vnt_input` 接受会话和事件数组，内部 `vnt_macos_inpu
 
 VNT_SESSION_STATS 的 frameOutput 统计成功交付的画面、可见字节和像素准备耗时。统计区间用快照差值，单次取帧后读取 lastCaptureStartUs 可去重。窗口提交单独进入 renderer 的流水线统计。[示例与测量口径](../../../../sdk/README.md)
 
+macOS 的 `vnt_view_present` 在申请 Metal drawable 前比较屏幕状态修订号和画面标识。标识含流、代次、解码器 epoch、画面序号和独立光标修订号。与上次成功提交相同就返回 `VNT_AGAIN`，调用方在下一轮继续取帧。提交失败或 GPU 忙时保留重试机会。绑定新表面或实际尺寸改变会清除记录，同尺寸轮询可以继续去重。独立光标移动和切屏仍能触发重绘。[实现](../../../../crates/vnt-sdk/src/lib.rs) · [Metal 的提交与呈现](../bug-fix/2026-12-06-metal-present-pacing.md)
+
 ## 关联笔记审计
 
 [远控窗口](../../implemented/architecture/2026-12-10-gpui-remote-windows.md)、[画布](../../implemented/architecture/2026-12-23-uulan-region-video.md)、[色度和 HDR](../../implemented/architecture/2026-12-08-independent-chroma-hdr.md)及[安卓](../../implemented/feature/2026-12-27-android-full-frame-quic.md)分别持有展示、参考、格式和移动端协商约束。[更新](../../implemented/process/2026-12-22-signed-in-app-updates.md)和[本机控制面](../../implemented/feature/2026-12-21-agent-control-plane.md)涉及桌面迁移。其余命中为驱动、打包或历史测试。现有提案没有重复的公共 ABI 决策。
 
 ## Alternatives considered
 
+每次轮询都重绘便于静态画面刷新，但可见的 60 Hz 窗口会为相同画面占用下一次刷新，随后调用还可能阻塞在 `nextDrawable`。仅按采集时间过滤又会漏掉独立光标移动和静态画面精修。SDK 因此沿用渲染器的完整画面标识，采集时间只用于独立交付率统计。
+
 只绑定窗口能保持最短展示路径，但宿主无法自行合成。固定 BGRA 简化 GUI 绘制，却让视频软件多做一次转换。导出 GPU 纹理可减少回读，跨设备同步和所有权契约需要后续版本独立定义。
 
+断开后固定延迟三秒再销毁引擎能让诊断中的异步清理完成，但把实现时序交给每个 C 调用者，且没有真正等待结束条件。显式等待已有的有界结束流程使公开调用顺序可用；网络失效时仍可能等待两秒，而不会无限阻塞宿主线程。
+
+取消后一直等待连接成功可以复用完整句柄的关闭流程，却会把尚未完成的网络握手期限带入同步断开。直接丢弃握手未来能立即返回，却不能表达主动退出。握手阶段使用已持有的控制通道结束会话，将等待限制在既有关闭期限内。
+
 ## Testing
+
+第 356 至 358 轮用工作区已有的 0.3.0 SDK 调用第 344 轮交付的 0.4.0 动态库。三份新 SDK 的 C 头文件逐字节相同。对比旧 Linux 头文件，新增 `vnt_virtual_display_set` 和 `vnt_keymap_set` 两个入口及注释，原有声明全部保留。
+
+Linux 100 先用旧版头文件和动态库编译一次 `vnt_linux_test`，对同一个二进制分别指定新旧库搜索路径，并用 `ldd` 核对实际指向。两次独立 Xvfb 会话均通过 XTest 移动、点击、按键和复位，窗口重绘、缩放、重建，帧租约、并发会话、BGRA 和重连。旧库用时 3.80 秒，新库用时 3.88 秒。两份库的 ABI 均为 1。
+
+Mac 46 和 Windows 74 分别使用各自 0.3.0 SDK 中的原始示例程序，先随旧库、再随新库运行 `--version`，依次报告 0.3.0 和 0.4.0。Windows 两份 DLL 的 ABI 均为 1。Mac 新库 ABI 为 1，导出 27 个 C 入口，包含旧库的全部 25 个。此处 Windows 与 Mac 覆盖装载、版本和接口，Linux 另执行完整的旧调用者会话。`audit354.zip` 中的 `compat356/compat356.json`、`compat357.json`、`compat358.json` 保留原始示例或调用程序及动态库摘要。[交付复核](../testing/2026-12-28-cross-platform.md#安装与交付验证)
+
+0.4.0 的 macOS SDK 使用已打包的 arm64 动态库和可见的 1920×1080 Metal 窗口。修正前 H.265 的 3,601 次成功绘制对应 3,448 张独立画面，实测 57.45 fps。修正后两轮均为 3,601 张，H.264 两轮为 3,597、3,600 张。另在解码计数保持不变时检查同尺寸轮询、零尺寸、恢复和重新绑定的返回值与新增 drawable 数。四个稳态窗口和两个重绘用例均通过。[逐帧结果和计时边界](../testing/2026-12-28-cross-platform.md#macos-sdk-可见窗口的重复提交回归)
+
+0.4.0 的无 VGA Windows 来宾在 `target/verify040/windows-clean34/attempt77-guest-result.json` 中实际解码了 1600×900 和 1920×1080。立即调用断开、销毁后，第二组仍保留启用的虚拟输出。相同二进制在 `attempt79` 诊断中仅把引擎寿命延长三秒，两组均恢复设备禁用。该对照定位 SDK 关闭时序。source86 新安装包及 SDK 在 `attempt89-guest-result.json` 中通过十项原调用顺序回归：前八组覆盖只读、显式关闭和三轮自动规格切换；后两组分别在握手期间和连接完成但尚未调用 `vnt_client_ready` 时断开。十组的断开、紧接着的引擎销毁均返回 0，五秒后无虚拟输出且设备禁用。握手组服务日志在认证完成前收到 `PEER_END session_id=0`；完成组先收到两次会话统计。归档 SHA-256 为 `ded8b46c457b398970744ba8cfef335e1210a044b6bd488833828c3c4f36da0f`。[完整平台记录](../testing/2026-12-28-cross-platform.md)
 
 三端 SDK 互控按每个方向的接收画面和被控窗口事件核对。Windows 与 Ubuntu 双向连接时，X11 收到 (320, 180) 的左键和键码 38，Windows 收到 (360, 230) 的左键和左 Shift。两端分别控制 Apple M2 时，Mac 测试窗口均收到 (410, 280) 的左键和左 Shift。Mac 反向控制 Ubuntu 与 Windows 时，两个窗口分别收到 (320, 180) 和 (450, 310) 的左键及左 Shift。六个方向都使用 QUIC，按下和释放成对，统计时未归还的帧均为零。原始记录见本地 `target/verify030-resume/ci521856-input.json` 与 `target/verify030-resume/m2/cross-input.json`。Mac 控制 Windows 的测试窗口在按键抬起后退出，此轮只覆盖输入到达，断线复位由独立的生命周期用例检查。
 

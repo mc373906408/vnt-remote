@@ -114,6 +114,8 @@ struct Video {
     int32_t meta[7]{};
     uint32_t width=0,height=0;
     uint32_t target_node=PW_ID_ANY;
+    spa_rectangle virtual_size{};
+    spa_fraction virtual_rate{};
     uint64_t sequence=0;
     ~Video() {
         if (started) pw_thread_loop_stop(loop);
@@ -287,24 +289,35 @@ struct Video {
         spa_pod_builder b=SPA_POD_BUILDER_INIT(buffer,sizeof(buffer));
         const spa_pod *params[2];
         unsigned count=0;
-        if (dma) {
+        auto format_offer = [&](bool linear) {
             spa_pod_frame frame;
             spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
             spa_pod_builder_add(&b,
                 SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx,
-                    SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
-            // A producer offering only SHM must match the second format. An optional
-            // modifier would otherwise turn its ordinary buffers into DMA-BUF requests.
-            spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
-            spa_pod_builder_long(&b, DRM_FORMAT_MOD_LINEAR);
+                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+            // Mutter creates the virtual output from the initial PipeWire format.
+            // A physical screen, in contrast, supplies its own size and cadence.
+            if (virtual_size.width) {
+                spa_pod_builder_add(&b,
+                    SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&virtual_size),
+                    SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&virtual_rate), 0);
+            }
+            if (linear) {
+                spa_pod_builder_add(&b, SPA_FORMAT_VIDEO_format,
+                    SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx,
+                        SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
+                // A producer offering only SHM must match the second format.
+                spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+                spa_pod_builder_long(&b, DRM_FORMAT_MOD_LINEAR);
+            } else {
+                spa_pod_builder_add(&b, SPA_FORMAT_VIDEO_format,
+                    SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+                        SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA), 0);
+            }
             params[count++] = static_cast<spa_pod *>(spa_pod_builder_pop(&b, &frame));
-        }
-        params[count++]=static_cast<spa_pod *>(spa_pod_builder_add_object(&b,
-            SPA_TYPE_OBJECT_Format,SPA_PARAM_EnumFormat,SPA_FORMAT_mediaType,SPA_POD_Id(SPA_MEDIA_TYPE_video),
-            SPA_FORMAT_mediaSubtype,SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-            SPA_FORMAT_VIDEO_format,SPA_POD_CHOICE_ENUM_Id(5,SPA_VIDEO_FORMAT_BGRx,SPA_VIDEO_FORMAT_BGRx,SPA_VIDEO_FORMAT_BGRA,SPA_VIDEO_FORMAT_RGBx,SPA_VIDEO_FORMAT_RGBA)));
+        };
+        if (dma) format_offer(true);
+        format_offer(false);
         if (!connect) return pw_stream_update_params(stream, params, count) >= 0;
         auto flags = pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
                                      PW_STREAM_FLAG_DONT_RECONNECT);
@@ -360,9 +373,12 @@ struct Video {
 
 using FrameHandle = std::shared_ptr<Frame>;
 }
-extern "C" Video *vnt_pw_open(int fd,uint32_t node,bool dma) {
+extern "C" Video *vnt_pw_open(int fd, uint32_t node, bool dma,
+                              uint32_t width, uint32_t height, uint32_t hz) {
     init_pipewire();
     auto video=std::make_unique<Video>();
+    video->virtual_size = {width, height};
+    video->virtual_rate = {hz, 1};
     if (!video->open(fd,node,dma)) return nullptr;
     return video.release();
 }

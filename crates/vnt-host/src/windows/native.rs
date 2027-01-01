@@ -388,7 +388,31 @@ impl Desktop {
         }
         Ok(())
     }
+
+    pub(super) fn bind_scoped(self) -> anyhow::Result<DesktopBinding> {
+        let original = unsafe { GetThreadDesktop(GetCurrentThreadId())? };
+        self.bind()?;
+        Ok(DesktopBinding {
+            original,
+            _desktop: self,
+        })
+    }
 }
+
+pub(super) struct DesktopBinding {
+    original: HDESK,
+    _desktop: Desktop,
+}
+
+impl Drop for DesktopBinding {
+    fn drop(&mut self) {
+        // Restore the worker before closing its temporary desktop handle.
+        unsafe {
+            let _ = SetThreadDesktop(self.original);
+        }
+    }
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         unsafe {

@@ -76,15 +76,20 @@ impl Header {
         (h.epoch != 0 && h.id != 0).then_some((h, &data[HEADER..]))
     }
 }
+pub fn valid_arrival(sample: &crate::pb::PacketArrival, reported_us: u64) -> bool {
+    sample.packet_id != 0
+        && sample.received_us <= reported_us
+        && reported_us - sample.received_us <= 2_000_000
+}
+
 pub fn valid_feedback(report: &crate::pb::TransportFeedback) -> bool {
     report.path_epoch != 0
         && report.sequence != 0
         && report.arrivals.len() <= MAX_ARRIVALS
-        && report.arrivals.iter().all(|p| {
-            p.packet_id != 0
-                && p.received_us <= report.reported_us
-                && report.reported_us - p.received_us <= 2_000_000
-        })
+        && report
+            .arrivals
+            .iter()
+            .all(|sample| valid_arrival(sample, report.reported_us))
 }
 #[cfg(test)]
 mod tests {

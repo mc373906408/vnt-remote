@@ -1,0 +1,17 @@
+[package]
+name = "vnt-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vnt_remote_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+vnt-mobile = { path = "../vnt-mobile" }
+vnt-client = { path = "../vnt-client" }
+vnt-link = { path = "../vnt-link" }
+vnt-proto.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

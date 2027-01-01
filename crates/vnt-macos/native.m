@@ -613,7 +613,13 @@ bool vnt_macos_input(uint32_t display, int kind, double a, double b, bool down) 
     // Accessibility permission is validated when the host starts. CGEventPost
     // still obeys the OS permission; do not preflight on every mouse/key event.
     if (!CGDisplayIsActive(display)) return false;
-    CGEventRef current = CGEventCreate(NULL); CGPoint point = CGEventGetLocation(current); CFRelease(current);
+    CGPoint point = CGPointZero;
+    if (kind == 1 || kind == 4) {
+        CGEventRef current = CGEventCreate(NULL);
+        if (!current) return false;
+        point = CGEventGetLocation(current);
+        CFRelease(current);
+    }
     static pthread_mutex_t inputLock = PTHREAD_MUTEX_INITIALIZER;
     static bool keys[128] = {0}, buttons[5] = {0};
     static CFAbsoluteTime clickTime = 0;
@@ -631,6 +637,7 @@ bool vnt_macos_input(uint32_t display, int kind, double a, double b, bool down) 
     } else if (kind == 1) {
         int button = (int)a; CGEventType type = button == 0 ? (down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp) : button == 1 ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp) : (down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp);
         event = CGEventCreateMouseEvent(NULL, type, point, button);
+        if (!event) { pthread_mutex_unlock(&inputLock); return false; }
         if (button >= 0 && button < 5) buttons[button] = down;
         if (down) {
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();

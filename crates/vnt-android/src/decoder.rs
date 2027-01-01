@@ -30,7 +30,7 @@ mod native {
     impl Decoder {
         pub fn new(c: &Config, window: Window, sdk: u32) -> Result<Self, String> {
             if c.name.is_empty() {
-                return Err("没有能解码此屏幕尺寸的解码器".into());
+                return Err("没有支持此视频格式、尺寸和帧率的硬件解码器".into());
             }
             let name = CString::new(c.name.as_str()).map_err(|_| "解码器名称无效")?;
             unsafe {

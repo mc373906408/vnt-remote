@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vnt-keymap = { path = "../vnt-keymap" }
 vnt-proto.workspace = true
 vnt-net.workspace = true
 bytes.workspace = true

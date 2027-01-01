@@ -27,36 +27,72 @@ pub struct Session {
 }
 
 pub async fn connect(
-    mut params: client::ConnectParams,
+    params: client::ConnectParams,
     gpu: Arc<vnt_render::gpu::Gpu>,
     sink: Arc<dyn EventSink>,
     clipboard: Arc<clipboard::ClipboardService>,
     prepared: Option<vnt_net::overlay::Prepared>,
 ) -> Result<Session, String> {
-    params.validate()?;
-    video::negotiate_on(&mut params, gpu.clone()).await?;
-    if let Some(overlay) = &prepared {
-        params.host = overlay.peer.ip().to_string();
-        params.port = overlay.peer.port();
-    }
-    let hardware = params.hardware_codecs.clone();
-    let events = sink.clone();
-    let video = tokio::task::spawn_blocking(move || {
-        let event = Arc::new(
-            move |value: serde_json::Value| match value["type"].as_str() {
-                Some("rendererError") => events.emit_json("renderer://error", value.to_string()),
-                Some("cursor" | "cursorMode") => {
-                    events.emit_json("client://cursor", value.to_string())
-                }
-                _ => {}
-            },
-        );
-        video::VideoSession::new_on(gpu, hardware, event)
-    })
+    connect_with_cancel(
+        params,
+        gpu,
+        sink,
+        clipboard,
+        prepared,
+        tokio_util::sync::CancellationToken::new(),
+    )
     .await
-    .map_err(|e| e.to_string())??;
-    let (handle, info) =
-        client::connect_with_media(sink, params, clipboard, prepared, Some(video.clone())).await?;
+}
+
+pub async fn connect_with_cancel(
+    mut params: client::ConnectParams,
+    gpu: Arc<vnt_render::gpu::Gpu>,
+    sink: Arc<dyn EventSink>,
+    clipboard: Arc<clipboard::ClipboardService>,
+    prepared: Option<vnt_net::overlay::Prepared>,
+    cancelled: tokio_util::sync::CancellationToken,
+) -> Result<Session, String> {
+    let prepare = async {
+        params.validate()?;
+        video::negotiate_on(&mut params, gpu.clone()).await?;
+        if let Some(overlay) = &prepared {
+            params.host = overlay.peer.ip().to_string();
+            params.port = overlay.peer.port();
+        }
+        let hardware = params.hardware_codecs.clone();
+        let events = sink.clone();
+        let video = tokio::task::spawn_blocking(move || {
+            let event = Arc::new(
+                move |value: serde_json::Value| match value["type"].as_str() {
+                    Some("rendererError") => {
+                        events.emit_json("renderer://error", value.to_string())
+                    }
+                    Some("cursor" | "cursorMode") => {
+                        events.emit_json("client://cursor", value.to_string())
+                    }
+                    _ => {}
+                },
+            );
+            video::VideoSession::new_on(gpu, hardware, event)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok::<_, String>((params, video))
+    };
+    let (params, video) = tokio::select! {
+        biased;
+        _ = cancelled.cancelled() => return Err("连接已取消".into()),
+        result = prepare => result?,
+    };
+    let (handle, info) = client::connect_with_media_and_cancel(
+        sink,
+        params,
+        clipboard,
+        prepared,
+        Some(video.clone()),
+        cancelled,
+    )
+    .await?;
     video
         .renderer
         .set_remote_cursor_visible(info.view_only || info.mouse_mode == "relative");

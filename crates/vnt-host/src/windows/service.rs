@@ -116,6 +116,22 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut PWSTR) {
                     pipe = next;
                 }
             });
+            // Login can happen after service startup. Retry a pending recovery
+            // independently of whether this machine is accepting connections.
+            let recovery_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let mut timer = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = recovery_cancel.cancelled() => break,
+                        _ = timer.tick() => {
+                            if let Err(error) = super::broker::recover_virtual_screen().await {
+                                tracing::warn!(%error, "等待交互桌面恢复虚拟屏");
+                            }
+                        }
+                    }
+                }
+            });
             report(SERVICE_RUNNING, 0);
             tokio::select! {
                 _ = cancel.cancelled() => {},
@@ -369,6 +385,9 @@ pub fn install() -> anyhow::Result<()> {
         }
         store::initialize_config()?;
         store::host_enabled()?;
+        // Inno runs --install on both fresh installs and upgrades, including
+        // controller-only machines where the service may never start.
+        super::virtual_monitor::install();
         if let Ok(data) = std::fs::read(d.join("private/upgrade.json")) {
             let old: Upgrade = serde_json::from_slice(&data)?;
             management::startup(old.auto_start)?;
@@ -398,6 +417,7 @@ pub fn uninstall(upgrade: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     let _ = std::fs::remove_file(store::directory()?.join("private/upgrade.json"));
+    super::virtual_monitor::uninstall();
     let marker = store::directory()?.join("private/sas-policy.json");
     if marker.exists() {
         let (old, applied): (Option<u32>, u32) = serde_json::from_slice(&std::fs::read(&marker)?)?;

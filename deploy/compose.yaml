@@ -1,0 +1,55 @@
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: web
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+    volumes:
+      - ${TLS_DIR:?set TLS_DIR}:/tls:ro
+    depends_on: [signal]
+    restart: unless-stopped
+  signal:
+    init: true
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: signal
+    environment:
+      LISTEN: 0.0.0.0:8787
+      DATABASE: /data/registrations.db
+      ICE_URLS: stun:${DOMAIN}:3478,turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp,turns:${DOMAIN}:5349?transport=tcp
+      TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET}
+    volumes:
+      - registrations:/data
+    restart: unless-stopped
+  turn:
+    image: coturn/coturn:4.6.3
+    network_mode: host
+    volumes:
+      - ${TLS_DIR}:/tls:ro
+    command:
+      - -n
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?set TURN_SECRET}
+      - --realm=${DOMAIN}
+      - --external-ip=${TURN_ADDRESS:?set TURN_ADDRESS}
+      - --listening-port=3478
+      - --tls-listening-port=5349
+      - --min-port=49160
+      - --max-port=49259
+      - --cert=/tls/fullchain.pem
+      - --pkey=/tls/privkey.pem
+      - --fingerprint
+      - --no-cli
+      - --no-multicast-peers
+      - --user-quota=12
+      - --total-quota=480
+      - --log-file=stdout
+    restart: unless-stopped
+volumes:
+  registrations:

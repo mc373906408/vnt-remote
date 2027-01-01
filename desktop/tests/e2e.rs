@@ -87,6 +87,7 @@ async fn connection_limit_releases_capacity_after_a_peer_disconnects() {
     .unwrap();
     let addr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let hello = ControlMessage::Hello(pb::Hello {
+        virtual_display: None,
         view_only: false,
         chroma_sampling: 1,
         hdr: false,
@@ -225,6 +226,8 @@ async fn closing_controller_windows_allows_reconnect_without_restarting_shared_s
         client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only,
                 chroma_sampling: "420".into(),
                 hdr: false,
@@ -354,6 +357,7 @@ async fn abrupt_quic_close_across_codecs_does_not_leave_sessions_behind() {
         let mut channel = vnt_net::quic::connect(addr, "pw".into()).await.unwrap().0;
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                virtual_display: None,
                 view_only: false,
                 chroma_sampling: 1,
                 hdr: false,
@@ -437,6 +441,8 @@ async fn independent_connections_preserve_requested_stream_settings() {
         let (client, info) = client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
@@ -630,6 +636,7 @@ async fn invalid_stream_preferences_are_denied_before_claiming_session() {
         let mut channel = vnt_net::quic::connect(addr, "pw".into()).await.unwrap().0;
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                virtual_display: None,
                 view_only: false,
                 chroma_sampling: 1,
                 hdr: false,
@@ -707,6 +714,7 @@ async fn concurrent_handshakes_get_independent_sessions() {
         handles.push(tokio::spawn(async move {
             let mut ch = vnt_net::quic::connect(addr, "pw".into()).await.ok()?.0;
             ch.send(&ControlMessage::Hello(pb::Hello {
+                virtual_display: None,
                 view_only: false,
                 chroma_sampling: 1,
                 hdr: false,
@@ -807,6 +815,7 @@ async fn server_stop_terminates_active_session() {
     let addr: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
     let (mut ch, media) = vnt_net::quic::connect(addr, "pw".into()).await.unwrap();
     ch.send(&ControlMessage::Hello(pb::Hello {
+        virtual_display: None,
         view_only: false,
         chroma_sampling: 1,
         hdr: false,
@@ -1056,6 +1065,8 @@ async fn video_over_ws_bridge_with_color_depth(
     let (client, info) = client::connect_split(
         sink,
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1235,6 +1246,8 @@ async fn concurrent_quic_sessions_receive_independent_media() {
         let (client, info) = client::connect_split(
             Arc::new(NoopEventSink),
             ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
@@ -1335,6 +1348,7 @@ async fn legacy_media_is_denied_and_android_negotiates_full_frames_over_quic() {
                 .unwrap();
         channel
             .send(&ControlMessage::Hello(pb::Hello {
+                virtual_display: None,
                 view_only: false,
                 chroma_sampling: 1,
                 hdr: false,
@@ -1399,6 +1413,8 @@ async fn legacy_media_is_denied_and_android_negotiates_full_frames_over_quic() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1492,6 +1508,8 @@ async fn clipboard_disabled_preference_blocks_both_directions_from_connection_st
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1588,6 +1606,8 @@ async fn clipboard_text_syncs_over_the_control_channel() {
     let (client, _info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1674,6 +1694,8 @@ async fn clipboard_images_respect_negotiated_capabilities_in_both_directions() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1782,6 +1804,8 @@ async fn view_only_session_blocks_clipboard_and_advertises_the_flag() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -1929,6 +1953,8 @@ async fn clipboard_native_reads_are_lazy_bidirectional_and_repeatable() {
     let (client, _) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,
@@ -2101,6 +2127,7 @@ async fn desktop_switch_rejects_late_frames_from_the_previous_desktop() {
         start.await.unwrap();
         channel
             .send(&ControlMessage::ScreensState(pb::ScreensState {
+                display_error: String::new(),
                 revision: 2,
                 active_stream_id: 1,
                 screens: vec![pb::ScreenInfo {
@@ -2186,6 +2213,8 @@ async fn desktop_switch_rejects_late_frames_from_the_previous_desktop() {
     let (client, info) = client::connect_split(
         Arc::new(NoopEventSink),
         ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,

@@ -832,7 +832,9 @@ pub(crate) mod tests {
     #[ignore = "requires a native GPU and the native video SDK"]
     fn cursor_alpha_inversion_and_viewport_are_composited_after_video_conversion() {
         let gpu = Gpu::new().unwrap();
-        let mut decoder = crate::decoder::Decoder::new("h264", 192, 128, false, &gpu).unwrap();
+        let mut decoder =
+            crate::decoder::Decoder::new("h264", 192, 128, !crate::SOFTWARE_DECODE_SUPPORTED, &gpu)
+                .unwrap();
         let mut frames = decoder.decode(crate::PROBES[0].1, 0).unwrap();
         frames.extend(decoder.flush().unwrap());
         let frame = &frames[0];
@@ -924,10 +926,13 @@ pub(crate) mod tests {
             "test machine must retain HDR hardware path"
         );
         let mut rendered = Vec::new();
-        for hardware in [false, true]
-            .into_iter()
-            .filter(|hw| !hw || hardware_supported)
-        {
+        for hardware in [false, true].into_iter().filter(|hw| {
+            if *hw {
+                hardware_supported
+            } else {
+                crate::SOFTWARE_DECODE_SUPPORTED
+            }
+        }) {
             let mut decoder =
                 crate::decoder::Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, hardware, &gpu)
                     .unwrap();
@@ -1066,25 +1071,25 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        let software = pixels(false);
-        assert!(software.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let reference = pixels(!crate::SOFTWARE_DECODE_SUPPORTED);
+        assert!(reference.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         // Synthetic fixture is a repeating blue/green gradient with constant red.
-        let colors: std::collections::HashSet<_> = software
+        let colors: std::collections::HashSet<_> = reference
             .as_chunks::<4>()
             .0
             .iter()
             .map(|p| [p[0], p[1], p[2]])
             .collect();
         assert!(colors.len() > 128, "color planes collapsed");
-        if crate::probe_hevc444(&gpu).is_ok() {
+        if crate::SOFTWARE_DECODE_SUPPORTED && crate::probe_hevc444(&gpu).is_ok() {
             let hardware = pixels(true);
-            let error: u64 = software
+            let error: u64 = reference
                 .iter()
                 .zip(&hardware)
                 .map(|(a, b)| a.abs_diff(*b) as u64)
                 .sum();
             assert!(
-                error < software.len() as u64 * 3,
+                error < reference.len() as u64 * 3,
                 "hardware color conversion differs: {error}"
             );
         }
@@ -1096,6 +1101,9 @@ pub(crate) mod tests {
         let gpu = Gpu::new().unwrap();
         for (codec, data) in crate::PROBES {
             for hardware in [false, true] {
+                if !hardware && !crate::SOFTWARE_DECODE_SUPPORTED {
+                    continue;
+                }
                 if hardware && crate::probe_codec(&gpu, codec, data, true).is_err() {
                     continue;
                 }

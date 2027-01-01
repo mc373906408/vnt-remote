@@ -307,6 +307,9 @@ struct Viewer {
     diagnostics: Value,
     diagnostics_error: Option<String>,
     screens_open: bool,
+    display_open: bool,
+    display_spec: pb::VirtualDisplay,
+    display_message: String,
     toolbar: bool,
     screens: Vec<pb::ScreenInfo>,
     route: Option<ScreenInputTarget>,
@@ -430,7 +433,12 @@ impl Viewer {
                 {
                     return false;
                 }
-                if view.update_video() {
+                let changed = view.update_video();
+                // Windows may have a stationary pointer across activation, a new
+                // stream generation or a screen switch. Do not synthesize motion.
+                #[cfg(windows)]
+                view.sync_keyboard();
+                if changed {
                     cx.notify();
                 }
                 true
@@ -444,10 +452,24 @@ impl Viewer {
             }
         })
         .detach();
+        let display_spec = params
+            .virtual_display
+            .clone()
+            .and_then(|d| d.normalized().ok())
+            .unwrap_or_else(|| pb::VirtualDisplay {
+                mode: "auto".into(),
+                width: 1920,
+                height: 1080,
+                hz: 60,
+                hi_dpi: false,
+            });
         Self {
             app,
             label,
             params,
+            display_spec,
+            display_open: false,
+            display_message: String::new(),
             detached,
             native,
             focus,
@@ -578,6 +600,7 @@ impl Viewer {
         };
         self.release();
         self.render.borrow_mut().video = None;
+        self.render.borrow_mut().viewport = Viewport::default();
         self.telemetry.lock().unwrap().clear();
         self.latest = None;
         self.connecting = true;
@@ -633,6 +656,13 @@ impl Viewer {
                 self.error = Some(reason);
             } else {
                 let mut screens = screens.lock().unwrap().clone();
+                if screens.display_error != self.display_message {
+                    self.display_message.clone_from(&screens.display_error);
+                    if !self.display_message.is_empty() {
+                        self.display_open = true;
+                    }
+                    changed = true;
+                }
                 let views = views.lock().unwrap();
                 screens.screens.retain(|s| match &self.detached {
                     Some(screen) => s.stream_id == screen.stream,
@@ -654,18 +684,21 @@ impl Viewer {
                         generation: s.generation,
                         revision: screens.revision,
                     });
-                if self.route.map(route_id) != route.map(route_id)
-                    || self.screens != screens.screens
-                {
+                if self.route.map(route_id) != route.map(route_id) {
                     self.release();
-                    self.screens.clone_from(&screens.screens);
                     self.route = route;
-                    self.render.borrow_mut().stream = active;
+                    let mut render = self.render.borrow_mut();
+                    render.stream = active;
+                    render.viewport = Viewport::default();
                     visibility
                         .lock()
                         .unwrap()
                         .reports
                         .insert(self.label.clone(), active);
+                    changed = true;
+                }
+                if self.screens != screens.screens {
+                    self.screens = screens.screens;
                     changed = true;
                 }
             }
@@ -800,34 +833,7 @@ impl Viewer {
             platform::hide_cursor();
         }
         if allow_capture {
-            let area = KeyboardCaptureArea {
-                relative: self.relative,
-                left: viewport.x as i32,
-                top: viewport.y as i32,
-                right: (viewport.x + viewport.width) as i32,
-                bottom: (viewport.y + viewport.height) as i32,
-            };
-            #[cfg(windows)]
-            if self.keyboard.as_ref().is_some_and(|k| !k.is_active()) {
-                self.keyboard = None;
-                self.buttons = 0;
-            }
-            if let Some(keyboard) = self.keyboard.as_ref() {
-                keyboard.set_area(area);
-            } else {
-                let state = self.app.state.as_ref();
-                let clients = state.client.lock().unwrap();
-                if let Some((native, handle)) = self.native.as_ref().zip(
-                    self.connection(&clients)
-                        .and_then(|c| c.handle.as_ref())
-                        .filter(|h| h.control_available()),
-                ) {
-                    match native.capture_keyboard(handle, area, self.route) {
-                        Ok(keyboard) => self.keyboard = Some(keyboard),
-                        Err(error) => self.error = Some(error),
-                    }
-                }
-            }
+            self.sync_keyboard();
         }
         if !self.relative {
             self.send(InputArg::MouseMove {
@@ -836,6 +842,58 @@ impl Viewer {
             });
         }
         true
+    }
+
+    fn sync_keyboard(&mut self) {
+        let viewport = self.render.borrow().viewport;
+        if !viewport.visible
+            || self.minimized
+            || self.connecting
+            || self.error.is_some()
+            || self.info.as_ref().is_none_or(|info| info.view_only)
+            || self.route.is_none()
+        {
+            self.keyboard.take();
+            return;
+        }
+        let area = KeyboardCaptureArea {
+            relative: self.relative,
+            left: viewport.x as i32,
+            top: viewport.y as i32,
+            right: (viewport.x + viewport.width) as i32,
+            bottom: (viewport.y + viewport.height) as i32,
+        };
+        #[cfg(windows)]
+        if self.keyboard.as_ref().is_some_and(|k| !k.is_active()) {
+            self.keyboard = None;
+            self.buttons = 0;
+        }
+        if let Some(keyboard) = &self.keyboard {
+            keyboard.set_area(area);
+            return;
+        }
+        let Some(native) = &self.native else { return };
+        #[cfg(windows)]
+        if !native.pointer_inside(area) || self.details || self.display_open || self.screens_open {
+            return;
+        }
+        let clients = self.app.state.client.lock().unwrap();
+        if let Some(handle) = self.connection(&clients).and_then(|c| c.handle.as_ref()) {
+            if !handle.control_available()
+                || !handle
+                    .screen_input_enabled
+                    .load(std::sync::atomic::Ordering::Acquire)
+                || self
+                    .route
+                    .is_none_or(|r| r.stream_id != handle.screens.lock().unwrap().active_stream_id)
+            {
+                return;
+            }
+            match native.capture_keyboard(handle, area, self.route) {
+                Ok(keyboard) => self.keyboard = Some(keyboard),
+                Err(error) => self.error = Some(error),
+            }
+        }
     }
 
     fn mouse_button(&mut self, position: Point<Pixels>, button: u8, down: bool) {
@@ -890,6 +948,123 @@ impl Viewer {
         cx.notify();
     }
 
+    fn configure_display(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.release();
+        let mut spec = self.display_spec.clone();
+        spec.mode = mode.to_owned();
+        let clients = self.app.state.client.lock().unwrap();
+        let result = self
+            .connection(&clients)
+            .and_then(|c| c.handle.as_ref())
+            .ok_or_else(|| "连接已断开".to_owned())
+            .and_then(|handle| handle.set_virtual_display(spec));
+        drop(clients);
+        match result {
+            Ok(()) => {
+                self.display_open = false;
+                self.display_message.clear();
+            }
+            Err(reason) => self.display_message = reason,
+        }
+        cx.notify();
+    }
+    fn display_menu(&self, cx: &mut Context<Self>) -> Div {
+        let spec = &self.display_spec;
+        let mut panel = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .bg(rgb(0x151922))
+            .child(format!("{} × {} · {} Hz", spec.width, spec.height, spec.hz));
+        let initial = self
+            .params
+            .virtual_display
+            .as_ref()
+            .map_or((1920, 1080), |d| (d.width, d.height));
+        for (i, (name, (width, height))) in [
+            ("连接设置", initial),
+            ("1080p", (1920, 1080)),
+            ("2K", (2560, 1440)),
+            ("4K", (3840, 2160)),
+            ("21:9", (3440, 1440)),
+            ("32:9", (5120, 1440)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            panel = panel.child(control(
+                ("display-size", i),
+                name,
+                cx.listener(move |view, _, _, cx| {
+                    view.display_spec.width = width;
+                    view.display_spec.height = height;
+                    cx.notify();
+                }),
+            ));
+        }
+        panel = panel.child(control(
+            "rotate",
+            "旋转",
+            cx.listener(|view, _, _, cx| {
+                let spec = &mut view.display_spec;
+                std::mem::swap(&mut spec.width, &mut spec.height);
+                cx.notify();
+            }),
+        ));
+        for hz in [60, 90, 120, 144] {
+            panel = panel.child(control(
+                ("display-rate", hz as usize),
+                format!("{hz} Hz"),
+                cx.listener(move |view, _, _, cx| {
+                    view.display_spec.hz = hz;
+                    cx.notify();
+                }),
+            ));
+        }
+        panel = panel.child(control(
+            "display-hidpi",
+            if spec.hi_dpi {
+                "HiDPI 已开启"
+            } else {
+                "HiDPI 已关闭"
+            },
+            cx.listener(|view, _, _, cx| {
+                view.display_spec.hi_dpi = !view.display_spec.hi_dpi;
+                cx.notify();
+            }),
+        ));
+        for (mode, name) in [
+            ("extend", "应用扩展"),
+            ("exclusive", "应用独占"),
+            ("off", "关闭虚拟屏"),
+        ] {
+            if mode == "exclusive"
+                && !self
+                    .info
+                    .as_ref()
+                    .is_some_and(|info| info.capabilities & vnt_proto::CAP_EXCLUSIVE != 0)
+            {
+                continue;
+            }
+            panel = panel.child(control(
+                mode,
+                name,
+                cx.listener(move |view, _, _, cx| view.configure_display(mode, cx)),
+            ));
+        }
+        if let Some(display) = self.screens.iter().find_map(|s| s.virtual_display.as_ref()) {
+            panel = panel.child(format!(
+                "当前 {} × {} · {} Hz{}",
+                display.width,
+                display.height,
+                display.hz,
+                if display.hi_dpi { " · HiDPI" } else { "" }
+            ));
+        }
+        panel.child(self.display_message.clone())
+    }
     fn screen_command(&mut self, stream: u32, close: bool, cx: &mut Context<Self>) {
         self.release();
         let state = self.app.state.as_ref();
@@ -910,6 +1085,7 @@ impl Viewer {
                 handle
                     .control_tx
                     .try_send(ControlMessage::ScreenCommand(pb::ScreenCommand {
+                        virtual_display: None,
                         stream_id: stream,
                         revision,
                         action: i32::from(close),
@@ -1068,6 +1244,7 @@ fn close_detached(app: crate::AppHandle, label: &str, screen: Detached) {
                 if handle.control_available() {
                     let _ = handle.control_tx.try_send(ControlMessage::ScreenCommand(
                         pb::ScreenCommand {
+                            virtual_display: None,
                             stream_id: screen.stream,
                             revision: screens.revision,
                             action: 1,
@@ -1158,6 +1335,7 @@ impl Render for Viewer {
             || self.toolbar
             || self.details
             || self.screens_open
+            || self.display_open
             || self.error.is_some()
             || self.connecting;
         let selected = self
@@ -1215,9 +1393,35 @@ impl Render for Viewer {
                 format!("{screen_name} ▾"),
                 cx.listener(|view, _, _, cx| {
                     view.screens_open = !view.screens_open;
+                    view.display_open = false;
                     cx.notify();
                 }),
             ))
+            .when(
+                self.detached.is_none()
+                    && self.info.as_ref().is_some_and(|i| {
+                        !i.view_only && i.capabilities & vnt_proto::CAP_VIRTUAL != 0
+                    }),
+                |bar| {
+                    bar.child(control(
+                        "display",
+                        "虚拟屏 ▾",
+                        cx.listener(|view, _, _, cx| {
+                            view.release();
+                            view.screens_open = false;
+                            view.display_open = !view.display_open;
+                            if view.display_open {
+                                if let Some(current) =
+                                    view.screens.iter().find_map(|s| s.virtual_display.as_ref())
+                                {
+                                    view.display_spec.clone_from(current);
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                },
+            )
             .child(
                 caption(
                     div().flex_1().h_full().flex().items_center().gap_2(),
@@ -1438,7 +1642,10 @@ impl Render for Viewer {
                 panel.absolute().top_0().left_0().right_0()
             })
             .when(toolbar, |panel| panel.child(top))
-            .when(self.screens_open, |panel| panel.child(screen_list));
+            .when(self.screens_open, |panel| panel.child(screen_list))
+            .when(self.display_open, |panel| {
+                panel.child(self.display_menu(cx))
+            });
         let contents = if fullscreen {
             [stage.into_any_element(), panel.into_any_element()]
         } else {

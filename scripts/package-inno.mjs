@@ -92,6 +92,24 @@ function main() {
   ).trim();
   if (binaryVersion !== version) throw new Error('Desktop product version must match package.json');
   const outputs = stageInnoPayload({ root, version });
+  execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'RemoteSigned',
+      '-File',
+      resolve(root, 'scripts/stage-virtual-driver.ps1'),
+      '-Destination',
+      join(outputs.stageDirectory, 'vdd'),
+    ],
+    { stdio: 'inherit' },
+  );
+  copyFileSync(
+    resolve(root, 'crates/vnt-host/src/windows/virtual_monitor/LICENSE'),
+    join(outputs.stageDirectory, 'licenses/virtual-monitor-MIT.txt'),
+  );
   compileInnoInstallers({ root, version });
   if (!existsSync(outputs.installerPath))
     throw new Error(`Inno Setup did not create ${outputs.installerPath}`);

@@ -179,6 +179,7 @@ async fn rpc(
                     effects: None,
                     metadata: false,
                     available_only: false,
+                    allow_unavailable: false,
                     region: None,
                     pipe_name: name,
                     display: Some(operation),

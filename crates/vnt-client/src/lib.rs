@@ -3,6 +3,7 @@
 //! 输入事件：顺序边界走可靠控制通道，鼠标移动优先走认证数据报。
 
 pub mod address;
+pub use vnt_keymap as keymap;
 pub mod bridge;
 pub mod clipboard;
 mod feedback;
@@ -27,6 +28,10 @@ use crate::bridge::{BridgeHandle, BridgeMsg};
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
+    #[serde(default)]
+    pub keymap: vnt_keymap::Config,
+    #[serde(default)]
+    pub virtual_display: Option<pb::VirtualDisplay>,
     #[serde(default)]
     pub view_only: bool,
     #[serde(default)]
@@ -82,6 +87,10 @@ impl ConnectParams {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.keymap.compile("", "")?;
+        if let Some(spec) = &self.virtual_display {
+            spec.normalized()?;
+        }
         if !matches!(self.chroma_sampling.as_str(), "" | "420" | "444") {
             return Err("无效的色度采样参数".into());
         }
@@ -223,6 +232,9 @@ impl SessionEnd {
 }
 
 pub struct ClientHandle {
+    keymap: input_lane::Mapping,
+    remote_system: &'static str,
+    display_caps: u32,
     pub visibility: Arc<std::sync::Mutex<crate::visibility::Visibility>>,
     pub screens: screens::State,
     pub screen_input_enabled: Arc<AtomicBool>,
@@ -245,6 +257,41 @@ pub struct ClientHandle {
 }
 
 impl ClientHandle {
+    pub fn set_keymap(&self, cfg: vnt_keymap::Config) -> Result<(), String> {
+        let mapper = cfg.compile(
+            vnt_proto::system::name(vnt_proto::system::local()),
+            self.remote_system,
+        )?;
+        let mut mapping = self.keymap.lock().unwrap();
+        self.reset_screen_input()?;
+        *mapping = mapper;
+        Ok(())
+    }
+    pub fn set_virtual_display(&self, spec: pb::VirtualDisplay) -> Result<(), String> {
+        let spec = spec.normalized()?;
+        let required = if spec.mode == "exclusive" {
+            vnt_proto::CAP_EXCLUSIVE
+        } else {
+            vnt_proto::CAP_VIRTUAL
+        };
+        if self.display_caps & required == 0 || !self.control_available() {
+            return Err("被控端未授权此虚拟屏模式".into());
+        }
+        self.reset_screen_input()?;
+        let state = self.screens.lock().unwrap();
+        let previous = self.screen_input_enabled.swap(false, Ordering::AcqRel);
+        self.control_tx
+            .try_send(ControlMessage::ScreenCommand(pb::ScreenCommand {
+                action: pb::screen_command::Action::Virtual as i32,
+                stream_id: state.active_stream_id,
+                revision: state.revision,
+                virtual_display: Some(spec),
+            }))
+            .map_err(|e| {
+                self.screen_input_enabled.store(previous, Ordering::Release);
+                e.to_string()
+            })
+    }
     pub fn is_closed(&self) -> bool {
         self.end.closed.load(Ordering::Acquire)
     }
@@ -348,13 +395,45 @@ impl ClientHandle {
     pub fn disconnect(self) {
         // Drop performs a bounded graceful close before cancelling the reader.
     }
+
+    /// Complete the bounded terminal exchange before the owner shuts down its runtime.
+    pub async fn disconnect_and_wait(mut self) {
+        self.begin_disconnect();
+        if !self.end.closed.load(Ordering::Acquire) && !self.end.cancel.is_cancelled() {
+            if let Some(mut writer) = self.disconnect_writer.take() {
+                self.end.send_disconnect(&mut writer).await;
+            }
+        }
+    }
+
+    fn begin_disconnect(&self) {
+        self.end.local_close.store(true, Ordering::Release);
+        self.end.control_available.store(false, Ordering::Release);
+        self.bridge.shutdown();
+    }
+}
+
+impl SessionEnd {
+    async fn send_disconnect(
+        &self,
+        writer: &mut vnt_net::tcp::TcpWriter<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
+    ) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            writer
+                .send_owned(ControlMessage::SessionEnd(pb::SessionEnd {
+                    reason: "客户端主动断开".into(),
+                }))
+                .await?;
+            self.cancel.cancelled().await;
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+    }
 }
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        self.end.local_close.store(true, Ordering::Release);
-        self.end.control_available.store(false, Ordering::Release);
-        self.bridge.shutdown();
+        self.begin_disconnect();
         let tasks = std::mem::take(&mut self.tasks);
         let clipboard = self.clipboard.take();
         let end = self.end.clone();
@@ -364,16 +443,7 @@ impl Drop for ClientHandle {
                     // Keep the receiver and clipboard registration alive until the
                     // terminal packet is sent. Dropping either first cancels the
                     // managed session before SessionEnd can reach the host.
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        writer
-                            .send_owned(ControlMessage::SessionEnd(pb::SessionEnd {
-                                reason: "客户端主动断开".into(),
-                            }))
-                            .await?;
-                        end.cancel.cancelled().await;
-                        Ok::<_, std::io::Error>(())
-                    })
-                    .await;
+                    end.send_disconnect(&mut writer).await;
                     drop(clipboard);
                     end.finish("连接已结束");
                     for task in tasks {
@@ -528,21 +598,85 @@ pub async fn connect_with(
     outputs: Outputs,
     prepared: Option<vnt_net::overlay::Prepared>,
 ) -> Result<(ClientHandle, ClientSessionInfo), String> {
+    connect_with_cancel(
+        sink,
+        params,
+        clipboard,
+        outputs,
+        prepared,
+        CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn connect_with_cancel(
+    sink: Arc<dyn EventSink>,
+    params: ConnectParams,
+    clipboard: Arc<dyn clipboard::ClipboardService>,
+    outputs: Outputs,
+    prepared: Option<vnt_net::overlay::Prepared>,
+    cancelled: CancellationToken,
+) -> Result<(ClientHandle, ClientSessionInfo), String> {
     params.validate()?;
-    let transport = vnt_proto::Transport::Quic;
     let display_transport = if prepared.is_some() {
         vnt_proto::Transport::Vnt
     } else {
-        transport
+        vnt_proto::Transport::Quic
     };
-    let connection = match prepared {
-        Some(connection) => connection,
-        None if params.server_node_id.is_some() => return Err("VNT 设备尚未建立应用连接".into()),
-        None => {
-            let addresses = address::resolve(&params.host, params.port).await?;
-            vnt_net::QuicMedia::direct(addresses, &params.password).await?
+    let prepare = async {
+        match prepared {
+            Some(connection) => Ok(connection),
+            None if params.server_node_id.is_some() => Err("VNT 设备尚未建立应用连接".into()),
+            None => {
+                let addresses = address::resolve(&params.host, params.port).await?;
+                vnt_net::QuicMedia::direct(addresses, &params.password).await
+            }
         }
     };
+    let connection = tokio::select! {
+        biased;
+        _ = cancelled.cancelled() => return Err("连接已取消".into()),
+        result = prepare => result?,
+    };
+    let mut writer = connection.channel.fork_writer();
+    let connecting = connect_transport(
+        sink,
+        params,
+        clipboard,
+        outputs,
+        connection,
+        display_transport,
+    );
+    tokio::pin!(connecting);
+    tokio::select! {
+        _ = cancelled.cancelled() => {
+            // The host can own a display lease before Welcome. Keep this future
+            // and its channel alive while a separate producer terminates it.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                if let Some(writer) = writer.as_mut() {
+                    let _ = writer.send_owned(ControlMessage::SessionEnd(pb::SessionEnd {
+                        reason: "客户端取消连接".into(),
+                    })).await;
+                }
+                if let Ok((handle, _)) = (&mut connecting).await {
+                    handle.disconnect_and_wait().await;
+                }
+            }).await;
+            Err("连接已取消".into())
+        },
+        result = &mut connecting => result,
+    }
+}
+
+async fn connect_transport(
+    sink: Arc<dyn EventSink>,
+    params: ConnectParams,
+    clipboard: Arc<dyn clipboard::ClipboardService>,
+    outputs: Outputs,
+    connection: vnt_net::QuicMedia,
+    display_transport: vnt_proto::Transport,
+) -> Result<(ClientHandle, ClientSessionInfo), String> {
+    let transport = vnt_proto::Transport::Quic;
     let vnt_net::QuicMedia {
         peer: addr,
         mut channel,
@@ -572,6 +706,7 @@ pub async fn connect_with(
     let system = vnt_proto::system::local() as i32;
     channel
         .send(&ControlMessage::Hello(pb::Hello {
+            virtual_display: params.virtual_display.clone(),
             view_only: params.view_only,
             encoder_mode: params.encoder_mode as i32,
             mouse_mode: i32::from(params.mouse_mode == "relative"),
@@ -581,7 +716,9 @@ pub async fn connect_with(
                 show_wallpaper: params.show_wallpaper,
                 drag_full_windows: params.drag_full_windows,
             }),
-            capabilities: clipboard.capabilities(),
+            capabilities: clipboard.capabilities()
+                | vnt_proto::CAP_VIRTUAL
+                | vnt_proto::CAP_EXCLUSIVE,
             fec_version: vnt_net::fec::VERSION,
             resolution_mode: match params.resolution_mode.as_str() {
                 "scale" => 1,
@@ -677,6 +814,7 @@ pub async fn connect_with(
         ..Default::default()
     });
     let screen_state: screens::State = Arc::new(std::sync::Mutex::new(pb::ScreensState {
+        display_error: String::new(),
         revision: 0,
         active_stream_id: welcome
             .screens
@@ -728,7 +866,8 @@ pub async fn connect_with(
         mouse_mode: params.mouse_mode.clone(),
         local_system: vnt_proto::system::name(vnt_proto::system::local()),
         remote_system: vnt_proto::system::name(vnt_proto::system::from_wire(welcome.system)?),
-        capabilities: welcome.capabilities & clipboard.capabilities(),
+        capabilities: welcome.capabilities
+            & (clipboard.capabilities() | vnt_proto::CAP_VIRTUAL | vnt_proto::CAP_EXCLUSIVE),
         fec_enabled: welcome.fec_version == vnt_net::fec::VERSION,
         fec_reason: "QUIC DATAGRAM 自适应恢复".into(),
         screens: welcome.screens.iter().map(screens::info).collect(),
@@ -788,6 +927,11 @@ pub async fn connect_with(
     let media_generation = Arc::new(AtomicU32::new(0));
     let (reader, writer) = channel.into_split();
     let disconnect_writer = writer.fork();
+    let keymap = Arc::new(std::sync::Mutex::new(
+        params
+            .keymap
+            .compile(info.local_system, info.remote_system)?,
+    ));
     let (control_tx, control_rx) = mpsc::channel::<ControlMessage>(128);
     // 剪贴板批量通道：按需读取的数据回复。容量小 → 天然背压；控制消息
     // （输入/心跳/反馈）在 writer 的 select 中优先级更高，不被分片挤后。
@@ -942,8 +1086,10 @@ pub async fn connect_with(
     {
         let end = end.clone();
         let input_token = bind_token.clone();
+        let mapping = keymap.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(reason) = input_lane::route(
+                mapping,
                 control_rx,
                 reliable_tx,
                 moves,
@@ -1216,6 +1362,7 @@ pub async fn connect_with(
                         let mut current=screen_state.lock().unwrap();
                         if state.revision<current.revision {continue;}
                         if state.screens.is_empty() || state.screens.len()>128 || !state.screens.iter().any(|s|s.stream_id==state.active_stream_id) {break "被控返回了无效的屏幕列表".into();}
+                        if !state.display_error.is_empty(){ end.sink.emit_json("client://displayError",serde_json::json!({"reason":state.display_error}).to_string()); }
                         *current=state;
                         screen_input_enabled.store(true,Ordering::Release);
                         let json=screens::cache_state(&stream_cache,&current);
@@ -1361,6 +1508,9 @@ pub async fn connect_with(
     }
     Ok((
         ClientHandle {
+            remote_system: info.remote_system,
+            display_caps: if info.view_only { 0 } else { info.capabilities },
+            keymap,
             visibility,
             screens: screen_state,
             screen_input_enabled,
@@ -1504,6 +1654,204 @@ pub async fn send_input_events(
 }
 
 #[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+
+    struct UnusedOutputs;
+    impl platform::AudioFactory for UnusedOutputs {
+        fn start(&self, _: Option<String>) -> Result<Box<dyn platform::AudioPlayback>, String> {
+            panic!("audio cannot start before Welcome")
+        }
+    }
+    impl clipboard::ClipboardService for UnusedOutputs {
+        fn capabilities(&self) -> u32 {
+            0
+        }
+        fn is_enabled(&self) -> bool {
+            false
+        }
+        fn session_enabled(&self, _: u64) -> bool {
+            false
+        }
+        fn set_session_enabled(&self, _: u64, _: bool) -> bool {
+            false
+        }
+        fn transport_changed(&self, _: u64, _: bool) {}
+        fn control_changed(&self, _: u64, _: bool) {}
+        fn register(
+            self: Arc<Self>,
+            _: clipboard::SessionSpec,
+        ) -> Box<dyn clipboard::ClipboardRegistration> {
+            panic!("clipboard cannot register before Welcome")
+        }
+        fn dispatch<'a>(
+            &'a self,
+            _: u64,
+            _: mpsc::Sender<ControlMessage>,
+            _: ControlMessage,
+        ) -> clipboard::Dispatch<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn cancelling_handshake_sends_terminal_before_runtime_drop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let received = Arc::new(AtomicBool::new(false));
+        runtime.block_on(async {
+            let (channel, mut peer) = vnt_net::session::local_pair();
+            let cancelled = CancellationToken::new();
+            let cancel = cancelled.clone();
+            let received = received.clone();
+            let server = tokio::spawn(async move {
+                assert!(matches!(
+                    peer.recv().await.unwrap(),
+                    Some(ControlMessage::Hello(_))
+                ));
+                cancel.cancel();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(1), peer.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    Some(ControlMessage::SessionEnd(_))
+                ));
+                received.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                peer.send_owned(ControlMessage::SessionEnd(pb::SessionEnd {
+                    reason: "closed".into(),
+                }))
+                .await
+                .unwrap();
+            });
+            let prepared = vnt_net::QuicMedia {
+                channel,
+                peer: "127.0.0.1:29875".parse().unwrap(),
+                media: vnt_net::datagram::Datagram::Udp(
+                    tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                ),
+            };
+            let result = connect_with_cancel(
+                Arc::new(NoopEventSink),
+                super::video_parameter_tests::params(),
+                Arc::new(UnusedOutputs),
+                Outputs {
+                    client_name: "cancel regression".into(),
+                    media: None,
+                    audio: Arc::new(UnusedOutputs),
+                },
+                Some(prepared),
+                cancelled,
+            )
+            .await;
+            assert!(result.is_err());
+            server.await.unwrap();
+        });
+        drop(runtime);
+        assert!(received.load(Ordering::Acquire));
+    }
+
+    struct Media;
+    impl bridge::MediaSink for Media {
+        fn send(&self, _: BridgeMsg) {}
+    }
+
+    struct Registration(Arc<AtomicBool>);
+    impl clipboard::ClipboardRegistration for Registration {
+        fn key(&self) -> u64 {
+            0
+        }
+    }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn waited_disconnect_preserves_terminal_exchange_before_runtime_drop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let received = Arc::new(AtomicBool::new(false));
+        let unregistered = Arc::new(AtomicBool::new(false));
+        let handle = runtime.block_on(async {
+            // A slow, one-byte transport keeps the terminal write pending until
+            // the runtime is driven. Merely spawning cleanup cannot pass.
+            let (client, server) = tokio::io::duplex(1);
+            let (mut reader, writer) = vnt_net::tcp::FramedChannel::new(client).into_split();
+            let bridge = bridge::native(Default::default(), Arc::new(Media));
+            let end = Arc::new(SessionEnd {
+                closed: AtomicBool::new(false),
+                local_close: AtomicBool::new(false),
+                control_available: Arc::new(AtomicBool::new(true)),
+                cancel: CancellationToken::new(),
+                sink: Arc::new(NoopEventSink),
+                session_id: 1,
+                bridge_shutdown: bridge.shutdown_sender(),
+            });
+            let received = received.clone();
+            let registered = unregistered.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut peer = vnt_net::tcp::FramedChannel::new(server);
+                assert!(matches!(
+                    peer.recv().await.unwrap(),
+                    Some(ControlMessage::SessionEnd(_))
+                ));
+                assert!(!registered.load(Ordering::Acquire));
+                received.store(true, Ordering::Release);
+                peer.send_owned(ControlMessage::SessionEnd(pb::SessionEnd {
+                    reason: "closed".into(),
+                }))
+                .await
+                .unwrap();
+            });
+            let reader_end = end.clone();
+            let reader = tokio::spawn(async move {
+                assert!(matches!(
+                    reader.recv().await.unwrap(),
+                    Some(ControlMessage::SessionEnd(_))
+                ));
+                reader_end.finish("closed");
+            });
+            let (control_tx, _) = mpsc::channel(1);
+            let system = vnt_proto::system::name(vnt_proto::system::local());
+            ClientHandle {
+                keymap: Arc::new(std::sync::Mutex::new(
+                    vnt_keymap::Config::default()
+                        .compile(system, system)
+                        .unwrap(),
+                )),
+                remote_system: system,
+                display_caps: 0,
+                visibility: Default::default(),
+                screens: Default::default(),
+                screen_input_enabled: Arc::new(AtomicBool::new(true)),
+                end,
+                tasks: vec![reader],
+                bridge,
+                disconnect_writer: Some(writer),
+                control_tx,
+                input_reset: Default::default(),
+                sas_allowed: false,
+                paste_allowed: false,
+                paste_pending: Default::default(),
+                clipboard: Some(Box::new(Registration(unregistered.clone()))),
+            }
+        });
+        runtime.block_on(handle.disconnect_and_wait());
+        drop(runtime);
+        assert!(received.load(Ordering::Acquire));
+        assert!(unregistered.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn path_probes_skip_suspended_time_without_flooding_control() {
     use futures_util::FutureExt;
@@ -1520,7 +1868,7 @@ async fn path_probes_skip_suspended_time_without_flooding_control() {
 #[cfg(test)]
 mod video_parameter_tests {
     use super::*;
-    fn params() -> ConnectParams {
+    pub(super) fn params() -> ConnectParams {
         serde_json::from_value(serde_json::json!({
             "host":"127.0.0.1","port":29875,"password":"test", "transport":"tcp",
             "codecs":["hevc"],"hardwareCodecs":["hevc"],"fps":144,"bitrateKbps":500000,

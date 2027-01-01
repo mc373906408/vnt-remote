@@ -2,6 +2,7 @@ use super::{
     agent::{Bootstrap, DesktopEvent, Metadata, OpenSession, RootRequest},
     management::{read_json, write_json, Status},
     native,
+    virtual_monitor::RESTORE_TIMEOUT,
 };
 use anyhow::Context;
 use vnt_net::datagram::Datagram as UdpSocket;
@@ -198,6 +199,46 @@ impl Broker {
         tokio::spawn(async move {
             let permits = Arc::new(tokio::sync::Semaphore::new(crate::server::MAX_CONNECTIONS));
             let mut tasks = tokio::task::JoinSet::new();
+            let web_load: vnt_webrtc::Load = Arc::new(|| {
+                let cfg = super::store::load()?;
+                Ok((cfg.web, cfg.password, cfg.allow_control))
+            });
+            let web_state = state.clone();
+            let web_bindings = bindings.clone();
+            let web_cancel = loop_cancel.clone();
+            let web_permits = permits.clone();
+            let web_open: vnt_webrtc::Open = Arc::new(move |hello, channel| {
+                let state = web_state.clone();
+                let bindings = web_bindings.clone();
+                let cancel = web_cancel.clone();
+                let permits = web_permits.clone();
+                Box::pin(async move {
+                    let _permit = permits.try_acquire_owned()?;
+                    let mut cfg = super::store::load()?;
+                    anyhow::ensure!(cfg.web.enabled, "网页访问已关闭");
+                    cfg.allow_control &= !hello.view_only;
+                    cfg.clipboard &= cfg.allow_control;
+                    let current =
+                        identity()?.ok_or_else(|| anyhow::anyhow!("暂无可采集的交互会话"))?;
+                    let metadata = query_metadata(&cfg, current.0, true, false).await?;
+                    let udp = Arc::new(UdpSocket::Udp(
+                        tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+                    ));
+                    serve_screens(
+                        channel,
+                        ([127, 0, 0, 1], 0).into(),
+                        udp,
+                        state,
+                        bindings,
+                        cancel,
+                        cfg,
+                        hello,
+                        metadata,
+                    )
+                    .await
+                })
+            });
+            tasks.spawn(vnt_webrtc::listen(web_load, web_open));
             loop {
                 tokio::select! {
                     _=loop_cancel.cancelled()=>break,
@@ -229,6 +270,16 @@ impl Broker {
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
             let _ = probe_task.await;
+            // WebRTC owns nested tasks. Wait for their session guards too, so
+            // no router can put a lease back after we drain the reconnect slot.
+            let _sessions = permits
+                .acquire_many_owned(crate::server::MAX_CONNECTIONS as u32)
+                .await;
+            if let Err(error) = finish_virtual_screen().await {
+                let reason = format!("恢复被控虚拟屏失败：{error:#}");
+                tracing::error!("{reason}");
+                state.lock().unwrap().error = Some(reason);
+            }
             // Stopping the host now leaves the service alive. Release pooled
             // agents too, so a restart cannot reuse stale capture/configuration.
             effects::wait_releases().await;
@@ -387,6 +438,7 @@ async fn root(
     // Border visibility is live policy, including agents recreated by old sessions.
     config.capture_border = super::store::load()?.capture_border;
     config.password.clear();
+    config.web = Default::default();
     let metadata = tokio::time::timeout(Duration::from_secs(12), async {
         pipe.connect().await?;
         anyhow::ensure!(
@@ -489,13 +541,175 @@ async fn with_root(
     Ok(pool)
 }
 pub async fn metadata(cfg: &crate::config::AppConfig, session: u32) -> anyhow::Result<Metadata> {
-    query_metadata(cfg, session, false).await
+    query_metadata(cfg, session, false, false).await
+}
+// A dirty slot means the previous agent may have changed the desktop without
+// completing a verified release. The guard spans setup, use and shutdown.
+static VIRTUAL_RECOVERY: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(true);
+
+pub(crate) struct VirtualLease {
+    stop: tokio::sync::oneshot::Sender<()>,
+    completion: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+impl VirtualLease {
+    pub fn ended(&self) -> bool {
+        self.completion.is_finished()
+    }
+    pub async fn close(self) -> anyhow::Result<()> {
+        let _ = self.stop.send(());
+        self.completion.await?
+    }
+}
+
+async fn virtual_pipe(
+    cfg: &crate::config::AppConfig,
+    request: super::virtual_monitor::Request,
+) -> anyhow::Result<(
+    tokio::net::windows::named_pipe::NamedPipeServer,
+    Arc<native::Process>,
+)> {
+    let session = identity()?.context("图形会话已结束")?.0;
+    anyhow::ensure!(
+        Some(session) == native::console_session(),
+        "虚拟屏需要本机控制台会话"
+    );
+    let name = format!(r"\\.\pipe\VntRemote.Session.{}", native::random()?);
+    let mut pipe = native::pipe(&name, &agent_acl(session, false)?, true)?;
+    let process = {
+        let mut pool = with_root(cfg, session, false).await?;
+        let root = pool
+            .get_mut(&AgentKey::new(cfg, session, false))
+            .context("虚拟屏代理未启动")?;
+        write_json(&mut root.control, &RootRequest::VirtualMonitor(name)).await?;
+        root.process.clone()
+    };
+    tokio::time::timeout(Duration::from_secs(5), pipe.connect()).await??;
+    anyhow::ensure!(
+        native::client_pid(&pipe)? == process.pid,
+        "虚拟屏代理身份不匹配"
+    );
+    write_json(&mut pipe, &request).await?;
+    Ok((pipe, process))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn virtual_release_requires_verified_success_from_agent() {
+    for response in [Ok(()), Err("屏幕布局恢复失败".to_owned())] {
+        let (mut agent, mut service) = tokio::io::duplex(256);
+        write_json(&mut agent, &response).await.unwrap();
+        let result = restore_result(&mut service)
+            .await
+            .map_err(|e| e.to_string());
+        assert_eq!(result, response);
+    }
+    let (agent, mut service) = tokio::io::duplex(256);
+    drop(agent);
+    assert!(restore_result(&mut service).await.is_err());
+}
+
+async fn restore_result(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> anyhow::Result<()> {
+    read_json::<_, Result<(), String>>(reader)
+        .await?
+        .map_err(anyhow::Error::msg)
+}
+
+pub(super) async fn recover_virtual_screen() -> anyhow::Result<()> {
+    let Ok(mut dirty) = VIRTUAL_RECOVERY.try_lock() else {
+        return Ok(());
+    };
+    recover_if_dirty(&mut dirty).await
+}
+
+async fn finish_virtual_screen() -> anyhow::Result<()> {
+    let release = crate::virtual_display::close_pending_reconnect().await;
+    // The router may have been cancelled while already awaiting the agent's
+    // reply. Its completion task holds this guard through the actual restore.
+    let mut dirty = VIRTUAL_RECOVERY.lock().await;
+    let recovery = recover_if_dirty(&mut dirty).await;
+    release.and(recovery)
+}
+
+async fn recover_if_dirty(dirty: &mut bool) -> anyhow::Result<()> {
+    if !*dirty {
+        return Ok(());
+    }
+    if tokio::task::spawn_blocking(super::virtual_monitor::needs_recovery).await?? {
+        let cfg = super::store::load()?;
+        let (mut pipe, _process) =
+            virtual_pipe(&cfg, super::virtual_monitor::Request::Recover).await?;
+        tokio::time::timeout(RESTORE_TIMEOUT, restore_result(&mut pipe)).await??;
+    }
+    *dirty = false;
+    Ok(())
+}
+
+pub(crate) async fn virtual_screen(
+    cfg: &crate::config::AppConfig,
+    spec: pb::VirtualDisplay,
+) -> anyhow::Result<(VirtualLease, String, pb::VirtualDisplay)> {
+    let mut dirty = VIRTUAL_RECOVERY.lock().await;
+    *dirty = true;
+    let (mut pipe, process) =
+        virtual_pipe(cfg, super::virtual_monitor::Request::Create(spec)).await?;
+    let (name, spec) = tokio::time::timeout(
+        Duration::from_secs(45),
+        read_json::<_, Result<(String, pb::VirtualDisplay), String>>(&mut pipe),
+    )
+    .await??
+    .map_err(anyhow::Error::msg)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let completion = tokio::spawn(async move {
+        // Watch for agent exit and topology changes while the owner lives.
+        // Keep the same read future across close so a partial reply is safe.
+        let _process = process;
+        let (mut reader, mut writer) = tokio::io::split(pipe);
+        let result = restore_result(&mut reader);
+        tokio::pin!(result);
+        tokio::select! {
+            reply = &mut result => reply?,
+            _ = stopped => {
+                write_json(&mut writer, &true).await?;
+                tokio::time::timeout(RESTORE_TIMEOUT, result).await??;
+            }
+        }
+        *dirty = false;
+        Ok(())
+    });
+    Ok((VirtualLease { stop, completion }, name, spec))
+}
+pub(crate) async fn monitors(
+    cfg: &crate::config::AppConfig,
+) -> anyhow::Result<Vec<vnt_capture::MonitorInfo>> {
+    let session = identity()?.context("图形会话已结束")?.0;
+    Ok(query_metadata(cfg, session, true, false).await?.monitors)
+}
+
+fn may_create_display(cfg: &crate::config::AppConfig, hello: &pb::Hello) -> bool {
+    if !cfg.allow_control
+        || hello.view_only
+        || !cfg.virtual_display
+        || hello.capabilities & vnt_proto::CAP_VIRTUAL == 0
+    {
+        return false;
+    }
+    match hello
+        .virtual_display
+        .as_ref()
+        .map(|display| display.mode.as_str())
+        .unwrap_or("auto")
+    {
+        "auto" | "extend" => true,
+        "exclusive" => cfg.exclusive_display && hello.capabilities & vnt_proto::CAP_EXCLUSIVE != 0,
+        _ => false,
+    }
 }
 
 async fn query_metadata(
     cfg: &crate::config::AppConfig,
     session: u32,
     available_only: bool,
+    allow_unavailable: bool,
 ) -> anyhow::Result<Metadata> {
     let mut pool = with_root(cfg, session, false).await?;
     let root = pool.get_mut(&AgentKey::new(cfg, session, false)).unwrap();
@@ -510,6 +724,7 @@ async fn query_metadata(
                 display: None,
                 metadata: true,
                 available_only,
+                allow_unavailable,
                 region: None,
             }),
         )
@@ -550,6 +765,7 @@ async fn worker(
                     effects: None,
                     metadata: false,
                     available_only: false,
+                    allow_unavailable: false,
                     region: cfg.selected_region().map_err(anyhow::Error::msg)?,
                     pipe_name: name,
                     display: None,
@@ -935,7 +1151,14 @@ async fn session(
     cfg.allow_control &= !hello.view_only;
     let transport = transport.unwrap();
     let current = identity()?.ok_or_else(|| anyhow::anyhow!("暂无可采集的交互会话"))?;
-    let metadata = match query_metadata(&cfg, current.0, !internal).await {
+    let metadata = match query_metadata(
+        &cfg,
+        current.0,
+        !internal,
+        !internal && may_create_display(&cfg, &hello),
+    )
+    .await
+    {
         Ok(metadata) => metadata,
         Err(error) => {
             tracing::warn!(session = current.0, error = %format!("{error:#}"), "获取可用屏幕失败");
@@ -966,15 +1189,7 @@ async fn session(
     };
     if !internal {
         return Box::pin(serve_screens(
-            remote,
-            peer,
-            udp,
-            status,
-            bindings,
-            cancel,
-            cfg,
-            hello,
-            metadata.monitors,
+            remote, peer, udp, status, bindings, cancel, cfg, hello, metadata,
         ))
         .await;
     }
@@ -1896,10 +2111,18 @@ fn serve_screens(
     cancel: CancellationToken,
     cfg: crate::config::AppConfig,
     hello: pb::Hello,
-    monitors: Vec<vnt_capture::MonitorInfo>,
+    metadata: Metadata,
 ) -> futures_util::future::BoxFuture<'static, anyhow::Result<()>> {
     Box::pin(async move {
-        let targets = match crate::screens::targets(&cfg, &monitors) {
+        let (display, targets) = match crate::virtual_display::Session::prepare(
+            &cfg,
+            &hello,
+            &metadata.monitors,
+            true,
+            metadata.headless,
+        )
+        .await
+        {
             Ok(t) => t,
             Err(reason) => {
                 send(&mut remote, &ControlMessage::Denied(pb::Denied { reason })).await?;
@@ -1981,6 +2204,7 @@ fn serve_screens(
             })
         });
         let session_status = status.clone();
+        let browser = peer.port() == 0;
         let started = Arc::new(move |welcome: &pb::Welcome| {
             session_status
                 .lock()
@@ -1990,7 +2214,11 @@ fn serve_screens(
                     transport: vnt_proto::Transport::from_wire(welcome.transport)
                         .unwrap_or(vnt_proto::Transport::Tcp),
                     session_id: id,
-                    peer: peer.to_string(),
+                    peer: if browser {
+                        format!("WebRTC · {id}")
+                    } else {
+                        peer.to_string()
+                    },
                     codec: vnt_proto::Codec::from_proto(welcome.codec())
                         .map(|c| c.as_str())
                         .unwrap_or("h264")
@@ -2004,6 +2232,8 @@ fn serve_screens(
                 });
         });
         let transport = crate::screens::Transport {
+            display,
+            browser,
             moves: Some(moves),
             session_id: id,
             udp: (hello.transport != 2).then_some(udp),
@@ -2457,6 +2687,57 @@ mod startup_tests {
 mod desktop_epoch_tests {
     use super::*;
     #[test]
+    fn display_creation_admission_requires_negotiated_topology_permission() {
+        let config = crate::config::AppConfig {
+            allow_control: true,
+            virtual_display: true,
+            exclusive_display: true,
+            ..Default::default()
+        };
+        let mut hello = pb::Hello {
+            capabilities: vnt_proto::CAP_VIRTUAL | vnt_proto::CAP_EXCLUSIVE,
+            ..Default::default()
+        };
+        assert!(may_create_display(&config, &hello));
+        for (mode, allowed) in [
+            ("auto", true),
+            ("extend", true),
+            ("exclusive", true),
+            ("off", false),
+            ("invalid", false),
+        ] {
+            hello.virtual_display = Some(pb::VirtualDisplay {
+                mode: mode.into(),
+                ..Default::default()
+            });
+            assert_eq!(may_create_display(&config, &hello), allowed);
+        }
+        hello.virtual_display = None;
+        hello.view_only = true;
+        assert!(!may_create_display(&config, &hello));
+        hello.view_only = false;
+        hello.capabilities = 0;
+        assert!(!may_create_display(&config, &hello));
+        hello.capabilities = vnt_proto::CAP_VIRTUAL;
+        for control in [false, true] {
+            for enabled in [false, true] {
+                let mut config = config.clone();
+                config.allow_control = control;
+                config.virtual_display = enabled;
+                assert_eq!(may_create_display(&config, &hello), control && enabled);
+            }
+        }
+        hello.virtual_display = Some(pb::VirtualDisplay {
+            mode: "exclusive".into(),
+            ..Default::default()
+        });
+        assert!(!may_create_display(&config, &hello));
+        hello.capabilities |= vnt_proto::CAP_EXCLUSIVE;
+        let mut disabled = config;
+        disabled.exclusive_display = false;
+        assert!(!may_create_display(&disabled, &hello));
+    }
+    #[test]
     fn late_epochs_cannot_restore_input_or_bypass_configuration() {
         let mut e = AgentEpoch::default();
         assert!(!e.accepts_video(0));
@@ -2488,6 +2769,7 @@ mod desktop_epoch_tests {
             metadata: Metadata {
                 desktop: "Winlogon".into(),
                 monitors: Vec::new(),
+                headless: false,
             },
             capture_ready: false,
             reason: String::new(),

@@ -144,30 +144,9 @@ pub fn execute(operation: Operation) -> anyhow::Result<Option<Plan>> {
         super::native::desktop_name().is_ok_and(|n| n.eq_ignore_ascii_case("default")),
         "安全桌面暂不执行显示模式操作"
     );
-    let original = unsafe {
-        windows::Win32::System::StationsAndDesktops::GetThreadDesktop(
-            windows::Win32::System::Threading::GetCurrentThreadId(),
-        )?
-    };
     let desktop = super::native::Desktop::input()?;
     anyhow::ensure!(desktop.1.eq_ignore_ascii_case("default"), "桌面已变化");
-    desktop.bind()?;
-    struct Binding {
-        original: windows::Win32::System::StationsAndDesktops::HDESK,
-        _desktop: super::native::Desktop,
-    }
-    impl Drop for Binding {
-        fn drop(&mut self) {
-            unsafe {
-                let _ =
-                    windows::Win32::System::StationsAndDesktops::SetThreadDesktop(self.original);
-            }
-        }
-    }
-    let _binding = Binding {
-        original,
-        _desktop: desktop,
-    };
+    let _binding = desktop.bind_scoped()?;
     match operation {
         Operation::Prepare {
             monitor_index,
