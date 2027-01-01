@@ -55,6 +55,8 @@ async fn lan_negotiation_and_video() {
         assert!(cap["software"] == true || cap["hardware"] == true);
         let hevc444 = codec == "hevc" && cap["hevc444"] == true;
         let params = client::ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: chroma.into(),
             hdr,

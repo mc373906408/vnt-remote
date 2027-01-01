@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=native.m");
+    println!("cargo:rerun-if-changed=virtual_display.m");
     println!("cargo:rerun-if-changed=media.mm");
     println!("cargo:rerun-if-changed=regions.hpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
@@ -7,6 +8,7 @@ fn main() {
     }
     let mut objc = cc::Build::new();
     objc.file("native.m")
+        .file("virtual_display.m")
         .flag("-fobjc-arc")
         .flag("-fblocks")
         .flag("-Wno-unused-parameter")

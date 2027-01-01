@@ -664,15 +664,25 @@ impl Arrivals {
             return None;
         }
         self.last_report = Some(now);
+        Some(self.take_report(transport::now_us()))
+    }
+
+    fn take_report(&mut self, reported_us: u64) -> pb::TransportFeedback {
+        // A paused receiver can resume with samples older than the wire limit.
+        // Mark the gap so the sender cannot interpret omitted samples as loss.
+        let mut arrivals = std::mem::take(&mut self.samples);
+        let count = arrivals.len();
+        arrivals.retain(|sample| transport::valid_arrival(sample, reported_us));
+        let truncated = std::mem::take(&mut self.truncated) || arrivals.len() < count;
         self.sequence += 1;
-        Some(pb::TransportFeedback {
+        pb::TransportFeedback {
             session_id: self.session,
             path_epoch: self.epoch,
             sequence: self.sequence,
-            reported_us: transport::now_us(),
-            arrivals: std::mem::take(&mut self.samples),
-            truncated: std::mem::take(&mut self.truncated),
-        })
+            reported_us,
+            arrivals,
+            truncated,
+        }
     }
 }
 
@@ -778,6 +788,39 @@ mod tests {
         assert_eq!(r.arrivals.len(), transport::MAX_ARRIVALS);
         assert!(r.truncated);
     }
+    #[test]
+    fn arrival_feedback_after_a_receive_pause_survives_wire_validation() {
+        use vnt_proto::control::{decode_message, ControlMessage, HEADER_LEN};
+
+        let mut arrivals = Arrivals::default();
+        arrivals.reset(7);
+        let header = Header {
+            session: 7,
+            epoch: 2,
+            id: 1,
+            sent_us: 0,
+        };
+        for (id, received_us) in [(1, 99), (2, 100), (3, 2_000_100), (4, 2_000_101)] {
+            assert!(arrivals.observe_at(Header { id, ..header }, received_us));
+        }
+        let message = ControlMessage::TransportFeedback(arrivals.take_report(2_000_100));
+        let encoded = message.encode_frame();
+        let decoded = decode_message(message.msg_type(), &encoded[HEADER_LEN..]).unwrap();
+        let ControlMessage::TransportFeedback(report) = decoded else {
+            panic!("expected transport feedback");
+        };
+        assert!(report.truncated);
+        assert_eq!(report.arrivals.len(), 2);
+        assert_eq!(report.arrivals[0].packet_id, 2);
+        assert_eq!(report.arrivals[1].packet_id, 3);
+
+        assert!(arrivals.observe_at(Header { id: 5, ..header }, 2_000_200));
+        let next = arrivals.take_report(2_000_200);
+        assert!(!next.truncated);
+        assert_eq!(next.sequence, 2);
+        assert_eq!(next.arrivals.len(), 1);
+    }
+
     #[test]
     fn feedback_cannot_ack_unsent_packets_or_wrong_path() {
         let c = Connection::new(7, 12000);

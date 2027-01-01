@@ -280,6 +280,8 @@ pub struct Remote {
     output: Output,
     display: Option<Display>,
     viewport: Viewport,
+    #[cfg(target_os = "macos")]
+    last_metal_frame: Option<(u64, [u64; 5])>,
     last_error: Option<String>,
     switched: AtomicBool,
 }
@@ -351,7 +353,7 @@ pub unsafe extern "C" fn vnt_client_connect(
             events.clone(),
         );
         engine.runtime.spawn(async move {
-            let connect = async {
+            let prepare = async {
                 let prepared = if let Some(node) = params.server_node_id.clone() {
                     let target = LinkTarget {
                         config_id: params.server_config_id.clone().ok_or("missing profile")?,
@@ -366,11 +368,26 @@ pub unsafe extern "C" fn vnt_client_connect(
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
-                let session = vnt_engine::connect(params, gpu, sink, clip, prepared).await?;
-                session.video.renderer.set_remote_cursor_visible(true);
-                Ok(session)
+                Ok::<_, String>((gpu, prepared))
             };
-            tokio::select! {_=token.cancelled()=>(),result=connect=>{let _=tx.send(result);}}
+            let prepared = tokio::select! {
+                biased;
+                _ = token.cancelled() => return,
+                result = prepare => result,
+            };
+            let result = match prepared {
+                Ok((gpu, prepared)) => {
+                    vnt_engine::connect_with_cancel(params, gpu, sink, clip, prepared, token)
+                        .await
+                        .inspect(|session| {
+                            session.video.renderer.set_remote_cursor_visible(true);
+                        })
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(Ok(session)) = tx.send(result) {
+                session.handle.disconnect_and_wait().await;
+            }
         });
         *dest = Box::into_raw(Box::new(Remote {
             _engine: engine.alive.clone(),
@@ -383,6 +400,8 @@ pub unsafe extern "C" fn vnt_client_connect(
             output: Default::default(),
             display: None,
             viewport: Default::default(),
+            #[cfg(target_os = "macos")]
+            last_metal_frame: None,
             last_error: None,
             switched: false.into(),
         }));
@@ -405,9 +424,16 @@ pub unsafe extern "C" fn vnt_client_disconnect(raw: *mut Remote) -> i32 {
         let rt = remote.runtime.clone();
         let _guard = rt.enter();
         remote.cancelled.cancel();
-        if let Some(s) = remote.session.take() {
+        let session = match remote.session.take() {
+            Some(session) => Some(session),
+            None => match remote.pending.take() {
+                Some(pending) => rt.block_on(pending).ok().and_then(Result::ok),
+                None => None,
+            },
+        };
+        if let Some(s) = session {
             let _ = s.handle.reset_screen_input();
-            s.handle.disconnect();
+            rt.block_on(s.handle.disconnect_and_wait());
         }
         drop(Box::from_raw(raw));
         Ok(OK)
@@ -439,6 +465,30 @@ pub unsafe extern "C" fn vnt_input(remote: Option<&Remote>, input: *const c_char
         Ok(OK)
     })
 }
+/// # Safety
+/// The options must be a readable UTF-8 JSON string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn vnt_virtual_display_set(
+    remote: Option<&Remote>,
+    options: *const c_char,
+) -> i32 {
+    ffi(|| {
+        let session = remote.ok_or("invalid session")?.active()?;
+        session.handle.set_virtual_display(parse(options)?)?;
+        Ok(OK)
+    })
+}
+
+/// # Safety
+/// The options must be a readable UTF-8 JSON string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn vnt_keymap_set(remote: Option<&Remote>, options: *const c_char) -> i32 {
+    ffi(|| {
+        let session = remote.ok_or("invalid session")?.active()?;
+        session.handle.set_keymap(parse(options)?)?;
+        Ok(OK)
+    })
+}
 #[no_mangle]
 pub extern "C" fn vnt_screen_select(remote: Option<&mut Remote>, stream_id: u32) -> i32 {
     ffi(|| {
@@ -463,6 +513,7 @@ pub extern "C" fn vnt_screen_select(remote: Option<&mut Remote>, stream_id: u32)
             s.handle
                 .control_tx
                 .try_send(ControlMessage::ScreenCommand(pb::ScreenCommand {
+                    virtual_display: None,
                     stream_id,
                     revision,
                     action: 0,
@@ -610,6 +661,10 @@ pub unsafe extern "C" fn vnt_view_attach(
         #[cfg(target_os = "linux")]
         let display = Display::from_surface(device, target.kind, target.display, target.window);
         remote.display = Some(display.map_err(|e| e.to_string())?);
+        #[cfg(target_os = "macos")]
+        {
+            remote.last_metal_frame = None;
+        }
         remote.viewport = Viewport {
             width: target.width,
             height: target.height,
@@ -625,6 +680,10 @@ pub unsafe extern "C" fn vnt_view_attach(
 pub extern "C" fn vnt_view_resize(remote: Option<&mut Remote>, width: u32, height: u32) -> i32 {
     ffi(|| {
         let remote = remote.ok_or("invalid session")?;
+        #[cfg(target_os = "macos")]
+        if (remote.viewport.width, remote.viewport.height) != (width, height) {
+            remote.last_metal_frame = None;
+        }
         remote.viewport = Viewport {
             width,
             height,
@@ -655,16 +714,23 @@ pub extern "C" fn vnt_view_present(remote: Option<&mut Remote>) -> i32 {
             return Ok(AGAIN);
         }
         let display = remote.display.as_mut().ok_or("no drawable")?;
-        Ok(
-            if frame
-                .present(display, remote.viewport)
-                .map_err(|e| e.to_string())?
-            {
-                OK
-            } else {
-                AGAIN
-            },
-        )
+        // A repeated Metal submission consumes a refresh slot and can block
+        // nextDrawable while the decoder publishes a new picture.
+        #[cfg(target_os = "macos")]
+        if remote.last_metal_frame == Some((target.revision, frame.stamp)) {
+            return Ok(AGAIN);
+        }
+        if !frame
+            .present(display, remote.viewport)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(AGAIN);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            remote.last_metal_frame = Some((target.revision, frame.stamp));
+        }
+        Ok(OK)
     })
 }
 #[no_mangle]

@@ -120,6 +120,8 @@ async fn measure(
         let (client, info) = client::connect_split(
             samples.clone(),
             client::ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
@@ -494,6 +496,8 @@ async fn bench_config(
     let (client, info) = client::connect_with_media(
         samples.clone(),
         client::ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,

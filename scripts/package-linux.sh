@@ -28,7 +28,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: VNT Remote <vnt-dev@users.noreply.github.com>
-Depends: $depends, libvulkan1, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0
+Depends: $depends, x11-xserver-utils, xcvt, libvulkan1, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0
 Recommends: pipewire, xdg-desktop-portal, xdg-desktop-portal-backend, xdg-utils, fonts-noto-cjk, mesa-vulkan-drivers, default-dbus-session-bus | dbus-session-bus
 Description: VNT Remote desktop controller and host for X11 and Wayland
 EOF

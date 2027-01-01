@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod agent_tests;
+#[cfg(test)]
+mod browser_fixture;
 mod congestion;
 #[cfg(test)]
 mod managed_session_tests;
@@ -49,6 +51,26 @@ pub struct ServerConfig {
     /// 测试用：合成帧源代替真实抓屏（无人值守桌面 WGC 无新帧时保证可测）。
     #[doc(hidden)]
     pub synthetic: bool,
+}
+
+// Standalone fixtures such as android_fixture link the library without cfg(test).
+// Keep their synthetic capture, region validation and announced topology identical.
+fn synthetic_monitor(index: u32) -> vnt_capture::MonitorInfo {
+    match std::env::var("VNT_TEST_RESOLUTION").as_deref() {
+        Ok("3840x2160") => return vnt_capture::synthetic_monitor(index, 3840, 2160),
+        Ok("2560x1440") => return vnt_capture::synthetic_monitor(index, 2560, 1440),
+        Ok("1920x1080") => return vnt_capture::synthetic_monitor(index, 1920, 1080),
+        _ if std::env::var_os("VNT_TEST_1080P").is_some() => {
+            return vnt_capture::synthetic_monitor(index, 1920, 1080);
+        }
+        _ => {}
+    }
+    vnt_capture::synthetic_monitor(index, 1280, 720)
+}
+
+fn synthetic_capture() -> SharedCapture {
+    let monitor = synthetic_monitor(0);
+    SharedCapture::synthetic(monitor.width, monitor.height)
 }
 
 impl ServerConfig {
@@ -361,13 +383,22 @@ async fn start_with_source(
         } else {
             None
         };
-        let screens = tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
+        let virtual_allowed = portable.as_ref().is_some_and(|local| {
+            crate::store::load_existing_from(&local.path)
+                .is_ok_and(|saved| saved.virtual_display && saved.allow_control)
+        });
+        let screens = match tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        if !screens
-            .iter()
-            .any(|screen| screen.index == cfg.monitor_index)
+        {
+            Ok(list) => list,
+            Err(vnt_capture::CaptureError::NoMonitor) if virtual_allowed => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !(screens.is_empty() && virtual_allowed)
+            && !screens
+                .iter()
+                .any(|screen| screen.index == cfg.monitor_index)
         {
             return Err("未授权所选屏幕".into());
         }
@@ -413,7 +444,7 @@ async fn start_with_source(
     let input_owners = Arc::new(std::sync::Mutex::new(InputOwners::default()));
     let capture = source.unwrap_or_else(|| {
         if cfg.synthetic {
-            SharedCapture::synthetic(1280, 720)
+            synthetic_capture()
         } else if let Some(portable) = &portable {
             SharedCapture::resilient_monitor(
                 cfg.monitor_index,
@@ -484,6 +515,43 @@ async fn start_with_source(
         clipboard: clipboard.clone(),
     };
     let admission = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    if let Some(local) = &portable {
+        let path = local.path.clone();
+        let context = overlay_context.clone();
+        let read = path.clone();
+        let load: vnt_webrtc::Load = Arc::new(move || {
+            let cfg = crate::store::load_existing_from(&read)?;
+            Ok((cfg.web, cfg.password, cfg.allow_control))
+        });
+        let permits = admission.clone();
+        let open: vnt_webrtc::Open = Arc::new(move |hello, channel| {
+            let context = context.clone();
+            let path = path.clone();
+            let permits = permits.clone();
+            Box::pin(async move {
+                let _permit = permits.try_acquire_owned()?;
+                let mut cfg =
+                    tokio::task::spawn_blocking(move || crate::store::load_existing_from(&path))
+                        .await??;
+                anyhow::ensure!(cfg.web.enabled, "网页访问已关闭");
+                cfg.allow_control &= !hello.view_only;
+                #[cfg(target_os = "linux")]
+                if vnt_linux::wayland() {
+                    let (control, clipboard) = vnt_linux::portal::permissions();
+                    cfg.allow_control &= control;
+                    cfg.clipboard &= clipboard;
+                }
+                cfg.clipboard &= cfg.allow_control;
+                serve_screens(channel, ([127, 0, 0, 1], 0).into(), context, cfg, hello)
+                    .await
+                    .map_err(anyhow::Error::msg)
+            })
+        });
+        let mut stop = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {_=stop.changed()=>{},_=vnt_webrtc::listen(load,open)=>{}}
+        }));
+    }
     {
         let context = overlay_context.clone();
         let sessions = sessions.clone();
@@ -585,13 +653,14 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
 ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
     Box::pin(async move {
         let monitors = if context.cfg.synthetic {
-            vec![vnt_capture::synthetic_monitor(0, 1280, 720)]
+            vec![synthetic_monitor(0)]
         } else {
             match tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
                 .await
                 .map_err(|e| e.to_string())?
             {
                 Ok(monitors) => monitors,
+                Err(vnt_capture::CaptureError::NoMonitor) if saved.virtual_display => Vec::new(),
                 Err(error) => {
                     let _ = channel
                         .send(&ControlMessage::Denied(pb::Denied {
@@ -616,15 +685,18 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         } else {
             saved
         };
-        let targets = match crate::screens::targets(&saved, &monitors) {
-            Ok(targets) => targets,
-            Err(reason) => {
-                let _ = channel
-                    .send(&ControlMessage::Denied(pb::Denied { reason }))
-                    .await;
-                return Ok(());
-            }
-        };
+        let (display, targets) =
+            match crate::virtual_display::Session::prepare(&saved, &hello, &monitors, false, false)
+                .await
+            {
+                Ok(targets) => targets,
+                Err(reason) => {
+                    let _ = channel
+                        .send(&ControlMessage::Denied(pb::Denied { reason }))
+                        .await;
+                    return Ok(());
+                }
+            };
         if targets.iter().all(|t| !t.info.available) {
             let _ = channel
                 .send(&ControlMessage::Denied(pb::Denied {
@@ -714,12 +786,17 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
         });
         let registry = context.session_slot.clone();
         let sink = context.sink.clone();
+        let browser = peer.port() == 0;
         let started = Arc::new(move |welcome: &pb::Welcome| {
             let info = SessionInfo {
                 transport: vnt_proto::Transport::from_wire(welcome.transport)
                     .unwrap_or(vnt_proto::Transport::Tcp),
                 session_id: id,
-                peer: peer.to_string(),
+                peer: if browser {
+                    format!("WebRTC · {id}")
+                } else {
+                    peer.to_string()
+                },
                 codec: vnt_proto::Codec::from_proto(welcome.codec())
                     .map(|c| c.as_str())
                     .unwrap_or("h264")
@@ -745,6 +822,8 @@ fn serve_screens<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send 
             targets,
             open,
             crate::screens::Transport {
+                display,
+                browser,
                 moves: Some(moves),
                 session_id: id,
                 udp,
@@ -936,7 +1015,7 @@ async fn handle_channel<
             saved
         } else {
             let monitors = if cfg.synthetic {
-                vec![vnt_capture::synthetic_monitor(0, 1280, 720)]
+                vec![synthetic_monitor(0)]
             } else {
                 tokio::task::spawn_blocking(vnt_capture::list_available_monitors)
                     .await
@@ -1029,7 +1108,7 @@ async fn handle_channel<
             Err("区域共享在锁屏或安全桌面暂停".to_string())
         } else {
             let monitors = if cfg.synthetic {
-                Ok(vec![vnt_capture::synthetic_monitor(0, 1280, 720)])
+                Ok(vec![synthetic_monitor(0)])
             } else {
                 session_monitors().await
             };
@@ -1081,7 +1160,7 @@ async fn handle_channel<
             .entry(cfg.monitor_index)
             .or_insert_with(|| {
                 if cfg.synthetic {
-                    SharedCapture::synthetic(1280, 720)
+                    synthetic_capture()
                 } else {
                     SharedCapture::resilient_monitor(
                         cfg.monitor_index,
@@ -1215,24 +1294,11 @@ async fn handle_channel<
 
     // ---- 显示器 ----
     let monitors = match if cfg.synthetic {
-        Ok(vec![vnt_capture::synthetic_monitor(
-            cfg.monitor_index,
-            1280,
-            720,
-        )])
+        Ok(vec![synthetic_monitor(cfg.monitor_index)])
     } else {
         session_monitors().await
     } {
         Ok(m) => m,
-        Err(_) if cfg.synthetic => vec![vnt_capture::MonitorInfo {
-            index: cfg.monitor_index,
-            width: 1280,
-            height: 720,
-            name: "Synthetic".into(),
-            hmonitor: 0,
-            orientation: 0,
-            primary: true,
-        }],
         Err(e) => {
             let _ = channel
                 .send(&ControlMessage::Denied(pb::Denied {
@@ -1273,8 +1339,9 @@ async fn handle_channel<
     if cfg.synthetic {
         // Keep test workload independent of a 4K/8K host display and whether
         // its GPU is available; real-desktop tests still use native dimensions.
-        monitor.width = 1280;
-        monitor.height = 720;
+        let source = synthetic_monitor(cfg.monitor_index);
+        monitor.width = source.width;
+        monitor.height = source.height;
     }
 
     // Physical display changes are owned by the Windows broker, never by a
@@ -1304,6 +1371,7 @@ async fn handle_channel<
     let audio_enabled = cfg.audio && hello.audio_enabled;
     if channel
         .send(&ControlMessage::Welcome(pb::Welcome {
+            virtual_display: None,
             encoder_mode: requested_encoder_mode as i32,
             system: vnt_proto::system::local() as i32,
             color_depth,

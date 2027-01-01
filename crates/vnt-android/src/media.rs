@@ -1,6 +1,5 @@
 //! Encoded frames remain in native memory. Only decoded GPU surfaces cross into Android UI.
 use crate::queue::{Frame, PtsClock, VideoQueue, MAX_QUEUE_AGE};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, Condvar, Mutex},
@@ -8,17 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use vnt_client::bridge::{BridgeMsg, MediaSink};
+pub use vnt_mobile::platform::DecoderChoice;
 use vnt_proto::EventSink;
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecoderChoice {
-    pub codec: String,
-    pub name: String,
-    pub hardware: bool,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub max_fps: u32,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub codec: String,
@@ -69,6 +59,17 @@ struct State {
     decode_us: u64,
     queue_us: u64,
     failed: bool,
+    stalls: u32,
+}
+impl State {
+    // A new decode target has its own retry budget. Recovery also advances
+    // revision, but must keep counting consecutive stalls on the same target.
+    fn replace_target(&mut self) {
+        self.queue.reset();
+        self.failed = false;
+        self.stalls = 0;
+        self.revision += 1;
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -102,6 +103,7 @@ impl Renderer {
                 decode_us: 0,
                 queue_us: 0,
                 failed: false,
+                stalls: 0,
             }),
             wake: Condvar::new(),
             sdk,
@@ -127,9 +129,7 @@ impl Renderer {
         s.event = Some(event);
         s.configs.clear();
         s.active = 0;
-        s.queue.reset();
-        s.failed = false;
-        s.revision += 1;
+        s.replace_target();
         self.shared.wake.notify_all();
     }
     #[cfg(any(target_os = "android", test))]
@@ -141,9 +141,7 @@ impl Renderer {
             return;
         }
         s.window = window;
-        s.queue.reset();
-        s.failed = false;
-        s.revision += 1;
+        s.replace_target();
         self.shared.wake.notify_all();
     }
     pub fn foreground(&self, visible: bool) {
@@ -238,18 +236,7 @@ impl MediaSink for Sink {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                     match v["type"].as_str().unwrap_or("") {
                         "screensState" => {
-                            let active = v["activeStreamId"].as_u64().unwrap_or(0) as u32;
-                            if s.active != active {
-                                s.active = active;
-                                s.queue.reset();
-                                s.failed = false;
-                                s.revision += 1;
-                            }
-                            if let Some(screens) = v["screens"].as_array() {
-                                for screen in screens {
-                                    update_config(&mut s, screen);
-                                }
-                            }
+                            update_screens(&mut s, &v);
                         }
                         "streamInfo" => {
                             update_config(&mut s, &v);
@@ -279,6 +266,28 @@ impl MediaSink for Sink {
         self.renderer.shared.wake.notify_all();
     }
 }
+fn update_screens(s: &mut State, v: &serde_json::Value) {
+    let selected = v["activeStreamId"].as_u64().unwrap_or(0) as u32;
+    let mut active = 0;
+    if let Some(screens) = v["screens"].as_array() {
+        for screen in screens {
+            // Until capture opens, these are desktop dimensions, not encoded video.
+            // Leave the decoder idle even if streamInfo arrives before readiness.
+            if screen["available"] == false {
+                continue;
+            }
+            if screen["streamId"] == selected {
+                active = selected;
+            }
+            update_config(s, screen);
+        }
+    }
+    if s.active != active {
+        s.active = active;
+        s.replace_target();
+    }
+}
+
 fn update_config(s: &mut State, v: &serde_json::Value) {
     let id = v["streamId"].as_u64().unwrap_or(0) as u32;
     let width = v["width"].as_u64().unwrap_or(0) as u32;
@@ -288,13 +297,13 @@ fn update_config(s: &mut State, v: &serde_json::Value) {
     }
     let codec = v["codec"].as_str().unwrap_or("h264");
     let fps = v["fps"].as_u64().unwrap_or(60) as u32;
-    let choice = s
-        .choices
-        .iter()
-        .filter(|d| {
-            d.codec == codec && d.max_width >= width && d.max_height >= height && d.max_fps >= fps
-        })
-        .max_by_key(|d| d.hardware);
+    let choice = s.choices.iter().find(|d| {
+        d.hardware
+            && d.codec == codec
+            && d.max_width >= width
+            && d.max_height >= height
+            && d.max_fps >= fps
+    });
     let name = choice.map(|d| d.name.clone()).unwrap_or_default();
     let generation = v["generation"].as_u64().unwrap_or(1) as u32;
     let csd = v["decoderConfig"]
@@ -323,9 +332,7 @@ fn update_config(s: &mut State, v: &serde_json::Value) {
     if s.configs.get(&id) != Some(&config) {
         s.configs.insert(id, config);
         if s.active == id {
-            s.queue.reset();
-            s.failed = false;
-            s.revision += 1;
+            s.replace_target();
         }
     }
 }
@@ -337,7 +344,6 @@ fn run(shared: Arc<Shared>) {
     let mut pending: Option<Frame> = None;
     let mut input_blocked_since = None;
     let mut submitted = HashMap::<i64, (Instant, Instant)>::new();
-    let mut stalls = 0u32;
     loop {
         let mut s = shared.state.lock().unwrap();
         if s.stop {
@@ -350,7 +356,8 @@ fn run(shared: Arc<Shared>) {
             input_blocked_since = None;
             submitted.clear();
             clock = PtsClock::default();
-            let config = s.configs.get(&s.active).cloned();
+            let stream_id = s.active;
+            let config = s.configs.get(&stream_id).cloned();
             let window = if s.visible && !s.failed {
                 s.window.clone()
             } else {
@@ -364,7 +371,7 @@ fn run(shared: Arc<Shared>) {
                     Ok(d) => {
                         decoder = Some(d);
                         if let Some(e) = event {
-                            e.emit_json("client://decoder",serde_json::json!({"name":config.name,"codec":config.codec,"width":config.width,"height":config.height}).to_string());
+                            e.emit_json("client://decoder",serde_json::json!({"name":config.name,"codec":config.codec,"width":config.width,"height":config.height,"streamId":stream_id,"generation":config.generation,"decoderRevision":revision}).to_string());
                         }
                     }
                     Err(reason) => {
@@ -398,7 +405,7 @@ fn run(shared: Arc<Shared>) {
             if clock.started() {
                 clock = PtsClock::default();
                 if let Err(reason) = d.flush() {
-                    recover(&shared, revision, &mut stalls, false, reason);
+                    recover(&shared, revision, false, reason);
                 }
             }
             continue;
@@ -440,7 +447,7 @@ fn run(shared: Arc<Shared>) {
                     continue;
                 }
                 if !timestamps.is_empty() {
-                    stalls = 0;
+                    s.stalls = 0;
                 }
                 for pts in timestamps {
                     if let Some((received, input)) = submitted.remove(&pts) {
@@ -460,7 +467,7 @@ fn run(shared: Arc<Shared>) {
             failure = Some("解码输出停滞".into());
         }
         if let Some(reason) = failure {
-            recover(&shared, revision, &mut stalls, fatal, reason);
+            recover(&shared, revision, fatal, reason);
         }
         let s = shared.state.lock().unwrap();
         if s.queue.len() == 0 || pending.is_some() {
@@ -471,7 +478,7 @@ fn run(shared: Arc<Shared>) {
         }
     }
 }
-fn recover(shared: &Shared, revision: u64, stalls: &mut u32, mut fatal: bool, reason: String) {
+fn recover(shared: &Shared, revision: u64, fatal: bool, reason: String) {
     let mut s = shared.state.lock().unwrap();
     // Surface destruction can invalidate the old MediaCodec while the
     // replacement revision is already queued. Do not apply that stale
@@ -479,8 +486,8 @@ fn recover(shared: &Shared, revision: u64, stalls: &mut u32, mut fatal: bool, re
     if s.revision != revision {
         return;
     }
-    *stalls += 1;
-    fatal |= *stalls >= 3;
+    s.stalls += 1;
+    let fatal = fatal || s.stalls >= 3;
     s.queue.reset();
     s.revision += 1;
     let event = s.event.clone();
@@ -534,12 +541,11 @@ mod surface_tests {
         renderer.surface(Some(Window(2)));
         let revision = renderer.shared.state.lock().unwrap().revision;
         let resets = renderer.shared.state.lock().unwrap().queue.resets;
-        let mut stalls = 1;
+        renderer.shared.state.lock().unwrap().stalls = 1;
 
         recover(
             &renderer.shared,
             old_revision,
-            &mut stalls,
             true,
             "abandoned Surface".into(),
         );
@@ -547,31 +553,39 @@ mod surface_tests {
         assert_eq!(s.revision, revision);
         assert_eq!(s.queue.resets, resets);
         assert!(!s.failed);
-        assert_eq!(stalls, 1);
+        assert_eq!(s.stalls, 1);
         assert!(events.0.lock().unwrap().is_empty());
         drop(s);
 
         // A real failure in the current revision still requests recovery and
         // preserves the existing three-failure fallback policy.
-        recover(
-            &renderer.shared,
-            revision,
-            &mut stalls,
-            false,
-            "current stall".into(),
-        );
-        assert_eq!(stalls, 2);
+        recover(&renderer.shared, revision, false, "current stall".into());
+        assert_eq!(renderer.shared.state.lock().unwrap().stalls, 2);
         assert!(!renderer.shared.state.lock().unwrap().failed);
         assert_eq!(*events.0.lock().unwrap(), vec!["client://videoReset"]);
         recover(
             &renderer.shared,
             revision + 1,
-            &mut stalls,
             false,
             "current stall".into(),
         );
-        assert_eq!(stalls, 3);
+        assert_eq!(renderer.shared.state.lock().unwrap().stalls, 3);
         assert!(renderer.shared.state.lock().unwrap().failed);
+    }
+
+    #[test]
+    fn decoder_fallback_starts_with_a_fresh_stall_budget() {
+        let renderer = Renderer::new(30);
+        let events = Arc::new(Events::default());
+        for epoch in [1, 3] {
+            renderer.begin(epoch, Vec::new(), events.clone());
+            for attempt in 1..=3 {
+                let revision = renderer.shared.state.lock().unwrap().revision;
+                recover(&renderer.shared, revision, false, "stall".into());
+                let failed = renderer.shared.state.lock().unwrap().failed;
+                assert_eq!(failed, attempt == 3, "epoch {epoch}, attempt {attempt}");
+            }
+        }
     }
 
     #[test]
@@ -617,6 +631,71 @@ mod surface_tests {
         let state = renderer.shared.state.lock().unwrap();
         assert_eq!(state.queue.len(), 1);
         assert_eq!(state.revision, revision);
+    }
+
+    #[test]
+    fn pending_virtual_screen_waits_for_video_before_selecting_a_decoder() {
+        let renderer = Renderer::new(30);
+        renderer.shared.state.lock().unwrap().stop = true;
+        let choice = DecoderChoice {
+            codec: "h264".into(),
+            name: "avc".into(),
+            hardware: true,
+            max_width: 4096,
+            max_height: 2160,
+            max_fps: 60,
+        };
+        renderer.begin(1, vec![choice], Arc::new(Events::default()));
+        renderer.surface(Some(Window(1)));
+        let sink = Sink {
+            renderer: renderer.clone(),
+            epoch: 1,
+        };
+        let screens = |generation: u32, available: bool, width: u32, height: u32, fps: u32| {
+            sink.send(BridgeMsg::Text(
+                serde_json::json!({
+                    "type":"screensState", "activeStreamId":1,
+                    "screens":[{"streamId":1, "generation":generation, "available":available,
+                        "width":width, "height":height, "fps":fps, "codec":"h264"}]
+                })
+                .to_string(),
+            ));
+        };
+        screens(32, true, 1280, 720, 15);
+        assert!(renderer.keyframe_needed());
+        let revision = renderer.shared.state.lock().unwrap().revision;
+        screens(32, false, 1280, 720, 15);
+        screens(33, false, 5120, 1440, 0);
+        assert!(!renderer.keyframe_needed());
+        {
+            let state = renderer.shared.state.lock().unwrap();
+            assert_eq!(state.revision, revision + 1);
+            assert!(!state.configs.contains_key(&state.active));
+        }
+
+        // A stream reset can precede the ready screen snapshot.
+        sink.send(BridgeMsg::Text(
+            serde_json::json!({
+                "type":"streamInfo", "streamId":1, "generation":34, "codec":"h264",
+                "width":1280, "height":360, "fps":15, "decoderConfig":[1,2,3]
+            })
+            .to_string(),
+        ));
+        assert!(!renderer.keyframe_needed());
+        screens(34, true, 1280, 360, 15);
+        assert!(renderer.keyframe_needed());
+        {
+            let state = renderer.shared.state.lock().unwrap();
+            let config = &state.configs[&state.active];
+            assert_eq!(config.name, "avc");
+            assert_eq!(config.csd, [1, 2, 3]);
+            assert_eq!(state.revision, revision + 2);
+        }
+
+        // A genuinely unsupported ready stream must still enter normal fallback.
+        screens(35, true, 5120, 1440, 15);
+        let state = renderer.shared.state.lock().unwrap();
+        assert!(state.configs[&state.active].name.is_empty());
     }
 
     #[test]

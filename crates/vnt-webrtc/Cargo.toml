@@ -1,0 +1,22 @@
+[package]
+name = "vnt-webrtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+webrtc = "0.17"
+tokio.workspace = true
+futures-util.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+serde_json.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+async-trait = "0.1"
+vnt-proto.workspace = true
+vnt-net.workspace = true
+getrandom.workspace = true
+bytes.workspace = true
+log.workspace = true
+sha2 = "0.10"
+hmac = "0.12"

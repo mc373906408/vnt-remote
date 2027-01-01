@@ -4,7 +4,7 @@ fn main() {
     // needs only Apple's C toolchain; Windows retains its existing CMake build.
     if matches!(
         std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("macos" | "android")
+        Ok("macos" | "android" | "ios")
     ) {
         let mut build = cc::Build::new();
         build

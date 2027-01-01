@@ -249,7 +249,7 @@ impl Stream {
             let mut decoder: Option<Decoder> = None;
             #[cfg(not(target_os="linux"))]
             let mut canvas = crate::regions::RegionCanvas::default();
-            let mut use_hardware = hardware;
+            let mut use_hardware = hardware || !crate::SOFTWARE_DECODE_SUPPORTED;
             let mut hardware_failures = 0;
             let mut sequence = 0;
             let mut gpu=devices.current();
@@ -315,7 +315,7 @@ impl Stream {
                     match opened {
                         Ok(d) => decoder = Some(d),
                         Err(error) if cfg.video_format != 0 => { downgrade(error.to_string()); break; }
-                        Err(error) if use_hardware => {
+                        Err(error) if use_hardware && crate::SOFTWARE_DECODE_SUPPORTED => {
                             use_hardware = false;
                             status.lock().unwrap().reason = format!("硬解初始化失败，使用软件解码：{error}");
                             match Decoder::new(&cfg.codec, cfg.width, cfg.height, false, &gpu) {
@@ -367,6 +367,7 @@ impl Stream {
                         let mut s = status.lock().unwrap();
                         s.decode_ms = started.elapsed().as_secs_f64() * 1000.0;
                         for frame in frames {
+                            if !crate::SOFTWARE_DECODE_SUPPORTED { hardware_failures = 0; }
                             sequence += 1; s.frames += 1;
                             s.last_decoded_at_us = Some(vnt_proto::transport::now_us());
                             let (_,received,trace,decode_started_us)=arrivals.iter().position(|(pts,..)|*pts as i64==frame.info.pts)
@@ -401,7 +402,15 @@ impl Stream {
                             event(serde_json::json!({"type":"regionCanvasReset","streamId":cfg.stream_id,"generation":cfg.generation,"reason":error.to_string()}));
                         }
                         status.lock().unwrap().metrics.drop_frame("decodeFailure",1);
-                        if !region && use_hardware { hardware_failures += 1; if sequence==0 || hardware_failures >= 2 { use_hardware = false; } }
+                        if !region && use_hardware {
+                            hardware_failures += 1;
+                            if crate::SOFTWARE_DECODE_SUPPORTED {
+                                if sequence == 0 || hardware_failures >= 2 { use_hardware = false; }
+                            } else if hardware_failures >= 2 {
+                                event(serde_json::json!({"type":"rendererError","streamId":cfg.stream_id,"generation":cfg.generation,"reason":format!("硬件解码重建失败：{error}")}));
+                                break;
+                            }
+                        }
                         status.lock().unwrap().reason = if !use_hardware && hardware {format!("硬解失败，已降级软件解码：{error}")} else {format!("解码重建：{error}")};
                         wake.notify();
                     }
@@ -1301,7 +1310,7 @@ mod tests {
             .unwrap()
             .hardware_decode;
         if started_hardware {
-            for (attempt, hardware) in [(1, true), (2, false)] {
+            for (attempt, hardware) in [(1, true), (2, !crate::SOFTWARE_DECODE_SUPPORTED)] {
                 session.packet(1, 1, false, attempt * 2, Bytes::from_static(&[0xFF]));
                 assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (1, 1));
                 session.packet(1, 1, true, attempt * 2 + 1, data.clone());

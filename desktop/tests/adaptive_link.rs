@@ -79,6 +79,8 @@ async fn quic_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
     let (client, info) = client::connect_split(
         stats.clone(),
         client::ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,

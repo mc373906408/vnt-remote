@@ -1,6 +1,8 @@
 //! macOS system APIs behind a small C ABI. No native pointer crosses the wire.
 #![cfg(target_os = "macos")]
+mod virtual_monitor;
 use std::ffi::{c_char, c_void, CStr, CString};
+pub use virtual_monitor::VirtualMonitor;
 
 /// Keep the listener responsive to a new connection between capture sessions.
 /// The activity allows idle system sleep and ends with the listener task.

@@ -494,6 +494,9 @@ mod tests {
             visible: true,
         };
         for hw in [false, true] {
+            if !hw && !crate::SOFTWARE_DECODE_SUPPORTED {
+                continue;
+            }
             #[cfg(windows)]
             let (gpu, context) = crate::gpu::tests::gpui_text_device();
             let mut decoder = Decoder::new("h264", 192, 128, hw, &gpu).unwrap();

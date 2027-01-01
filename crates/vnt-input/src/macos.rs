@@ -37,11 +37,9 @@ impl InputInjector for MacInputInjector {
         self.send(2, x as f64, y as f64, false)
     }
     fn key(&self, scan: u16, extended: bool, down: bool) -> InputResult<()> {
-        if let Some(key) = mac_key(scan, extended) {
-            self.send(3, key as f64, 0., down)
-        } else {
-            Ok(())
-        }
+        let key =
+            mac_key(scan, extended).ok_or_else(|| InputError::Os("macOS 不支持此键位".into()))?;
+        self.send(3, key as f64, 0., down)
     }
 }
 /// Physical Set-1 -> Apple virtual key codes; Meta is Command and Alt is Option.

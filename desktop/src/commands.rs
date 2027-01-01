@@ -123,6 +123,11 @@ pub async fn set_config(app: &crate::AppHandle, mut config: AppConfig) -> Result
     }
     let previous = state.store.load()?;
     config.servers = previous.servers.clone();
+    #[cfg(target_os = "macos")]
+    {
+        // The host editor can predate a stop or a change to the startup option.
+        config.share_on_startup = previous.share_on_startup;
+    }
     if config.port != previous.port {
         let status = host_status(app).await?;
         status.validate_port_change(config.port)?;
@@ -291,6 +296,34 @@ fn require_service() -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(target_os = "macos")]
+fn save_startup_sharing(state: &AppState, enabled: bool) -> Result<(), String> {
+    let mut cfg = state.store.load()?;
+    if cfg.share_on_startup != enabled {
+        cfg.share_on_startup = enabled;
+        state.store.save(&cfg)?;
+    }
+    state.config.lock().unwrap().share_on_startup = enabled;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub async fn set_startup_sharing(app: &crate::AppHandle, enabled: bool) -> Result<(), String> {
+    let state = app.state.as_ref();
+    let _guard = state.config_update.lock().await;
+    if enabled
+        && !state
+            .host
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|h| h.is_running())
+    {
+        return Err("请先开启共享".into());
+    }
+    save_startup_sharing(state, enabled)
+}
+
 pub async fn server_start(app: &crate::AppHandle) -> Result<(), String> {
     let state = app.state.as_ref();
     let _guard = state.config_update.lock().await;
@@ -308,26 +341,28 @@ pub async fn server_start(app: &crate::AppHandle) -> Result<(), String> {
         state
             .host_clipboard
             .set_enabled(cfg.clipboard && cfg.allow_control);
-        *host = Some(
-            crate::server::start_portable(
-                std::sync::Arc::new(crate::HostEvents(app.events.clone())),
-                crate::server::ServerConfig {
-                    password: cfg.password,
-                    port: cfg.port,
-                    monitor_index: cfg.monitor_index,
-                    region: None,
-                    fps: 60,
-                    bitrate_kbps: 30000,
-                    hardware_encode: cfg.hardware_encode,
-                    audio: cfg.audio,
-                    view_only: !cfg.allow_control,
-                    clipboard: state.host_clipboard.clone(),
-                    synthetic: false,
-                },
-                state.store.portable_path(),
-            )
-            .await?,
-        );
+        let started = crate::server::start_portable(
+            std::sync::Arc::new(crate::HostEvents(app.events.clone())),
+            crate::server::ServerConfig {
+                password: cfg.password,
+                port: cfg.port,
+                monitor_index: cfg.monitor_index,
+                region: None,
+                fps: 60,
+                bitrate_kbps: 30000,
+                hardware_encode: cfg.hardware_encode,
+                audio: cfg.audio,
+                view_only: !cfg.allow_control,
+                clipboard: state.host_clipboard.clone(),
+                synthetic: false,
+            },
+            state.store.portable_path(),
+        )
+        .await;
+        if started.is_err() {
+            state.host_clipboard.set_enabled(false);
+        }
+        *host = Some(started?);
         return Ok(());
     }
     #[cfg(windows)]
@@ -347,10 +382,19 @@ pub async fn server_stop(app: &crate::AppHandle) -> Result<(), String> {
     let state = app.state.as_ref();
     let _guard = state.config_update.lock().await;
     if !crate::config::INSTALLED {
+        // An explicit stop revokes the opt-in. Process shutdown uses shutdown_all.
+        #[cfg(target_os = "macos")]
+        let saved = if state.config.lock().unwrap().share_on_startup {
+            save_startup_sharing(state, false)
+        } else {
+            Ok(())
+        };
         if let Some(host) = state.host.lock().await.take() {
             host.stop().await;
         }
         state.host_clipboard.set_enabled(false);
+        #[cfg(target_os = "macos")]
+        saved.map_err(|e| format!("共享已停止，但启动设置保存失败，请取消自动开启共享。{e}"))?;
         return Ok(());
     }
     #[cfg(windows)]
@@ -507,7 +551,7 @@ pub(crate) async fn connect_control(
         epoch,
     });
     let clipboard = state.clipboard.clone();
-    let result = tokio::select! {
+    let prepared = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("连接已取消".to_string()),
         result = async {
@@ -530,8 +574,14 @@ pub(crate) async fn connect_control(
             } else {
                 None
             };
-            vnt_engine::connect(params,gpu,sink,clipboard,prepared).await
+            Ok::<_, String>(prepared)
         } => result,
+    };
+    let result = match prepared {
+        Ok(prepared) => {
+            vnt_engine::connect_with_cancel(params, gpu, sink, clipboard, prepared, cancel).await
+        }
+        Err(error) => Err(error),
     };
     let mut clients = state.client.lock().unwrap();
     let connections = clients.get_mut(&label).ok_or("控制窗口已关闭")?;
@@ -569,6 +619,31 @@ pub(crate) async fn open_control_window_with_size(
     let state = app.state.as_ref();
     params.validate()?;
     let notice = resolve_screen_target(&mut params, size);
+    if params.virtual_display.is_none() {
+        let (width, height) = size.unwrap_or((1920, 1080));
+        let display = vnt_proto::pb::VirtualDisplay {
+            mode: "auto".into(),
+            width: width & !1,
+            height: height & !1,
+            hz: match params.fps {
+                90 | 120 | 144 => params.fps,
+                _ => 60,
+            },
+            hi_dpi: false,
+        };
+        params.virtual_display =
+            Some(
+                display
+                    .normalized()
+                    .unwrap_or_else(|_| vnt_proto::pb::VirtualDisplay {
+                        mode: "auto".into(),
+                        width: 1920,
+                        height: 1080,
+                        hz: 60,
+                        hi_dpi: false,
+                    }),
+            );
+    }
     let id = state
         .next_window
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -9,6 +9,7 @@ pub mod management;
 pub mod native;
 pub mod service;
 pub mod store;
+mod virtual_monitor;
 
 #[cfg(test)]
 mod tests;

@@ -14,6 +14,8 @@ PipeWire 按顺序提交两个格式。第一个必须匹配线性 DMA-BUF 修�
 
 按授权节点 ID 监听 PipeWire 注册表。源移除时终止共享并通知被控端停止监听。流只进入暂停状态时，最后一张缓存画面仍可能存在，静止桌面也会长时间没有新帧，超时无法区分这两种情况。
 
+独占虚拟屏通过[原屏采集交接](../bug-fix/2026-12-30-wayland-exclusive-capture-handoff.md)替换内部 Portal 会话：先取得虚拟源画面，确认原屏会话关闭后切换布局，恢复布局后重新请求原屏授权。统一被控的授权对象保持稳定，真实撤销仍停止共享，旧代次的受控结束不撤销新源。
+
 剪贴板沿用同一个获授权的 Portal 会话。SelectionOwnerChanged 的 mime_types 接受字符串数组 `as` 和 GNOME 46 实际发出的单字段结构 `(as)`。ashpd 的强类型监听会在返回事件之前丢弃后一种消息。因此在原代理上解析这一条信号，核对会话路径与所有者，仅在对方声明纯文本时请求 SelectionRead。会话撤销、其他会话的通知和自己写入的文本均不能触发读取。
 
 VA-API 和 NVDEC 仅将硬件帧交给最新画面槽。SDK 在取帧任务中按需将该画面读入独立的 NV12 池，窗口、预览和 SDK 共用同一画面的回读结果。池按硬件分配尺寸创建，公开可见尺寸和真实步长。三张外部租约之外预留当前画面、在途回读和窗口使用的空间。旧租约延迟释放时只占用主存。
@@ -32,13 +34,17 @@ XWayland 复用 X11 的接口简单，却无法表达用户对整个 Wayland 桌
 
 ## Testing
 
-在 WSL 的 Ubuntu 24.04 中，单独设置 `XDG_SESSION_TYPE=x11` 仍会继承 WSLg 的 `WAYLAND_DISPLAY=wayland-0`，触发 Wayland 授权。隔离的 D-Bus 会话缺少 ScreenCast Portal，四项桌面视频用例在启动时失败，剪贴板写入也会因缺少授权而超时。相同的主机测试程序在清除该变量后通过配置快照测试。Wayland 授权用例单独在有 Portal 的桌面执行。X11 工作区回归按以下命令隔离环境。
+在 WSL 的 Ubuntu 24.04 中，单独设置 `XDG_SESSION_TYPE=x11` 仍会继承 WSLg 的 `WAYLAND_DISPLAY=wayland-0`，触发 Wayland 授权。隔离的 D-Bus 会话缺少 ScreenCast Portal，四项桌面视频用例曾在启动时失败。Wayland 授权用例单独在有 Portal 的桌面执行。X11 工作区回归按以下命令隔离环境。
 
 ```sh
 env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$(mktemp -d)" \
   dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -noreset -nolisten tcp' \
   cargo test --workspace --locked --no-fail-fast -- --test-threads=1
 ```
+
+注入桌面探针的合成测试使用内存剪贴板。此前 `Portable::watch` 仍按执行机上的 Wayland Portal 授权关闭它，导致 `portable_config_changes_apply_only_to_new_sessions` 在原连接写入处超时。仅在 `cfg(test)` 且存在合成探针时，剪贴板可用性跟随探针报告的桌面状态。真实桌面仍检查 Portal 授权，各连接仍按接入时保存的控制和剪贴板配置决定读写。加长等待时间无法取得缺失的 Portal 授权。
+
+`target/verify040/dual74/rtx29/fps201/compare-wayland.log` 记录同一 Release 测试程序交替清除和设置 `WAYLAND_DISPLAY`，修复前两次无头通过、两次带变量失败。修复后的 `test-suite.log` 中相同顺序四次通过，随后带变量及无头的完整被控库回归各通过 107 项、忽略 6 项。两次均保留原会话的三秒写入断言和新会话禁止同步的断言。模拟环境覆盖配置快照和测试隔离，实体桌面授权另测。
 
 在 Ubuntu 24.04 的独立 Xvfb 上，SDK 保留 960×540 I420 租约并用 XRandR 重建同名屏幕。相同连接的流 1 从代次 2 变为 4，收到 800×600 画面，新旧步长分别为 896/448/448 与 1024/512/512。再次读取旧帧的完整可见字节，SHA-256 与重建前相同。独立光标事件报告 16×16 形状和 (7, 7) 热点。移出共享区域后隐藏，返回后显示，重建后 (251, 248) 对应新尺寸和代次。
 
@@ -51,6 +57,8 @@ Ubuntu 24.04 使用 Mutter 46.2 嵌套 Wayland、发行版 GNOME Portal 46.2 与
 在 NVIDIA 机器上运行 vnt-render 的 linux_deferred_readback_recycles_without_pinning_decoder_surfaces，H.264 和 HEVC 均覆盖硬件表面的延迟读取、单帧多次复用、六槽用尽、归还和解码器销毁后的有效性。
 
 在 Ubuntu 24.04.5、Intel UHD 770（8086:a780）和 iHD 24.1.0 上解压 [Linux SDK](https://github.com/mc373906408/vnt-remote/actions/runs/52185666187)。Xvfb 的 1920×1080 移动画面经 QUIC 回环，两端实际使用 FFmpeg VA-API。每轮预热 4 秒，再交付至少 60 秒。H.264 与 HEVC 分别取得 3584、3558 张独立 NV12，交付率为 59.733、59.299 fps，准备时间 P95 为 7.977、7.841 ms。两轮显式读取并释放每张帧，结束时无租约，停顿为零。原始统计在本地 `target/verify030-resume/intel-uhd770-vaapi-1080p60.json`。本次免除 AMD 实机验收。
+
+[原屏采集交接修复](../bug-fix/2026-12-30-wayland-exclusive-capture-handoff.md)保留两次修复前无头 Mutter 46.2 崩溃的证据。新交付 SDK 已通过统一被控的独占出图、同一连接恢复新代次原屏画面，以及异常断线后的原生拓扑恢复。真实源撤销仍停止共享，完整 GNOME 登录会话和实体显示器仍需独立验收。
 
 ## Consequences
 

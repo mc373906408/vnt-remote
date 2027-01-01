@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptor =
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("vnt-descriptor.bin");
     prost_build::Config::new()
+        .type_attribute(".vnt.VirtualDisplay", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default, rename_all = \"camelCase\")]" )
         .enum_attribute(
             ".vnt.EncoderMode",
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(rename_all = \"lowercase\")]",

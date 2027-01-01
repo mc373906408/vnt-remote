@@ -16,6 +16,8 @@ pub mod session;
 mod telemetry;
 pub use gpu::Viewport;
 pub use session::Session;
+
+pub const SOFTWARE_DECODE_SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 #[cfg(all(test, target_os = "macos"))]
 mod metal_test;
 #[cfg(all(test, windows))]
@@ -116,7 +118,11 @@ pub fn probe(gpu: &gpu::Gpu) -> Vec<serde_json::Value> {
         let full_chroma = !cfg!(target_os="linux") && codec=="hevc" && probe_hevc444(gpu).is_ok();
         let hdr = !cfg!(target_os="linux") && codec=="hevc" && probe_hevc_hdr(gpu).is_ok();
         let hdr444 = if !cfg!(target_os="linux") && codec=="hevc" { probe_hevc_hdr444(gpu) } else { Err(anyhow::anyhow!("HDR 4:4:4 requires HEVC")) };
-        let software = probe_codec(gpu,codec,data,false);
+        let software = if SOFTWARE_DECODE_SUPPORTED {
+            probe_codec(gpu,codec,data,false)
+        } else {
+            Err(anyhow::anyhow!("本机仅支持硬件解码"))
+        };
         let hardware = probe_codec(gpu,codec,data,true);
         serde_json::json!({"codec":codec,"software":software.is_ok(),"hardware":hardware.is_ok(),"hevc444":full_chroma,"hevcHdr":hdr,"hevcHdr444":hdr444.is_ok(),"hevcHdr444Reason":hdr444.err().map(|e| e.to_string()),
             "hardwareReason":hardware.err().map(|e|e.to_string()),"softwareReason":software.err().map(|e|e.to_string())})
@@ -177,7 +183,14 @@ mod tests {
         let gpu = super::gpu::Gpu::new().unwrap();
         for result in super::probe(&gpu) {
             eprintln!("{result}");
-            assert_eq!(result["software"], true, "{result}");
+            assert_eq!(
+                result["software"],
+                super::SOFTWARE_DECODE_SUPPORTED,
+                "{result}"
+            );
+            if !super::SOFTWARE_DECODE_SUPPORTED && result["codec"] != "av1" {
+                assert_eq!(result["hardware"], true, "{result}");
+            }
         }
     }
 }

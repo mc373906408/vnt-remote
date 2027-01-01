@@ -46,6 +46,11 @@ int32_t vnt_client_ready(VntSession session);
 int32_t vnt_client_disconnect(VntSession session);
 int32_t vnt_screen_select(VntSession session, uint32_t stream_id);
 int32_t vnt_input(VntSession session, const char *events);
+/* JSON {mode: auto|extend|exclusive|off, width, height, hz, hiDpi}.
+ * Success means queued. Read the updated screens and displayError from the session. */
+int32_t vnt_virtual_display_set(VntSession session, const char *options_json);
+/* JSON {preset: raw|auto|macToPc|pcToMac, rules:[{from,to,enabled}]}. */
+int32_t vnt_keymap_set(VntSession session, const char *options_json);
 int32_t vnt_clipboard_enable(VntSession session, int32_t enabled);
 int32_t vnt_paste_text(VntSession session, const char *text);
 int32_t vnt_event_poll(VntEngine engine, VntSession session, char *out, size_t capacity, size_t *needed);

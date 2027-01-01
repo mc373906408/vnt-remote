@@ -1,0 +1,8 @@
+services:
+  web:
+    build:
+      target: bundle-web
+  signal:
+    platform: linux/amd64
+    build:
+      target: bundle-signal

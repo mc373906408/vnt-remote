@@ -21,6 +21,15 @@ pub enum PasswordAction {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub share_on_startup: bool,
+    #[serde(default)]
+    pub web: vnt_webrtc::Access,
+    #[serde(default)]
+    pub virtual_display: bool,
+    #[serde(default)]
+    pub exclusive_display: bool,
     pub format_version: u32,
     pub servers: Vec<crate::link::LinkConfig>,
     #[serde(default)]
@@ -53,12 +62,16 @@ pub struct AppConfig {
 pub type ServerSecrets = std::collections::BTreeMap<String, (String, String)>;
 impl AppConfig {
     pub fn server_secrets_clear(&self) -> bool {
-        self.servers
-            .iter()
-            .all(|s| s.subscription.is_empty() && s.encryption_password.is_empty())
+        self.web.key.is_empty()
+            && self.web.invite.is_empty()
+            && self
+                .servers
+                .iter()
+                .all(|s| s.subscription.is_empty() && s.encryption_password.is_empty())
     }
     pub fn take_server_secrets(&mut self) -> ServerSecrets {
-        self.servers
+        let mut secrets: ServerSecrets = self
+            .servers
             .iter_mut()
             .map(|s| {
                 (
@@ -69,9 +82,23 @@ impl AppConfig {
                     ),
                 )
             })
-            .collect()
+            .collect();
+        if !self.web.key.is_empty() || !self.web.invite.is_empty() {
+            secrets.insert(
+                String::new(),
+                (
+                    std::mem::take(&mut self.web.key),
+                    std::mem::take(&mut self.web.invite),
+                ),
+            );
+        }
+        secrets
     }
     pub fn restore_server_secrets(&mut self, mut secrets: ServerSecrets) -> Result<(), String> {
+        if let Some((key, invite)) = secrets.remove("") {
+            self.web.key = key;
+            self.web.invite = invite;
+        }
         for server in &mut self.servers {
             let (subscription, password) = secrets.remove(&server.id).ok_or("服务端凭据缺失")?;
             server.subscription = subscription;
@@ -164,6 +191,7 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.web.validate()?;
         if self.format_version != 1 {
             return Err("配置格式版本无效".into());
         }
@@ -217,6 +245,11 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             format_version: 1,
+            #[cfg(target_os = "macos")]
+            share_on_startup: false,
+            web: Default::default(),
+            virtual_display: false,
+            exclusive_display: false,
             servers: Vec::new(),
             password_action: Default::default(),
             selected_targets: Vec::new(),
@@ -347,6 +380,22 @@ mod tests {
         assert!(invalid.validate().is_err());
         let restored: AppConfig = serde_json::from_value(value).unwrap();
         assert!(restored.selected_targets.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_mac_profiles_require_explicit_startup_sharing() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(
+            saved.as_object_mut().unwrap().remove("shareOnStartup"),
+            Some(false.into())
+        );
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(!cfg.share_on_startup);
+        cfg.share_on_startup = true;
+        let restored: AppConfig =
+            serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(restored.share_on_startup);
     }
 }
 

@@ -14,6 +14,12 @@ clang++ -std=c++17 -fobjc-arc -fblocks -mmacosx-version-min=14.0 \
   -framework VideoToolbox -framework AVFoundation -framework AudioToolbox \
   -framework Security -framework CoreMedia -framework CoreVideo -framework CoreAudio -framework Metal
 target/native-tests/clipboard-provider
+if [ "${VNT_TEST_VIRTUAL_DISPLAY:-0}" = 1 ]; then
+  clang -fobjc-arc -fblocks -mmacosx-version-min=14.0 \
+    crates/vnt-macos/virtual_display.m crates/vnt-macos/tests/virtual_display.m \
+    -framework AppKit -framework ApplicationServices -o target/native-tests/virtual-display
+  target/native-tests/virtual-display
+fi
 if [ "${VNT_TEST_NATIVE_GPU:-0}" = 1 ]; then
   cargo test -p vnt-render --locked -- --include-ignored --nocapture --test-threads=1
   cargo test -p vnt-macos native_capture_and_encoding --locked -- --ignored --nocapture --test-threads=1

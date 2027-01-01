@@ -266,6 +266,8 @@ mod tests {
         let (client, info) = connect_split(
             Arc::new(crate::NoopEventSink),
             ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,
@@ -504,6 +506,7 @@ mod tests {
             assert_eq!(hello.encoder_mode(), pb::EncoderMode::Software);
             channel
                 .send(&ControlMessage::Welcome(pb::Welcome {
+                    virtual_display: None,
                     encoder_mode: pb::EncoderMode::Software as i32,
                     video_format_reason: String::new(),
                     video_format: 0,
@@ -561,6 +564,8 @@ mod tests {
         let (client, info) = connect_split(
             sink.clone(),
             ConnectParams {
+                virtual_display: None,
+                keymap: Default::default(),
                 view_only: false,
                 chroma_sampling: "420".into(),
                 hdr: false,

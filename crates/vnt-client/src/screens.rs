@@ -26,13 +26,13 @@ pub fn stats(stream_id: u32, generation: u32, stats: &pb::StatsReport) -> serde_
 
 pub fn info(info: &pb::ScreenInfo) -> serde_json::Value {
     serde_json::json!({"streamId":info.stream_id,"name":info.name,"width":info.width,"height":info.height,
-        "fps":info.fps,"codec":vnt_proto::Codec::from_proto(info.codec()).map(|c|c.as_str()).unwrap_or("h264"),
+        "virtualDisplay":info.virtual_display,"fps":info.fps,"codec":vnt_proto::Codec::from_proto(info.codec()).map(|c|c.as_str()).unwrap_or("h264"),
         "hardware":info.hardware,"available":info.available,"reason":info.reason,"generation":info.generation,"videoFormat":info.video_format,"videoFormatReason":info.video_format_reason,"epoch":info.epoch,"videoCapabilities":info.video_capabilities})
 }
 
 pub fn json(state: &pb::ScreensState) -> serde_json::Value {
     serde_json::json!({"type":"screensState","revision":state.revision,"activeStreamId":state.active_stream_id,
-        "screens":state.screens.iter().map(info).collect::<Vec<_>>()})
+        "displayError":state.display_error,"screens":state.screens.iter().map(info).collect::<Vec<_>>()})
 }
 
 pub fn input(state: &State, msg: Msg, requested: Option<(u32, u32, u64)>) -> Option<Msg> {
@@ -143,6 +143,7 @@ mod tests {
     #[test]
     fn input_rejects_stale_screen_generation_and_ownership_revision() {
         let state = Arc::new(Mutex::new(pb::ScreensState {
+            display_error: String::new(),
             active_stream_id: 2,
             revision: 7,
             screens: vec![pb::ScreenInfo {

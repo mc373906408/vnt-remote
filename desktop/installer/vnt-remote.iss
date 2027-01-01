@@ -34,6 +34,14 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[UninstallDelete]
+; The service generates these files after installation, outside Inno's file list.
+Type: files; Name: "{app}\vdd\user_edid.bin"
+Type: files; Name: "{app}\vdd\user_edid.bin.tmp"
+Type: files; Name: "{app}\vdd\vdd_settings.xml"
+Type: files; Name: "{app}\vdd\vdd_settings.xml.tmp"
+Type: dirifempty; Name: "{app}\vdd"
+
 [Icons]
 Name: "{autoprograms}\VNT Remote"; Filename: "{app}\vnt-remote.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\VNT Remote"; Filename: "{app}\vnt-remote.exe"; WorkingDir: "{app}"; Tasks: desktopicon

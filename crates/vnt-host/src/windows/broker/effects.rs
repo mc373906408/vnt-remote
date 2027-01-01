@@ -85,6 +85,7 @@ async fn open(
                 display: None,
                 metadata: false,
                 available_only: false,
+                allow_unavailable: false,
             }),
         )
         .await?;

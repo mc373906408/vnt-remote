@@ -172,7 +172,7 @@ fn parse(values: BTreeMap<String, String>) -> Result<Preferences> {
     {
         defaults.bitrate_kbps = kbps;
     }
-    defaults.hw_decode = get("hwDecode") != "0";
+    defaults.hw_decode = !vnt_render::SOFTWARE_DECODE_SUPPORTED || get("hwDecode") != "0";
     defaults.clipboard_sync = get("clipboardSync") != "0";
     defaults.show_wallpaper = get("showWallpaper") != "0";
     defaults.drag_full_windows = get("dragFullWindows") == "1";
@@ -197,6 +197,7 @@ fn parse(values: BTreeMap<String, String>) -> Result<Preferences> {
         .filter(|id| !id.is_empty())
         .cloned();
     Ok(Preferences {
+        keymap: Default::default(),
         devices,
         defaults,
         theme: get("theme").into(),
@@ -220,7 +221,11 @@ mod tests {
         let conn = prefs.devices[0].connect(&[]).unwrap();
         assert_eq!(conn.port, 29990);
         assert_eq!(conn.codecs, ["hevc"]);
-        assert!(conn.hardware_codecs.is_empty());
+        if vnt_render::SOFTWARE_DECODE_SUPPORTED {
+            assert!(conn.hardware_codecs.is_empty());
+        } else {
+            assert_eq!(conn.hardware_codecs, conn.codecs);
+        }
         assert_eq!(conn.fps, 30);
         assert_eq!(prefs.defaults.fps, 60);
     }

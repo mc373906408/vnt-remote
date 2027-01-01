@@ -7,7 +7,7 @@ use ashpd::desktop::{
     screencast::{
         CursorMode, IsScreencastSession, Screencast, SelectSourcesOptions, SourceType, Stream,
     },
-    Session,
+    PersistMode, Session,
 };
 use ashpd::zvariant::{ObjectPath, Value};
 use futures_util::StreamExt;
@@ -24,9 +24,12 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
+mod primary;
+pub use primary::Grant;
+pub(super) use primary::Handoff;
 
 unsafe extern "C" {
-    fn vnt_pw_open(fd: i32, node: u32, dma: bool) -> *mut c_void;
+    fn vnt_pw_open(fd: i32, node: u32, dma: bool, width: u32, height: u32, hz: u32) -> *mut c_void;
     fn vnt_pw_close(video: *mut c_void);
     fn vnt_pw_size(video: *mut c_void, width: *mut u32, height: *mut u32) -> bool;
     fn vnt_pw_read(
@@ -83,6 +86,7 @@ struct Shared {
     text: Option<Arc<Text>>,
 }
 static CURRENT: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
+static VIRTUAL: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn denied() -> io::Error {
     io::Error::new(
@@ -101,13 +105,24 @@ fn current() -> io::Result<Arc<Shared>> {
 pub fn permissions() -> (bool, bool) {
     current()
         .map(|shared| (shared.input.is_some(), shared.text.is_some()))
-        .unwrap_or_default()
+        .unwrap_or_else(|_| primary::permissions())
 }
-pub struct Grant {
+#[derive(Default)]
+struct Restore {
+    control: bool,
+    clipboard: bool,
+    token: Option<String>,
+}
+enum Close {
+    Stop,
+    Handoff(oneshot::Sender<Result<(), String>>),
+}
+pub(super) struct SessionGrant {
     shared: Arc<Shared>,
-    close: Option<oneshot::Sender<()>>,
+    close: Option<oneshot::Sender<Close>>,
+    restore: Restore,
 }
-impl Grant {
+impl SessionGrant {
     pub fn revoked(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shared.ended.subscribe()
     }
@@ -120,12 +135,27 @@ impl Grant {
     pub fn active(&self) -> bool {
         self.shared.active.load(Ordering::Acquire)
     }
+    async fn close_confirmed(mut self) -> Result<Restore> {
+        ensure!(self.active(), "Portal 授权已撤销，不能继续采集交接");
+        let (done, closed) = oneshot::channel();
+        self.close
+            .take()
+            .context("Portal 会话已关闭")?
+            .send(Close::Handoff(done))
+            .map_err(|_| anyhow::anyhow!("Portal 会话已结束"))?;
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .context("等待 Portal 关闭回执超时")?
+            .context("Portal 会话在交接前被撤销")?
+            .map_err(anyhow::Error::msg)?;
+        Ok(std::mem::take(&mut self.restore))
+    }
 }
-impl Drop for Grant {
+impl Drop for SessionGrant {
     fn drop(&mut self) {
         self.shared.revoke();
         if let Some(close) = self.close.take() {
-            let _ = close.send(());
+            let _ = close.send(Close::Stop);
         }
     }
 }
@@ -139,25 +169,73 @@ impl Shared {
 }
 
 pub async fn authorize(control: bool, clipboard: bool) -> Result<Grant> {
+    let grant = request(control, clipboard, None, None).await?;
+    primary::authorize(grant)
+}
+
+pub(super) async fn virtual_source(
+    width: u32,
+    height: u32,
+    hz: u32,
+) -> Result<(SessionGrant, String)> {
+    let grant = request(true, false, Some((width, height, hz)), None).await?;
+    ensure!(grant.control(), "虚拟屏的键鼠授权已拒绝");
+    let name = format!("Wayland-{}", grant.shared.sources[0].node);
+    Ok((grant, name))
+}
+
+async fn request(
+    control: bool,
+    clipboard: bool,
+    mode: Option<(u32, u32, u32)>,
+    restore_token: Option<&str>,
+) -> Result<SessionGrant> {
+    let virtual_source = mode.is_some();
     let _lock = START.lock().await;
-    ensure!(current().is_err(), "当前图形会话正在共享");
+    let slot = if virtual_source { &VIRTUAL } else { &CURRENT };
+    ensure!(
+        !slot
+            .lock()
+            .unwrap()
+            .upgrade()
+            .is_some_and(|s| s.active.load(Ordering::Acquire)),
+        "当前图形会话正在共享"
+    );
     let cast = Screencast::new()
         .await
         .context("ScreenCast Portal 不可用")?;
     let modes = cast.available_cursor_modes().await?;
-    let mode = if modes.contains(CursorMode::Metadata) {
+    let cursor_mode = if modes.contains(CursorMode::Metadata) {
         CursorMode::Metadata
     } else if modes.contains(CursorMode::Embedded) {
         CursorMode::Embedded
     } else {
         CursorMode::Hidden
     };
+    let source = if virtual_source {
+        ensure!(
+            cast.available_source_types()
+                .await?
+                .contains(SourceType::Virtual),
+            "合成器没有提供 Portal VIRTUAL 输出"
+        );
+        SourceType::Virtual
+    } else {
+        SourceType::Monitor
+    };
     let options = SelectSourcesOptions::default()
-        .set_multiple(true)
-        .set_sources(Some(SourceType::Monitor.into()))
-        .set_cursor_mode(mode);
-    let embedded = mode == CursorMode::Embedded;
-    let grant = if control {
+        .set_multiple(!virtual_source)
+        .set_sources(Some(source.into()))
+        .set_cursor_mode(cursor_mode)
+        .set_persist_mode(if virtual_source || control {
+            PersistMode::DoNot
+        } else {
+            PersistMode::Application
+        })
+        .set_restore_token(if control { None } else { restore_token });
+    let embedded = cursor_mode == CursorMode::Embedded;
+    let mut token = None;
+    let mut grant = if control {
         let remote = RemoteDesktop::new()
             .await
             .context("RemoteDesktop Portal 不可用")?;
@@ -166,7 +244,14 @@ pub async fn authorize(control: bool, clipboard: bool) -> Result<Grant> {
         remote
             .select_devices(
                 &session,
-                SelectDevicesOptions::default().set_devices(devices),
+                SelectDevicesOptions::default()
+                    .set_devices(devices)
+                    .set_persist_mode(if virtual_source {
+                        PersistMode::DoNot
+                    } else {
+                        PersistMode::Application
+                    })
+                    .set_restore_token(restore_token),
             )
             .await?
             .response()?;
@@ -188,7 +273,20 @@ pub async fn authorize(control: bool, clipboard: bool) -> Result<Grant> {
             .start(&session, None, Default::default())
             .await?
             .response()?;
-        let sources = open_streams(&cast, &session, response.streams()).await?;
+        if !virtual_source {
+            token = response.restore_token().map(str::to_owned);
+        }
+        if virtual_source {
+            let streams = response.streams();
+            ensure!(
+                streams.len() == 1
+                    && !streams[0]
+                        .source_type()
+                        .is_some_and(|ty| ty != SourceType::Virtual),
+                "Portal 未提供独立虚拟屏"
+            );
+        }
+        let sources = open_streams(&cast, &session, response.streams(), mode).await?;
         let (tx, rx) = mpsc::channel(32);
         let granted = response.devices().contains(devices);
         let text = if let Some(clip) = clip.filter(|_| granted && response.is_clipboard_enabled()) {
@@ -220,18 +318,26 @@ pub async fn authorize(control: bool, clipboard: bool) -> Result<Grant> {
             .start(&session, None, Default::default())
             .await?
             .response()?;
-        let sources = open_streams(&cast, &session, response.streams()).await?;
+        token = response.restore_token().map(str::to_owned);
+        let sources = open_streams(&cast, &session, response.streams(), None).await?;
         retain(session, sources, embedded, None, None).await?
     };
-    *CURRENT.lock().unwrap() = Arc::downgrade(&grant.shared);
+    grant.restore = Restore {
+        control,
+        clipboard,
+        token,
+    };
+    *slot.lock().unwrap() = Arc::downgrade(&grant.shared);
     Ok(grant)
 }
 async fn open_streams<T: IsScreencastSession>(
     cast: &Screencast,
     session: &Session<T>,
     streams: &[Stream],
+    mode: Option<(u32, u32, u32)>,
 ) -> Result<Vec<Source>> {
     ensure!(!streams.is_empty(), "未授权任何屏幕");
+    let (width, height, hz) = mode.unwrap_or_default();
     let mut sources = Vec::new();
     for stream in streams {
         let node = stream.pipe_wire_node_id();
@@ -241,7 +347,8 @@ async fn open_streams<T: IsScreencastSession>(
                 .open_pipe_wire_remote(session, Default::default())
                 .await?;
             video = tokio::task::spawn_blocking(move || {
-                NonNull::new(unsafe { vnt_pw_open(fd.into_raw_fd(), node, dma) }).map(Video)
+                NonNull::new(unsafe { vnt_pw_open(fd.into_raw_fd(), node, dma, width, height, hz) })
+                    .map(Video)
             })
             .await?;
             if video.is_some() {
@@ -252,7 +359,10 @@ async fn open_streams<T: IsScreencastSession>(
             node,
             position: stream.position().unwrap_or_default(),
             logical: stream.size(),
-            video: Arc::new(video.context("PipeWire 未交付有效桌面帧")?),
+            video: Arc::new(video.with_context(|| match mode {
+                Some(_) => format!("虚拟屏 {width}×{height} {hz} Hz 未出图，请检查合成器是否支持虚拟输出和所选模式"),
+                None => "PipeWire 未交付有效桌面帧".to_owned(),
+            })?),
         });
     }
     Ok(sources)
@@ -263,7 +373,7 @@ async fn retain<T: IsScreencastSession + Send + Sync + 'static>(
     embedded: bool,
     input: Option<mpsc::Sender<Input>>,
     text: Option<Arc<Text>>,
-) -> Result<Grant> {
+) -> Result<SessionGrant> {
     let shared = Arc::new(Shared {
         sources,
         embedded,
@@ -282,18 +392,28 @@ async fn retain<T: IsScreencastSession + Send + Sync + 'static>(
         };
         let _ = ready.send(());
         tokio::select! {
-            _=rx=>{let _=session.close().await;},
+            biased;
             _=closed.next()=>{},
-            _=wait_for_removed_source(&weak)=>{let _=session.close().await;}
+            _=wait_for_removed_source(&weak)=>{let _=session.close().await;},
+            command=rx=>{
+                let result = session.close().await.map_err(|error| error.to_string());
+                if let Some(access) = weak.upgrade() {
+                    access.revoke();
+                }
+                if let Ok(Close::Handoff(done)) = command {
+                    let _ = done.send(result);
+                }
+            },
         }
         if let Some(access) = weak.upgrade() {
             access.revoke();
         }
     });
     started.await.context("无法监听 Portal 会话关闭")?;
-    Ok(Grant {
+    Ok(SessionGrant {
         shared,
         close: Some(tx),
+        restore: Restore::default(),
     })
 }
 
@@ -321,7 +441,24 @@ impl Source {
     }
 }
 pub(super) fn monitors() -> io::Result<Vec<Monitor>> {
-    let access = current()?;
+    let mut list = Vec::new();
+    if let Ok(access) = current() {
+        list = source_monitors(&access, 0)?;
+    }
+    let virtual_access = VIRTUAL
+        .lock()
+        .unwrap()
+        .upgrade()
+        .filter(|s| s.active.load(Ordering::Acquire));
+    if let Some(access) = virtual_access {
+        list.extend(source_monitors(&access, list.len())?);
+    }
+    if list.is_empty() {
+        return Err(denied());
+    }
+    Ok(list)
+}
+fn source_monitors(access: &Arc<Shared>, offset: usize) -> io::Result<Vec<Monitor>> {
     access
         .sources
         .iter()
@@ -334,7 +471,7 @@ pub(super) fn monitors() -> io::Result<Vec<Monitor>> {
                 y,
                 width,
                 height,
-                primary: (index == 0).into(),
+                primary: (index + offset == 0).into(),
                 name: [0; 256],
             };
             for (to, from) in info
@@ -345,11 +482,11 @@ pub(super) fn monitors() -> io::Result<Vec<Monitor>> {
                 *to = from as _;
             }
             Ok(Monitor {
-                index: index as u32,
+                index: (index + offset) as u32,
                 info,
                 source: Some(Binding {
                     node: s.node,
-                    access: Arc::downgrade(&access),
+                    access: Arc::downgrade(access),
                 }),
             })
         })

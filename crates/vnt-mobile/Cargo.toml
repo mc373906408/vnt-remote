@@ -1,0 +1,24 @@
+[package]
+name = "vnt-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["session"]
+session = ["dep:vnt-client", "dep:vnt-link", "dep:vnt-proto", "dep:vnt-net", "dep:vnt-audio", "dep:tokio", "dep:tokio-util"]
+
+[dependencies]
+vnt-keymap = { path = "../vnt-keymap" }
+vnt-client = { path = "../vnt-client", optional = true }
+vnt-link = { path = "../vnt-link", optional = true }
+vnt-proto = { workspace = true, optional = true }
+vnt-net = { workspace = true, optional = true }
+vnt-audio = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

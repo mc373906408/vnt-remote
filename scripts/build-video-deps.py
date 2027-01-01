@@ -210,6 +210,8 @@ def main():
     stamp = PREFIX / "manifest.json"
     manifest = {"target": PLATFORM, "sources": SOURCES, "recipe": 9,
                 "meson": "1.9.1", "ninja": "1.13.0"}
+    if not WINDOWS:
+        manifest = {"target": PLATFORM, "sources": {"ffmpeg-9.0.3": SOURCES["ffmpeg-9.0.3"]}, "recipe": 10}
     if WINDOWS:
         # Codec headers/dispatcher share this SDK prefix. Check them even when
         # the FFmpeg build is cached, including on CI cache restores.
@@ -227,49 +229,32 @@ def main():
     else:
         bash = Path("/bin/bash")
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
-    tools = CACHE / "build-tools"
-    if not (tools / "mesonbuild").exists():
-        run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--target", tools,
-             "meson==1.9.1", "ninja==1.13.0"])
-    os.environ["PYTHONPATH"] = str(tools) + os.pathsep + os.environ.get("PYTHONPATH", "")
-    # Wheel layouts differ between platforms and releases; let Meson use the
-    # discovered executable without assuming any package installation directory.
-    os.environ["NINJA"] = find_ninja(tools)
-    run([os.environ["NINJA"], "--version"])
-    meson = [sys.executable, "-m", "mesonbuild.mesonmain"]
-    dav1d = source("dav1d-1.5.5")
-    davbuild = CACHE / (PLATFORM + "-dav1d-build")
-    if not (davbuild / "build.ninja").exists():
-        machine = []
-        if cross:
-            cross_file = CACHE / "macos-arm64.ini"
-            cross_file.write_text("""[binaries]
-c = ['clang', '-arch', 'arm64']
-ar = 'ar'
-strip = 'strip'
-[host_machine]
-system = 'darwin'
-cpu_family = 'aarch64'
-cpu = 'arm64'
-endian = 'little'
-[properties]
-needs_exe_wrapper = true
-""")
-            machine = ["--cross-file", cross_file]
-        run(meson + ["setup", davbuild, dav1d, *machine, "--prefix", PREFIX, "--libdir", "lib",
-                     "--buildtype", "release", "--default-library", "static", "-Denable_tools=false", "-Denable_tests=false"])
-    run(meson + ["compile", "-C", davbuild])
-    run(meson + ["install", "-C", davbuild])
     if WINDOWS:
-        # MSVC's linker expects dav1d.lib, while Meson names the static archive libdav1d.a.
+        tools = CACHE / "build-tools"
+        if not (tools / "mesonbuild").exists():
+            run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--target", tools,
+                 "meson==1.9.1", "ninja==1.13.0"])
+        os.environ["PYTHONPATH"] = str(tools) + os.pathsep + os.environ.get("PYTHONPATH", "")
+        # Wheel layouts differ between platforms and releases; let Meson use the
+        # discovered executable without assuming any package installation directory.
+        os.environ["NINJA"] = find_ninja(tools)
+        run([os.environ["NINJA"], "--version"])
+        meson = [sys.executable, "-m", "mesonbuild.mesonmain"]
+        dav1d = source("dav1d-1.5.5")
+        davbuild = CACHE / (PLATFORM + "-dav1d-build")
+        if not (davbuild / "build.ninja").exists():
+            run(meson + ["setup", davbuild, dav1d, "--prefix", PREFIX, "--libdir", "lib",
+                         "--buildtype", "release", "--default-library", "static", "-Denable_tools=false", "-Denable_tests=false"])
+        run(meson + ["compile", "-C", davbuild])
+        run(meson + ["install", "-C", davbuild])
+        # MSVC's linker expects dav1d.lib, while Meson names the archive libdav1d.a.
         shutil.copy2(PREFIX / "lib/libdav1d.a", PREFIX / "lib/dav1d.lib")
     ffmpeg = source("ffmpeg-9.0.3")
     if WINDOWS:
         patch_hevc444(ffmpeg)
         patch_hevc_hdr444(ffmpeg)
     else:
-        # A narrowly scoped, checked source patch: FFmpeg permits HEVC software
-        # inside VideoToolbox by default. Our software fallback must be explicit.
+        # VideoToolbox otherwise permits software HEVC inside a hardware session.
         vt = ffmpeg / "libavcodec/videotoolbox.c"
         original = vt.read_text()
         before = '''avctx->codec_id == AV_CODEC_ID_HEVC
@@ -278,7 +263,8 @@ needs_exe_wrapper = true
                             ?
                             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder :
                             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder'''
-        after = 'kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder /* vnt: explicit software fallback */'
+        after = 'kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder /* vnt: hardware only */'
+        original = original.replace('/* vnt: explicit software fallback */', '/* vnt: hardware only */')
         if before not in original and after not in original:
             raise RuntimeError("FFmpeg VideoToolbox hardware-only patch no longer applies")
         patched = original.replace(before, after)
@@ -298,11 +284,11 @@ needs_exe_wrapper = true
                  "--disable-everything", "--disable-autodetect", "--disable-programs", "--disable-doc",
                  "--disable-debug", "--enable-shared", "--disable-static", "--disable-avformat",
                  "--disable-avdevice", "--disable-avfilter", "--disable-swresample", "--disable-swscale",
-                 "--enable-avcodec", "--enable-avutil", "--enable-libdav1d",
-                 "--enable-decoder=h264,hevc,av1,libdav1d", "--enable-parser=h264,hevc,av1",
-                 "--pkg-config-flags=--static"]
+                 "--enable-avcodec", "--enable-avutil", "--enable-decoder=h264,hevc,av1",
+                 "--enable-parser=h264,hevc,av1", "--pkg-config-flags=--static"]
     if WINDOWS:
-        configure += ["--toolchain=msvc", "--arch=x86_64", "--target-os=win64",
+        configure += ["--enable-libdav1d", "--enable-decoder=libdav1d",
+                      "--toolchain=msvc", "--arch=x86_64", "--target-os=win64",
                       "--extra-cflags=-MD",
                       # FFmpeg shares dxva2_*.o between the legacy and HW-device
                       # APIs; its Makefile gates these objects on the legacy flag.
@@ -324,8 +310,8 @@ needs_exe_wrapper = true
     licenses = PREFIX / "licenses"
     licenses.mkdir(exist_ok=True)
     shutil.copy2(ffmpeg / "COPYING.LGPLv2.1", licenses / "FFmpeg-LGPL-2.1.txt")
-    shutil.copy2(dav1d / "COPYING", licenses / "dav1d-BSD.txt")
     if WINDOWS:
+        shutil.copy2(dav1d / "COPYING", licenses / "dav1d-BSD.txt")
         runtime = PREFIX / "runtime"
         runtime.mkdir(exist_ok=True)
         redist = Path(os.environ["VCToolsRedistDir"]) / "x64"

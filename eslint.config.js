@@ -14,6 +14,20 @@ export default [
   },
   js.configs.recommended,
   {
+    files: ['crates/vnt-mobile-ui/assets/**/*.js'],
+    languageOptions: {
+      globals: {
+        document: 'readonly',
+        Event: 'readonly',
+        HTMLInputElement: 'readonly',
+        MutationObserver: 'readonly',
+        queueMicrotask: 'readonly',
+        ResizeObserver: 'readonly',
+        window: 'readonly',
+      },
+    },
+  },
+  {
     files: ['scripts/**/*.mjs', '.agents/skills/vnt-remote-control/scripts/**/*.mjs'],
     languageOptions: {
       globals: {

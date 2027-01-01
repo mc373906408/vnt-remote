@@ -56,7 +56,7 @@ impl Portable {
         self.region.as_ref().is_none_or(|(r, index)| {
             #[cfg(test)]
             if self.probe.is_some() && r.monitor_name == "Synthetic" {
-                return r.matches(&vnt_capture::synthetic_monitor(*index, 1280, 720));
+                return r.matches(&synthetic_monitor(*index));
             }
             vnt_capture::list_monitors()
                 .ok()
@@ -105,8 +105,14 @@ impl Portable {
             // Desktop access is global; capture readiness is per monitor.
             if let Some(clipboard) = &clipboard {
                 #[cfg(target_os = "linux")]
-                let enabled =
-                    desktop && (!vnt_linux::wayland() || vnt_linux::portal::permissions().1);
+                let enabled = {
+                    let needs_portal = vnt_linux::wayland();
+                    // Synthetic test desktops use an in-memory clipboard. A
+                    // Wayland session inherited from the runner owns neither.
+                    #[cfg(test)]
+                    let needs_portal = needs_portal && self.probe.is_none();
+                    desktop && (!needs_portal || vnt_linux::portal::permissions().1)
+                };
                 #[cfg(not(target_os = "linux"))]
                 let enabled = desktop;
                 clipboard.set_enabled(enabled);

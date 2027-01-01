@@ -235,6 +235,8 @@ async fn measure(loss: Loss, fec: bool) -> Outcome {
     let (connection, info) = client::connect_split(
         events.clone(),
         client::ConnectParams {
+            virtual_display: None,
+            keymap: Default::default(),
             view_only: false,
             chroma_sampling: "420".into(),
             hdr: false,

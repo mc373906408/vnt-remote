@@ -111,6 +111,32 @@ pub const CAP_IMAGE: u32 = 2;
 pub const CAP_FILES: u32 = 4;
 pub const CAP_RESOLUTION: u32 = 8;
 pub const CAP_CURSOR: u32 = 16;
+pub const CAP_VIRTUAL: u32 = 32;
+pub const CAP_EXCLUSIVE: u32 = 64;
+
+impl pb::VirtualDisplay {
+    pub fn normalized(&self) -> Result<Self, String> {
+        let mut spec = self.clone();
+        if !matches!(spec.mode.as_str(), "off" | "auto" | "extend" | "exclusive") {
+            return Err("无效的虚拟屏模式".into());
+        }
+        if (spec.width, spec.height) == (0, 0) {
+            (spec.width, spec.height) = (1920, 1080);
+        }
+        if spec.hz == 0 {
+            spec.hz = 60;
+        }
+        if !matches!(spec.hz, 60 | 90 | 120 | 144)
+            || ![spec.width, spec.height]
+                .into_iter()
+                .all(|n| (240..=8192).contains(&n) && n % 2 == 0)
+            || spec.width * spec.height > 33_177_600
+        {
+            return Err("虚拟屏尺寸或刷新率无效".into());
+        }
+        Ok(spec)
+    }
+}
 
 /// Region-video capability bits shared by Hello/Welcome/ScreenInfo/StreamReset.
 // Keep the stable uulan capability numbers on the wire; bits 6..8 are reserved

@@ -1,0 +1,501 @@
+// !$*UTF8*$!
+{
+  "archiveVersion" = 1;
+  "classes" = {
+  };
+  "objectVersion" = 56;
+  "objects" = {
+    "11C02975E2C7CC7A108CF181" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "AppDelegate.swift";
+      "sourceTree" = "<group>";
+    };
+    "F2136D87A1CB8E56B02EB159" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "MobileViewController.swift";
+      "sourceTree" = "<group>";
+    };
+    "F621146345B9D9C1677D3ADA" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "NativeSession.swift";
+      "sourceTree" = "<group>";
+    };
+    "56B14BAFA9C558A0FD936599" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "NativeVideoRenderer.swift";
+      "sourceTree" = "<group>";
+    };
+    "5423C36E062B176286B763D2" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "11C02975E2C7CC7A108CF181";
+    };
+    "3D4576A2B157E7FD8DA67B4D" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "F2136D87A1CB8E56B02EB159";
+    };
+    "4FAB809FD802574BFE206D16" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "F621146345B9D9C1677D3ADA";
+    };
+    "0EDDB4AD342EDC4ADF9BE452" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "56B14BAFA9C558A0FD936599";
+    };
+    "A8BF944AE754C17CFDDD915D" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "MobileUiTests.swift";
+      "sourceTree" = "<group>";
+    };
+    "5D5582CFAA30999268A9A51C" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "A8BF944AE754C17CFDDD915D";
+    };
+    "0F103D870EF0786EC67E7575" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "sourcecode.swift";
+      "path" = "ClipboardFixture.swift";
+      "sourceTree" = "<group>";
+    };
+    "EA94C1E0FA052F40487DBCEB" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "0F103D870EF0786EC67E7575";
+    };
+    "3685E330EC5277A9DD5661C6" = {
+      "isa" = "PBXFileReference";
+      "lastKnownFileType" = "folder";
+      "name" = "mobile-ui";
+      "path" = "../../dist/mobile-ui";
+      "sourceTree" = "<group>";
+    };
+    "255A810B8289871795BE05FA" = {
+      "isa" = "PBXBuildFile";
+      "fileRef" = "3685E330EC5277A9DD5661C6";
+    };
+    "B9074B1E49FB5A6E382E802D" = {
+      "isa" = "PBXFileReference";
+      "explicitFileType" = "wrapper.application";
+      "includeInIndex" = 0;
+      "path" = "VNTRemote.app";
+      "sourceTree" = "BUILT_PRODUCTS_DIR";
+    };
+    "2837729F05EE4B9FDCABF2CA" = {
+      "isa" = "PBXFileReference";
+      "explicitFileType" = "wrapper.cfbundle";
+      "includeInIndex" = 0;
+      "path" = "VNTMobileUITests.xctest";
+      "sourceTree" = "BUILT_PRODUCTS_DIR";
+    };
+    "313F84C9DF10C8B7D2192163" = {
+      "isa" = "PBXFileReference";
+      "explicitFileType" = "wrapper.application";
+      "includeInIndex" = 0;
+      "path" = "VNTClipboardFixture.app";
+      "sourceTree" = "BUILT_PRODUCTS_DIR";
+    };
+    "BCE16DD0260827ECF338C787" = {
+      "isa" = "PBXGroup";
+      "children" = (
+        "11C02975E2C7CC7A108CF181",
+        "F2136D87A1CB8E56B02EB159",
+        "F621146345B9D9C1677D3ADA",
+        "56B14BAFA9C558A0FD936599",
+      );
+      "path" = "Sources";
+      "sourceTree" = "<group>";
+    };
+    "04D13FD0AA6F0197CF2C9990" = {
+      "isa" = "PBXGroup";
+      "children" = (
+        "A8BF944AE754C17CFDDD915D",
+        "0F103D870EF0786EC67E7575",
+      );
+      "path" = "Tests";
+      "sourceTree" = "<group>";
+    };
+    "FBDC4F23F93125BBEEAE800C" = {
+      "isa" = "PBXGroup";
+      "children" = (
+        "B9074B1E49FB5A6E382E802D",
+        "2837729F05EE4B9FDCABF2CA",
+        "313F84C9DF10C8B7D2192163",
+      );
+      "name" = "Products";
+      "sourceTree" = "<group>";
+    };
+    "124F4FD8F6E77A5551F4A6BD" = {
+      "isa" = "PBXGroup";
+      "children" = (
+        "BCE16DD0260827ECF338C787",
+        "04D13FD0AA6F0197CF2C9990",
+        "3685E330EC5277A9DD5661C6",
+        "FBDC4F23F93125BBEEAE800C",
+      );
+      "sourceTree" = "<group>";
+    };
+    "CACD8F8D7E01D03300A42FA5" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "SDKROOT" = "iphoneos";
+        "IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+        "SWIFT_VERSION" = "5.0";
+        "CLANG_ENABLE_MODULES" = "YES";
+        "TARGETED_DEVICE_FAMILY" = "1,2";
+        "CODE_SIGN_STYLE" = "Automatic";
+        "SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+        "DEBUG_INFORMATION_FORMAT" = "dwarf";
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS" = "DEBUG";
+        "ENABLE_TESTABILITY" = "YES";
+        "ONLY_ACTIVE_ARCH" = "YES";
+      };
+      "name" = "Debug";
+    };
+    "64576546DFB0A737B56741C0" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.sharedqa";
+        "PRODUCT_NAME" = "VNTRemote";
+        "PRODUCT_MODULE_NAME" = "VNTRemote";
+        "INFOPLIST_FILE" = "Info.plist";
+        "SWIFT_OBJC_BRIDGING_HEADER" = "include/vnt_mobile.h";
+        "ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
+        "VNT_RUST_CARGO" = "cargo";
+        "LIBRARY_SEARCH_PATHS" = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)/vnt-rust",
+        );
+        "CODE_SIGN_ENTITLEMENTS" = "VNTRemote.entitlements";
+        "OTHER_LDFLAGS" = (
+          "$(inherited)",
+          "-lvnt_remote_ios",
+          "-lresolv",
+          "-framework",
+          "UIKit",
+          "-framework",
+          "WebKit",
+          "-framework",
+          "AVFoundation",
+          "-framework",
+          "VideoToolbox",
+          "-framework",
+          "CoreMedia",
+          "-framework",
+          "CoreVideo",
+          "-framework",
+          "AudioToolbox",
+          "-framework",
+          "QuartzCore",
+          "-framework",
+          "Security",
+          "-framework",
+          "SystemConfiguration",
+          "-framework",
+          "CoreFoundation",
+        );
+      };
+      "name" = "Debug";
+    };
+    "A1885B42C2AFC2872E97838F" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.sharedqa.uitests";
+        "PRODUCT_NAME" = "VNTMobileUITests";
+        "GENERATE_INFOPLIST_FILE" = "YES";
+        "TEST_TARGET_NAME" = "VNTRemote";
+      };
+      "name" = "Debug";
+    };
+    "D83292B93EAFB15D076783BF" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.clipboardqa";
+        "PRODUCT_NAME" = "VNTClipboardFixture";
+        "GENERATE_INFOPLIST_FILE" = "YES";
+        "INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
+        "INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";
+      };
+      "name" = "Debug";
+    };
+    "B2C3C6A624C4C8479FDD1FBF" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "SDKROOT" = "iphoneos";
+        "IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+        "SWIFT_VERSION" = "5.0";
+        "CLANG_ENABLE_MODULES" = "YES";
+        "TARGETED_DEVICE_FAMILY" = "1,2";
+        "CODE_SIGN_STYLE" = "Automatic";
+        "SWIFT_OPTIMIZATION_LEVEL" = "-O";
+        "DEBUG_INFORMATION_FORMAT" = "dwarf";
+      };
+      "name" = "Release";
+    };
+    "B8C42C19810BD90DB03FBF18" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.sharedqa";
+        "PRODUCT_NAME" = "VNTRemote";
+        "PRODUCT_MODULE_NAME" = "VNTRemote";
+        "INFOPLIST_FILE" = "Info.plist";
+        "SWIFT_OBJC_BRIDGING_HEADER" = "include/vnt_mobile.h";
+        "ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
+        "VNT_RUST_CARGO" = "cargo";
+        "LIBRARY_SEARCH_PATHS" = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)/vnt-rust",
+        );
+        "CODE_SIGN_ENTITLEMENTS" = "VNTRemote.entitlements";
+        "OTHER_LDFLAGS" = (
+          "$(inherited)",
+          "-lvnt_remote_ios",
+          "-lresolv",
+          "-framework",
+          "UIKit",
+          "-framework",
+          "WebKit",
+          "-framework",
+          "AVFoundation",
+          "-framework",
+          "VideoToolbox",
+          "-framework",
+          "CoreMedia",
+          "-framework",
+          "CoreVideo",
+          "-framework",
+          "AudioToolbox",
+          "-framework",
+          "QuartzCore",
+          "-framework",
+          "Security",
+          "-framework",
+          "SystemConfiguration",
+          "-framework",
+          "CoreFoundation",
+        );
+      };
+      "name" = "Release";
+    };
+    "FE21AB73EB99B48E81CFF654" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.sharedqa.uitests";
+        "PRODUCT_NAME" = "VNTMobileUITests";
+        "GENERATE_INFOPLIST_FILE" = "YES";
+        "TEST_TARGET_NAME" = "VNTRemote";
+      };
+      "name" = "Release";
+    };
+    "6C35C6CFDECFE4D1AD5FA095" = {
+      "isa" = "XCBuildConfiguration";
+      "buildSettings" = {
+        "PRODUCT_BUNDLE_IDENTIFIER" = "com.rustvnt.remote.clipboardqa";
+        "PRODUCT_NAME" = "VNTClipboardFixture";
+        "GENERATE_INFOPLIST_FILE" = "YES";
+        "INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
+        "INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";
+      };
+      "name" = "Release";
+    };
+    "6D0DF4BF18BF79F971285C78" = {
+      "isa" = "PBXShellScriptBuildPhase";
+      "alwaysOutOfDate" = 1;
+      "buildActionMask" = 2147483647;
+      "files" = (
+      );
+      "inputPaths" = (
+      );
+      "outputPaths" = (
+      );
+      "name" = "Build shared Rust core";
+      "runOnlyForDeploymentPostprocessing" = 0;
+      "shellPath" = "/bin/sh";
+      "shellScript" = "set -eu\nexport PATH=\"$(dirname \"$VNT_RUST_CARGO\"):$HOME/.cargo/bin:$PATH\"\n/bin/sh \"$SRCROOT/../../scripts/build-ios-core.sh\"\n";
+    };
+    "1CE6DC2571680BAD24FA2D71" = {
+      "isa" = "PBXSourcesBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+        "5423C36E062B176286B763D2",
+        "3D4576A2B157E7FD8DA67B4D",
+        "4FAB809FD802574BFE206D16",
+        "0EDDB4AD342EDC4ADF9BE452",
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "5C7D7F8F6E880DBF6C0AB294" = {
+      "isa" = "PBXFrameworksBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "B0BA485773970F8782E990E3" = {
+      "isa" = "PBXResourcesBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+        "255A810B8289871795BE05FA",
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "3F6123883CCE08676BA01A04" = {
+      "isa" = "XCConfigurationList";
+      "buildConfigurations" = (
+        "64576546DFB0A737B56741C0",
+        "B8C42C19810BD90DB03FBF18",
+      );
+      "defaultConfigurationIsVisible" = 0;
+      "defaultConfigurationName" = "Debug";
+    };
+    "8FC2453ED5EBF1568058C839" = {
+      "isa" = "PBXNativeTarget";
+      "buildConfigurationList" = "3F6123883CCE08676BA01A04";
+      "buildPhases" = (
+        "6D0DF4BF18BF79F971285C78",
+        "1CE6DC2571680BAD24FA2D71",
+        "5C7D7F8F6E880DBF6C0AB294",
+        "B0BA485773970F8782E990E3",
+      );
+      "buildRules" = (
+      );
+      "dependencies" = (
+      );
+      "name" = "VNTRemote";
+      "productName" = "VNTRemote";
+      "productReference" = "B9074B1E49FB5A6E382E802D";
+      "productType" = "com.apple.product-type.application";
+    };
+    "656F84CFD1F7E7399AEC603D" = {
+      "isa" = "PBXContainerItemProxy";
+      "containerPortal" = "98F54143AB4E86B28C3AFEE0";
+      "proxyType" = 1;
+      "remoteGlobalIDString" = "8FC2453ED5EBF1568058C839";
+      "remoteInfo" = "VNTRemote";
+    };
+    "58A5D8785D26BBB94CE615BB" = {
+      "isa" = "PBXTargetDependency";
+      "target" = "8FC2453ED5EBF1568058C839";
+      "targetProxy" = "656F84CFD1F7E7399AEC603D";
+    };
+    "4C0BF2A9CE51F74C2D8A213D" = {
+      "isa" = "PBXSourcesBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+        "5D5582CFAA30999268A9A51C",
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "207E1290CCB706634E781219" = {
+      "isa" = "PBXFrameworksBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "FBAD269049DA6ECD587F1E49" = {
+      "isa" = "XCConfigurationList";
+      "buildConfigurations" = (
+        "A1885B42C2AFC2872E97838F",
+        "FE21AB73EB99B48E81CFF654",
+      );
+      "defaultConfigurationIsVisible" = 0;
+      "defaultConfigurationName" = "Debug";
+    };
+    "4589F76226F600D7F9EC797E" = {
+      "isa" = "PBXNativeTarget";
+      "buildConfigurationList" = "FBAD269049DA6ECD587F1E49";
+      "buildPhases" = (
+        "4C0BF2A9CE51F74C2D8A213D",
+        "207E1290CCB706634E781219",
+      );
+      "buildRules" = (
+      );
+      "dependencies" = (
+        "58A5D8785D26BBB94CE615BB",
+      );
+      "name" = "VNTMobileUITests";
+      "productName" = "VNTMobileUITests";
+      "productReference" = "2837729F05EE4B9FDCABF2CA";
+      "productType" = "com.apple.product-type.bundle.ui-testing";
+    };
+    "103AAEEB91373F0B5E0E2A97" = {
+      "isa" = "PBXSourcesBuildPhase";
+      "buildActionMask" = 2147483647;
+      "files" = (
+        "EA94C1E0FA052F40487DBCEB",
+      );
+      "runOnlyForDeploymentPostprocessing" = 0;
+    };
+    "9FCFAB5C3ABDD2D8674DEF55" = {
+      "isa" = "XCConfigurationList";
+      "buildConfigurations" = (
+        "D83292B93EAFB15D076783BF",
+        "6C35C6CFDECFE4D1AD5FA095",
+      );
+      "defaultConfigurationIsVisible" = 0;
+      "defaultConfigurationName" = "Debug";
+    };
+    "18BFCDA61754CE378E430173" = {
+      "isa" = "PBXNativeTarget";
+      "buildConfigurationList" = "9FCFAB5C3ABDD2D8674DEF55";
+      "buildPhases" = (
+        "103AAEEB91373F0B5E0E2A97",
+      );
+      "buildRules" = (
+      );
+      "dependencies" = (
+      );
+      "name" = "VNTClipboardFixture";
+      "productName" = "VNTClipboardFixture";
+      "productReference" = "313F84C9DF10C8B7D2192163";
+      "productType" = "com.apple.product-type.application";
+    };
+    "BF0BE28CA0D6869A3FA954BF" = {
+      "isa" = "XCConfigurationList";
+      "buildConfigurations" = (
+        "CACD8F8D7E01D03300A42FA5",
+        "B2C3C6A624C4C8479FDD1FBF",
+      );
+      "defaultConfigurationIsVisible" = 0;
+      "defaultConfigurationName" = "Debug";
+    };
+    "98F54143AB4E86B28C3AFEE0" = {
+      "isa" = "PBXProject";
+      "attributes" = {
+        "LastUpgradeCheck" = "2730";
+        "TargetAttributes" = {
+          "8FC2453ED5EBF1568058C839" = {
+            "CreatedOnToolsVersion" = "27.3";
+          };
+          "4589F76226F600D7F9EC797E" = {
+            "CreatedOnToolsVersion" = "27.3";
+            "TestTargetID" = "8FC2453ED5EBF1568058C839";
+          };
+          "18BFCDA61754CE378E430173" = {
+            "CreatedOnToolsVersion" = "27.3";
+          };
+        };
+      };
+      "buildConfigurationList" = "BF0BE28CA0D6869A3FA954BF";
+      "compatibilityVersion" = "Xcode 14.0";
+      "developmentRegion" = "en";
+      "knownRegions" = (
+        "en",
+        "Base",
+      );
+      "mainGroup" = "124F4FD8F6E77A5551F4A6BD";
+      "productRefGroup" = "FBDC4F23F93125BBEEAE800C";
+      "projectDirPath" = "";
+      "projectRoot" = "";
+      "targets" = (
+        "8FC2453ED5EBF1568058C839",
+        "4589F76226F600D7F9EC797E",
+        "18BFCDA61754CE378E430173",
+      );
+    };
+  };
+  "rootObject" = "98F54143AB4E86B28C3AFEE0";
+}

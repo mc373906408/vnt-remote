@@ -20,6 +20,8 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 
 每次运行以实际 `headSha` 标识待验证代码。手动运行检查、测试和 macOS DMG 构建，不调用 Release 工作流。自有仓库的结果用于验证同一提交；上游 PR 的检查仍由上游自己的事件与权限控制。
 
+共享移动界面的 `crates/vnt-mobile-ui/assets/**/*.js` 在浏览器环境运行。ESLint 仅对这组文件声明实际使用的只读浏览器全局对象，Node 测试脚本继续使用独立的 Node 配置，`no-undef` 和 `no-unused-vars` 均保留。该作用域避免把 WebView 的 `window`、DOM 和观察器误判为未定义名称，同时继续检查错误拼写及未使用的测试变量。
+
 ## 关联笔记审计
 
 - [Windows SDK 工具顺序](../bug-fix/2026-12-07-windows-sdk-tool-order.md)、[SVT 原生构建历史快照](../../archived/bug-fix/2026-12-07-svt-release-build.md)：部分重叠，保留各自构建失败证据；SVT 的当前移除边界见[AV1 软件编码移除](../simplification/2026-12-12-remove-av1-software-encoder.md)。本篇只持有 Checks 的触发与结果归属。
@@ -35,6 +37,8 @@ gh workflow run check.yml --repo mc373906408/vnt-remote --ref master
 - 每次 push 自动检查：省去手动启动，但完整原生依赖编译和双平台构建会在每次推送时运行；当前按需验证使用手动入口，已有 PR 自动检查继续有效。
 
 ## Testing
+
+0.4.0 首次 [PR Checks 53138259044](https://github.com/vnt-dev/vnt-remote/actions/runs/53138259044) 的 macOS 作业在 lint 阶段报告 23 项错误：22 项来自共享移动脚本的浏览器全局对象，另 1 项为 Web 回归夹具未使用的解构变量。Linux 100 的隔离副本修正文件环境及移除该绑定，并按项目现有格式工具整理 17 个文件后，lint、Prettier 检查、38 项脚本测试和 cargo fmt 检查均通过；归档内容与封印未改动。后续上游检查仍按实际提交和工作流分别记录，原始失败不计作 Mac 新包运行结果。
 
 2026-12-28，[PR 检查](https://github.com/vnt-dev/vnt-remote/actions/runs/52283950796/job/161690702445)和[标签发布](https://github.com/vnt-dev/vnt-remote/actions/runs/52280961047/job/161681035812)的 `macos-15` 作业均在等待 15 分钟后取消。两者都没有运行器名称或执行步骤，GitHub 注释显示 ARM64 容量不足。相同 PR 提交的[手动检查](https://github.com/mc373906408/vnt-remote/actions/runs/52284113269/job/161691264522)在 `macos-26` 获得机器并进入编译。运行器分配与测试结果分开核对。
 

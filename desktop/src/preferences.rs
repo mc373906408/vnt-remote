@@ -19,6 +19,8 @@ pub struct Device {
     pub server_node_id: Option<String>,
     pub server_network_code: Option<String>,
     pub last_used: u64,
+    pub keymap: Option<vnt_client::keymap::Config>,
+    pub virtual_display: Option<vnt_proto::pb::VirtualDisplay>,
     #[serde(flatten)]
     pub video: Video,
 }
@@ -28,6 +30,7 @@ pub struct Device {
 pub struct Video {
     pub encoder_mode: String,
     pub protocol: String,
+    #[cfg_attr(target_os = "macos", serde(skip))]
     pub hw_decode: bool,
     pub fps: u32,
     pub bitrate_kbps: u32,
@@ -102,8 +105,9 @@ impl Device {
         };
         vnt_engine::connection_params(serde_json::json!({
             "host":host,"port":port,"password":self.password,
+            "keymap":self.keymap.clone().unwrap_or_default(), "virtualDisplay":self.virtual_display,
             "serverNodeId":self.server_node_id,"serverConfigId":self.server_config_id,"serverNetworkCode":self.server_network_code,
-            "encoderMode":video.encoder_mode,"codecs":codecs,"hardwareCodecs":if video.hw_decode{codecs.as_slice()}else{&[]},
+            "encoderMode":video.encoder_mode,"codecs":codecs,"hardwareCodecs":if video.hw_decode || !vnt_render::SOFTWARE_DECODE_SUPPORTED {codecs.as_slice()}else{&[]},
             "fps":video.fps,"bitrateKbps":video.bitrate_kbps,"colorDepth":video.color_depth,"hdr":video.hdr,
             "chromaSampling":video.chroma_sampling,"mouseMode":video.mouse_mode,"resolutionMode":video.resolution_mode,
             "targetWidth":width,"targetHeight":height,"showWallpaper":video.show_wallpaper,"dragFullWindows":video.drag_full_windows,
@@ -138,6 +142,7 @@ fn split_address(value: &str) -> Result<(String, u16), String> {
 pub struct Preferences {
     pub devices: Vec<Device>,
     pub defaults: Video,
+    pub keymap: vnt_client::keymap::Config,
     pub theme: String,
     pub automatic_updates: bool,
 }

@@ -2,8 +2,60 @@
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use vnt_proto::control::ControlMessage as Msg;
+use vnt_proto::{pb, screen};
+
+pub type Mapping = std::sync::Arc<std::sync::Mutex<vnt_keymap::Mapper>>;
+
+fn map_input(mapping: &Mapping, route: &mut (u32, u32, u64), message: Msg) -> Vec<Msg> {
+    let Msg::ScreenPacket(packet) = &message else {
+        return vec![message];
+    };
+    let next = (packet.stream_id, packet.generation, packet.revision);
+    let mut mapper = mapping.lock().unwrap();
+    let Some(inner) = screen::unwrap(packet) else {
+        return vec![message];
+    };
+    if matches!(inner, Msg::ResetInput(_)) {
+        mapper.clear();
+        return vec![message];
+    }
+    let Msg::InputEvent(event) = inner else {
+        return vec![message];
+    };
+    if *route != next {
+        mapper.clear();
+        *route = next;
+    }
+    use pb::input_event::Ev;
+    let key = matches!(event.ev, Some(Ev::Key(_)));
+    let strokes = match event.ev {
+        Some(Ev::Key(k)) => mapper.event(k.scancode as u16 | ((k.extended as u16) << 8), k.down),
+        Some(Ev::MouseButton(_) | Ev::Wheel(_)) => mapper.flush(),
+        _ => return vec![message],
+    };
+    let mut output = Vec::with_capacity(strokes.len() + 1);
+    for (code, down) in strokes {
+        let key = pb::KeyEvent {
+            scancode: (code & 255) as u32,
+            extended: code > 255,
+            down,
+        };
+        let mut packet = packet.clone();
+        packet.message = Msg::InputEvent(pb::InputEvent {
+            ev: Some(Ev::Key(key)),
+            order: None,
+        })
+        .encode_frame();
+        output.push(Msg::ScreenPacket(packet));
+    }
+    if !key {
+        output.push(message)
+    }
+    output
+}
 
 pub(crate) async fn route(
+    mapping: Mapping,
     mut incoming: mpsc::Receiver<Msg>,
     reliable: mpsc::Sender<Msg>,
     moves: Option<watch::Sender<Vec<u8>>>,
@@ -12,6 +64,7 @@ pub(crate) async fn route(
     cancel: CancellationToken,
 ) -> Result<(), &'static str> {
     let mut order = vnt_proto::input::Sender::default();
+    let mut route = (0, 0, 0);
     let mut pending = None;
     loop {
         let message = tokio::select! {
@@ -32,21 +85,24 @@ pub(crate) async fn route(
                 }
             }
         }
-        order.stamp(&mut message);
-        if let (Some(moves), Msg::ScreenPacket(packet)) = (&moves, &message) {
-            if vnt_proto::input::event(&message).is_some_and(|e| vnt_proto::input::is_move(&e)) {
-                let bytes = vnt_proto::input::encode_datagram(session, &token, packet)
-                    .ok_or("鼠标数据报参数无效")?;
-                moves.send_replace(bytes);
-                continue;
+        for mut message in map_input(&mapping, &mut route, message) {
+            order.stamp(&mut message);
+            if let (Some(moves), Msg::ScreenPacket(packet)) = (&moves, &message) {
+                if vnt_proto::input::event(&message).is_some_and(|e| vnt_proto::input::is_move(&e))
+                {
+                    let bytes = vnt_proto::input::encode_datagram(session, &token, packet)
+                        .ok_or("鼠标数据报参数无效")?;
+                    moves.send_replace(bytes);
+                    continue;
+                }
             }
-        }
-        // Retain the ordered edge until the bounded writer drains. Its own
-        // write deadline and session cancellation bound this wait.
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            result = reliable.send(message) => result.map_err(|_| "控制通道已关闭")?,
+            // Retain the ordered edge until the bounded writer drains. Its own
+            // write deadline and session cancellation bound this wait.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                result = reliable.send(message) => result.map_err(|_| "控制通道已关闭")?,
+            }
         }
     }
 }
@@ -75,7 +131,15 @@ mod tests {
         let (reliable, mut edges) = mpsc::channel(1);
         let (moves, mut latest) = watch::channel(Vec::new());
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(route(rx, reliable, Some(moves), 7, vec![1; 16], cancel));
+        let task = tokio::spawn(route(
+            Default::default(),
+            rx,
+            reliable,
+            Some(moves),
+            7,
+            vec![1; 16],
+            cancel,
+        ));
         tx.send(Msg::Ping(pb::Ping { timestamp_ms: 1 }))
             .await
             .unwrap();

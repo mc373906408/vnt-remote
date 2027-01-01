@@ -206,7 +206,9 @@ int main(int argc,char **argv) {
             int rc;
             while ((rc=vnt_client_ready(session))==VNT_AGAIN) std::this_thread::sleep_for(10ms);
             check(rc);
-            if (mode=="view") view(session);
+            if (mode=="mapped") check(vnt_keymap_set(session,R"({"preset":"auto","rules":[{"from":"CapsLock","to":"Esc"}]})"));
+            if (mode=="extend") check(vnt_virtual_display_set(session,R"({"mode":"extend","width":1920,"height":1080,"hz":60})"));
+            if (mode=="view" || mode=="mapped" || mode=="extend") view(session);
             else {
                 if (mode=="bgra") check(vnt_frame_output(session,VNT_PIXEL_BGRA));
                 frames(session,argc>2?std::stoi(argv[2]):5);

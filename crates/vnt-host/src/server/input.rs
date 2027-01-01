@@ -43,6 +43,9 @@ impl Dispatcher {
                 let mut last_activity = Instant::now();
                 let mut expired = false;
                 let mut last_ack = Instant::now() - Duration::from_secs(1);
+                let mut keys_received = 0u64;
+                let mut keys_applied = 0u64;
+                let mut keys_failed = 0u64;
                 loop {
                     let work = {
                         let mut q = worker_queue.0.lock().unwrap();
@@ -84,6 +87,10 @@ impl Dispatcher {
                         expired = false;
                         continue;
                     };
+                    let key = matches!(event.ev, Some(pb::input_event::Ev::Key(_)));
+                    if key {
+                        keys_received += 1;
+                    }
                     if !allowed() || desktop.as_ref().is_some_and(|d| !d.accepts(generation)) {
                         continue;
                     }
@@ -112,6 +119,13 @@ impl Dispatcher {
                         InputOutcome::Rejected => continue,
                         InputOutcome::Failed(error) => (false, format!("键鼠输入失败：{error}")),
                     };
+                    if key {
+                        if ok {
+                            keys_applied += 1;
+                        } else {
+                            keys_failed += 1;
+                        }
+                    }
                     if last_ack.elapsed() >= Duration::from_millis(50) {
                         if let Some(order) =
                             event.order.filter(|o| o.sequence != 0 && o.sent_us != 0)
@@ -163,6 +177,15 @@ impl Dispatcher {
                     }
                 }
                 held.release_all(&*injector);
+                if keys_received > 0 {
+                    tracing::info!(
+                        keys_received,
+                        keys_applied,
+                        keys_failed,
+                        skipped = keys_received - keys_applied - keys_failed,
+                        "被控键盘事件统计"
+                    );
+                }
             })?;
         Ok(Self {
             queue,

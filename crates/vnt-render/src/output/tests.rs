@@ -2,11 +2,17 @@ use super::*;
 
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
-#[ignore = "requires a native GPU and HEVC software decoder"]
+#[ignore = "requires a native GPU and HEVC 4:4:4 decoding"]
 fn sdk_yuv_matrix_and_range_match_requested_bgra() {
     let gpu = Gpu::new().unwrap();
-    let mut decoder =
-        crate::decoder::Decoder::new("hevc", 192, crate::HEVC_PROBE_HEIGHT, false, &gpu).unwrap();
+    let mut decoder = crate::decoder::Decoder::new(
+        "hevc",
+        192,
+        crate::HEVC_PROBE_HEIGHT,
+        !crate::SOFTWARE_DECODE_SUPPORTED,
+        &gpu,
+    )
+    .unwrap();
     let mut decoded = decoder
         .decode(include_bytes!("../../fixtures/hevc444.bin"), 7)
         .unwrap();

@@ -8,6 +8,7 @@ use std::{
 use vnt_proto::pb;
 pub mod portal;
 mod video_frame;
+pub mod virtual_monitor;
 pub use arboard::{Clipboard, Error as ClipboardError};
 pub use video_frame::{DmaBuf, NativeFrame};
 
