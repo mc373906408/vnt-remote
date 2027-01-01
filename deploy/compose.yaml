@@ -5,8 +5,8 @@ services:
       dockerfile: deploy/Dockerfile
       target: web
     ports:
-      - "80:80"
-      - "443:443"
+      - '80:80'
+      - '443:443'
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN}
     volumes:

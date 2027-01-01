@@ -183,7 +183,11 @@ mod tests {
         let gpu = super::gpu::Gpu::new().unwrap();
         for result in super::probe(&gpu) {
             eprintln!("{result}");
-            assert_eq!(result["software"], super::SOFTWARE_DECODE_SUPPORTED, "{result}");
+            assert_eq!(
+                result["software"],
+                super::SOFTWARE_DECODE_SUPPORTED,
+                "{result}"
+            );
             if !super::SOFTWARE_DECODE_SUPPORTED && result["codec"] != "av1" {
                 assert_eq!(result["hardware"], true, "{result}");
             }

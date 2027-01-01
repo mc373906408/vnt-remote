@@ -121,7 +121,7 @@ it('does not arm a new timeout after the first frame has already arrived', async
 
 async function startSwitch() {
   const session = await startSession();
-  const { connection, peer, present, video } = session;
+  const { peer, present, video } = session;
   const { control } = peer.channels;
   const screens = [
     { id: 1, name: 'Desktop', available: true, width: 1920, height: 1080 },
