@@ -188,6 +188,9 @@ type ReadyFrame = (
     Option<Arc<PictureSubmission>>,
     crate::telemetry::DecodedTrace,
 );
+// A lost tail or an unavailable atlas encoder must not strand a sharp canvas.
+const REFINEMENT_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+
 struct Stream {
     config: StreamConfig,
     cursor: crate::cursor::Cursor,
@@ -254,10 +257,27 @@ impl Stream {
             let mut sequence = 0;
             let mut gpu=devices.current();
             let mut arrivals=VecDeque::new();
+            let mut staged: Option<ReadyFrame> = None;
+            let publish = |ready| {
+                let old = output.lock().unwrap().replace(ready);
+                if let Some((_, _, _, Some(previous), _)) = old {
+                    previous.replaced.store(true, Ordering::Relaxed);
+                }
+                wake.notify();
+            };
             'decode: loop {
                 let (packet, reset, epoch) = {
                     let mut state = q.0.lock().unwrap();
                     while state.packets.is_empty() && !state.closed && state.reset.is_none() {
+                        if let Some((_, _, decoded, _, _)) = &staged {
+                            let wait = REFINEMENT_IDLE_TIMEOUT.saturating_sub(decoded.elapsed());
+                            if wait.is_zero() {
+                                publish(staged.take().unwrap());
+                            } else {
+                                state = q.1.wait_timeout(state, wait).unwrap().0;
+                            }
+                            continue;
+                        }
                         if !state.waiting_for_keyframe() {
                             state = q.1.wait(state).unwrap();
                             continue;
@@ -301,6 +321,7 @@ impl Stream {
                     }
                     #[cfg(not(target_os="linux"))]
                     {canvas = Default::default();}
+                    staged = None;
                     arrivals.clear();
                 }
                 let Some(packet) = packet else { continue; };
@@ -309,6 +330,7 @@ impl Stream {
                     decoder=None;
                     #[cfg(not(target_os="linux"))]
                     {canvas=Default::default();}
+                    staged = None;
                     arrivals.clear();gpu=current_gpu;}
                 if decoder.is_none() {
                     let opened = Decoder::new(&cfg.codec, cfg.width, cfg.height, use_hardware, &gpu);
@@ -376,14 +398,19 @@ impl Stream {
                             if !region && cfg.video_capabilities & vnt_proto::VIDEO_CAP_REGIONS != 0 {
                                 canvas.replace(frame.clone(),&trace,packet.keyframe);
                             }
+                            // RegionCanvas::apply has already advanced the reference. Only
+                            // publication waits, and any new capture takes priority.
+                            let defer = region && trace.refinement_continues;
                             let trace=crate::telemetry::DecodedTrace{frame:trace,decode_started_us,decoded_us:vnt_proto::transport::now_us()};
                             let picture = Arc::new(PictureSubmission::new(sequence, &counters));
-                            let old = output.lock().unwrap().replace((frame, received, Instant::now(), Some(picture), trace));
-                            if let Some((_, _, _, Some(previous), _)) = old {
-                                previous.replaced.store(true, Ordering::Relaxed);
+                            let ready = (frame, received, Instant::now(), Some(picture), trace);
+                            if defer {
+                                staged = Some(ready);
+                            } else {
+                                staged = None;
+                                publish(ready);
                             }
                         }
-                        wake.notify();
                     }
                     Err(error) => {
                         // A reset during decode may already have queued a valid
@@ -1057,6 +1084,87 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    #[ignore = "requires a D3D11/Metal GPU and native codec runtime"]
+    fn refinement_commits_every_reference_but_presents_only_the_finished_canvas() {
+        use vnt_proto::timing::FrameTrace;
+        use vnt_regions::{BiPlanar, Move, Plan, Rect, Route};
+
+        let session = Session::new(
+            Gpu::new().unwrap(),
+            vec!["h264".into()],
+            Arc::new(|event| assert_ne!(event["type"], "regionCanvasReset", "{event}")),
+            Arc::new(|_, _| {}),
+        );
+        session.text(serde_json::json!({
+            "type":"streamInfo", "streamId":1, "generation":1, "epoch":1,
+            "videoFormat":0, "codec":"h264", "width":192, "height":128, "fps":30,
+            "videoCapabilities":vnt_proto::VIDEO_CAP_ALL_SDR
+        }));
+        let send = |id: u64, data: Bytes, more| {
+            session.packet_timed(
+                1,
+                1,
+                id == 1,
+                id as u32,
+                data,
+                Instant::now(),
+                FrameTrace {
+                    epoch: 1,
+                    frame_id: id,
+                    region_base: (id > 1).then_some(id - 1),
+                    refinement_continues: more,
+                    ..Default::default()
+                },
+            );
+            until(|| session.window_stats(1).unwrap().frames == id);
+        };
+        send(1, Bytes::from_static(crate::PROBES[0].1), false);
+        let original = session.window_frame(1).unwrap();
+        let patch = |base, x| {
+            let plan = Plan {
+                route: Route::Atlas,
+                tier: Some(1),
+                moves: Vec::new(),
+                copies: vec![Move {
+                    src_x: 0,
+                    src_y: 0,
+                    dst: Rect {
+                        x,
+                        y: 0,
+                        w: 32,
+                        h: 32,
+                    },
+                }],
+                near: false,
+                packed_444: false,
+            };
+            let y = vec![235; 192 * 128];
+            let uv = vec![128; 192 * 64];
+            let planes = BiPlanar::new(&y, 192, &uv, 192, 192, 128, false).unwrap();
+            Bytes::from(vnt_regions::inline(&plan, planes, base).unwrap())
+        };
+        send(2, patch(1, 0), true);
+        assert!(Arc::ptr_eq(
+            &original.frame,
+            &session.window_frame(1).unwrap().frame
+        ));
+        send(3, patch(2, 32), false);
+        assert_eq!(session.window_frame(1).unwrap().frame.info.pts, 3);
+        let preview = session.preview_rgba8(1, 192, 128).unwrap().unwrap();
+        for x in [16, 48] {
+            let offset = (16 * 192 + x) * 4;
+            assert!(preview.rgba8[offset..offset + 3].iter().all(|v| *v >= 245));
+        }
+        send(4, patch(3, 64), true);
+        until(|| session.window_frame(1).unwrap().frame.info.pts == 4);
+        send(5, patch(4, 96), true);
+        session.text(serde_json::json!({"type":"desktopState", "ready":false}));
+        std::thread::sleep(REFINEMENT_IDLE_TIMEOUT);
+        assert!(session.window_frame(1).is_none());
     }
 
     #[test]

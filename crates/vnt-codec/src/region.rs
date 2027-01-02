@@ -49,6 +49,7 @@ struct Pending {
     pts: u64,
     image: Picture,
     full: Option<Job>,
+    refinement_continues: bool,
 }
 type Size = (u16, u16);
 struct Track {
@@ -97,8 +98,13 @@ impl Track {
 }
 
 pub enum RegionAction {
+    /// Pixel comparison matched the committed picture. A busy encoder cannot
+    /// make this guarantee, even though neither case emits a frame.
+    Unchanged,
     Skip,
-    Full { keyframe: bool },
+    Full {
+        keyframe: bool,
+    },
     Ready(EncodedPacket),
 }
 pub struct RegionEncoder {
@@ -256,7 +262,7 @@ impl RegionEncoder {
             ) {
                 base.source_id = image.source_id;
             }
-            return Ok(RegionAction::Skip);
+            return Ok(RegionAction::Unchanged);
         }
         let image = std::mem::take(&mut self.scratch);
         self.prepare(step, image, pts, now, false)
@@ -322,6 +328,7 @@ impl RegionEncoder {
                         pts,
                         image,
                         full: Some(job),
+                        refinement_continues: false,
                     });
                     return Ok(RegionAction::Full { keyframe });
                 };
@@ -340,6 +347,7 @@ impl RegionEncoder {
             pts,
             image,
             full: None,
+            refinement_continues: refine && self.coder.refinement_continues(),
         });
         Ok(RegionAction::Ready(EncodedPacket {
             encode_end_us: None,
@@ -476,7 +484,9 @@ impl RegionEncoder {
             .filter(|input| input.pts == p.pts_ms)
             .ok_or_else(|| invalid("区域编码结果已过期"))?;
         let Some(job) = pending.full.take() else {
-            return Ok(tracker.region(None));
+            let mut dependency = tracker.region(None);
+            dependency.refinement_continues = pending.refinement_continues;
+            return Ok(dependency);
         };
         let result = self
             .coder
@@ -586,7 +596,7 @@ fn native_region_changes_reach_hardware_without_pixel_readback() {
                     packets.pop().unwrap()
                 }
                 RegionAction::Ready(packet) => packet,
-                RegionAction::Skip => continue,
+                RegionAction::Unchanged | RegionAction::Skip => continue,
             };
             let dep = regions.finish(&mut packet, &mut tracker).unwrap();
             if let Some(update) =

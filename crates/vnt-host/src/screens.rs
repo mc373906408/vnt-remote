@@ -883,6 +883,7 @@ pub async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
                                     let share = pb::TransportEstimate {
                                         video_kbps: (budget.video_kbps / count).max(100),
                                         video_peak_kbps: budget.video_peak_kbps,
+                                        video_full_rate_kbps: (budget.video_full_rate_kbps / count).max(100),
                                     };
                                     for w in workers.iter().filter(|w|w.open&&!w.closing){w.send(Msg::TransportEstimate(share));}
                                 }

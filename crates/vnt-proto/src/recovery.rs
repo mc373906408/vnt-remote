@@ -80,6 +80,11 @@ pub const MAX_MEMORY: usize = 32 * 1024 * 1024;
 pub const MAX_PENDING: usize = 16;
 pub const POLL: Duration = Duration::from_millis(2);
 const NACK_DELAY: Duration = Duration::from_millis(5);
+// A cold QUIC congestion window can hold only the first few fragments of a
+// desktop IDR. While there is no reference yet, its ordered tail can arrive
+// in flights one RTT apart. A hole, frame end or later frame still wins.
+const INITIAL_FLIGHT_FRAGMENTS: usize = 10;
+const STARTUP_WINDOW: Duration = Duration::from_millis(500);
 
 /// One earlier retry after a quiet period, still at most two requests (or
 /// responses on the host) in any half-open second. A burst of repeated
@@ -165,6 +170,7 @@ pub fn valid_dependencies(d: &pb::VideoDependencies) -> bool {
     d.epoch != 0
         && d.timing.as_ref().is_none_or(crate::timing::valid)
         && d.frame_id != 0
+        && (!d.refinement_continues || d.region)
         && (!d.region
             || (!d.independent
                 && !d.unknown
@@ -254,6 +260,7 @@ struct Pending {
     bytes: usize,
     // Suspicion begins on a sequence gap, an observed fragment hole, or quiet
     // tail. New/duplicate fragments never move a recovery deadline.
+    started: Instant,
     last_progress: Instant,
     suspected: Option<Instant>,
     deadline: Option<Instant>,
@@ -273,6 +280,7 @@ impl Pending {
             fragments: vec![],
             stride: None,
             bytes: 0,
+            started: now,
             last_progress: now,
             suspected: Some(now),
             deadline: Some(now + wait),
@@ -283,6 +291,18 @@ impl Pending {
     }
     fn complete(&self) -> bool {
         !self.fragments.is_empty() && self.fragments.iter().all(Option::is_some)
+    }
+    fn quiet_tail(&self, now: Instant, joining: bool, rtt: Option<u32>) -> bool {
+        let quiet = if joining
+            && self.fragments.len() > INITIAL_FLIGHT_FRAGMENTS
+            && self.meta.as_ref().is_some_and(|d| d.independent)
+            && now.saturating_duration_since(self.started) < STARTUP_WINDOW
+        {
+            Duration::from_millis((u64::from(rtt.unwrap_or(75)) * 2).clamp(20, 150))
+        } else {
+            crate::udp::FRAME_QUIET
+        };
+        now.saturating_duration_since(self.last_progress) >= quiet
     }
     fn suspect(&mut self, now: Instant, wait: Duration) {
         if self.suspected.is_none() {
@@ -564,6 +584,7 @@ impl Receiver {
             fragments: vec![],
             stride: None,
             bytes: 0,
+            started: now,
             last_progress: now,
             suspected: None,
             deadline: None,
@@ -699,7 +720,7 @@ impl Receiver {
             while let Some((&id, p)) = s.pending.first_key_value() {
                 if !p.complete() {
                     let p = s.pending.get_mut(&id).unwrap();
-                    if now.saturating_duration_since(p.last_progress) >= Duration::from_millis(20) {
+                    if p.quiet_tail(now, s.anchor == 0, self.rtt) {
                         p.suspect(now, wait);
                     }
                     if p.deadline.is_none_or(|deadline| now < deadline) {
@@ -769,6 +790,7 @@ impl Receiver {
                             epoch: d.epoch,
                             frame_id: d.frame_id,
                             region_base: d.region.then_some(d.base_frame_id),
+                            refinement_continues: d.refinement_continues,
                             cursor_embedded: d.cursor_embedded,
                             host: d.timing,
                             first_received_us: p.first_received_us,
@@ -913,6 +935,7 @@ mod tests {
     fn meta(id: u64, refs: &[u64]) -> pb::VideoDependencies {
         pb::VideoDependencies {
             region: false,
+            refinement_continues: false,
             base_frame_id: 0,
             cursor_embedded: false,
             timing: None,
@@ -991,6 +1014,37 @@ mod tests {
             assert_eq!(budget(Some(rtt)), Duration::from_millis(expected));
         }
     }
+    #[test]
+    fn refinement_hint_survives_reassembly_only_for_chained_regions() {
+        let now = Instant::now();
+        let mut receiver = started(now);
+        let mut d = meta(2, &[1]);
+        d.refinement_continues = true;
+        assert!(!valid_dependencies(&d));
+        d.region = true;
+        d.base_frame_id = 1;
+        let mut bytes = Vec::new();
+        encode_dependencies(&d, &mut bytes);
+        let (decoded, _) = decode_dependencies(&bytes).unwrap();
+        receiver.push(
+            Route::default(),
+            FragHeader {
+                session_id: 7,
+                frame_seq: 2,
+                frag_idx: 0,
+                frag_count: 1,
+                flags: 0,
+                pts_ms: 2,
+            },
+            decoded,
+            &[0; 16],
+            now,
+        );
+        let (_, frame) = receiver.pop().unwrap();
+        assert_eq!(frame.trace.region_base, Some(1));
+        assert!(frame.trace.refinement_continues);
+    }
+
     #[test]
     fn encoder_restarts_get_unique_epochs_and_metadata_and_nacks_are_validated() {
         let mut mapper = EpochMapper::default();
@@ -1126,6 +1180,51 @@ mod tests {
         assert_eq!(r.stats(0).recovered_frames, 0);
         assert_eq!(r.stats(0).late_original_frames, 1);
     }
+    #[test]
+    fn cold_idr_can_span_multiple_ordered_round_trips_before_the_first_picture() {
+        for rtt in [None, Some(65)] {
+            let t = Instant::now();
+            let mut r = Receiver::default();
+            r.set_rtt(rtt);
+            for flight in 0..4 {
+                let now = t + Duration::from_millis(65 * flight);
+                for index in 0..10 {
+                    fragment(&mut r, 1, &[], flight as u16 * 10 + index, 40, now);
+                }
+                for ms in [20, 35, 60] {
+                    assert!(r.nacks(now + Duration::from_millis(ms)).is_empty());
+                }
+            }
+            assert_eq!(r.pop().unwrap().1.data.len(), 40 * 16);
+            assert_eq!(r.stats(0).lost_frames, 0);
+        }
+    }
+
+    #[test]
+    fn initial_flight_grace_does_not_extend_a_hole_or_a_stalled_tail() {
+        let t = Instant::now();
+        let mut r = Receiver::default();
+        fragment(&mut r, 1, &[], 0, 40, t);
+        fragment(&mut r, 1, &[], 2, 40, t);
+        r.advance(t + budget(None));
+        assert_eq!(r.stats(0).timed_out_frames, 1);
+
+        let mut r = Receiver::default();
+        for index in 0..=4 {
+            fragment(
+                &mut r,
+                1,
+                &[],
+                index,
+                40,
+                t + Duration::from_millis(100 * u64::from(index)),
+            );
+        }
+        r.advance(t + STARTUP_WINDOW);
+        r.advance(t + STARTUP_WINDOW + budget(None));
+        assert_eq!(r.stats(0).timed_out_frames, 1);
+    }
+
     #[test]
     fn joining_at_an_independent_frame_does_not_count_unsent_history_as_loss() {
         let t = Instant::now();

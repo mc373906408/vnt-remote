@@ -3,6 +3,24 @@ use gpui::{prelude::*, *};
 use serde_json::{json, Value};
 use vnt_proto::{pb::VideoFormat, Transport};
 
+pub(super) fn transport_label(transport: Transport, traffic: &Value) -> &'static str {
+    match transport {
+        Transport::Vnt => {
+            let route = &traffic["route"];
+            match (route["download"].as_str(), route["upload"].as_str()) {
+                (Some("p2p"), Some("relay")) => "VNT · ↓ P2P ↑ 中继",
+                (Some("relay"), Some("p2p")) => "VNT · ↓ 中继 ↑ P2P",
+                (Some("p2p"), _) | (_, Some("p2p")) => "VNT · P2P 直连",
+                (Some("relay"), _) | (_, Some("relay")) => "VNT · 中继",
+                _ => "VNT · 路径检测中",
+            }
+        }
+        Transport::Quic => "QUIC 直连",
+        Transport::Tcp => "纯 TCP",
+        Transport::Hybrid => "TCP / UDP 混合",
+    }
+}
+
 pub(super) fn video_format(format: i32) -> &'static str {
     match VideoFormat::try_from(format) {
         Ok(VideoFormat::VideoYuv4448) => "SDR · 4:4:4",
@@ -45,6 +63,7 @@ impl Viewer {
             .find(|screen| screen.stream_id == render.stream);
         self.diagnostics = json!({
             "recordedAtUs": vnt_proto::transport::now_us(),
+            "transport": self.info.as_ref().map(|info| info.transport),
             "stream": self.route.map(route_id),
             "screen": screen.map(crate::client::screens::info),
             "submittedFps": self.fps,
@@ -143,15 +162,7 @@ impl Viewer {
         if let Some(info) = &self.info {
             row(
                 "传输方式",
-                Some(
-                    match info.transport {
-                        Transport::Vnt => "VNT 通道",
-                        Transport::Quic => "QUIC",
-                        Transport::Tcp => "纯 TCP",
-                        _ => "TCP / UDP 混合",
-                    }
-                    .into(),
-                ),
+                Some(transport_label(info.transport, &data["traffic"]).into()),
             );
             row(
                 "控制权限",
@@ -427,5 +438,29 @@ impl Viewer {
             ))
         });
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, transport_label, Transport, Value};
+
+    #[test]
+    fn route_labels_follow_live_traffic_in_both_directions() {
+        let mut traffic = Value::Null;
+        assert_eq!(
+            transport_label(Transport::Vnt, &traffic),
+            "VNT · 路径检测中"
+        );
+        traffic = json!({"route":{"download":"relay","upload":"relay"}});
+        assert_eq!(transport_label(Transport::Vnt, &traffic), "VNT · 中继");
+        traffic["route"]["download"] = "p2p".into();
+        assert_eq!(
+            transport_label(Transport::Vnt, &traffic),
+            "VNT · ↓ P2P ↑ 中继"
+        );
+        traffic["route"]["upload"] = "p2p".into();
+        assert_eq!(transport_label(Transport::Vnt, &traffic), "VNT · P2P 直连");
+        assert_eq!(transport_label(Transport::Quic, &traffic), "QUIC 直连");
     }
 }

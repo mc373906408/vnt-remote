@@ -1,7 +1,7 @@
 use crate::application_io::inbound::ApplicationInbound;
 use crate::context::config::allow_punch;
 use crate::context::nat::PunchBackoff;
-use crate::context::{NetworkAddr, NetworkRoute, PacketLossStats, PeerInfoMap};
+use crate::context::{ApplicationRoute, NetworkAddr, NetworkRoute, PacketLossStats, PeerInfoMap};
 use crate::crypto::PacketCrypto;
 use crate::protocol::client_message::{
     NETWORK_CODE_HASH_LEN, NodeIdentityTemplate, PeerHandshake, PunchInfo, SharedNodeIdentity,
@@ -329,6 +329,7 @@ impl P2pInboundHandler {
                     .basic_outbound
                     .try_send_raw(net, dest_ip, net_packet, Some(&route_key))
                     .await?
+                    .is_some()
             {
                 return Ok(());
             }
@@ -427,9 +428,15 @@ impl P2pInboundHandler {
         let dest_ip = Ipv4Addr::from(net_packet.dest_id());
 
         if msg_type == MsgType::Application {
+            // Each peer, including this receiver, already decremented the TTL.
+            let route = if net_packet.max_ttl().saturating_sub(net_packet.ttl()) == 1 {
+                ApplicationRoute::P2p
+            } else {
+                ApplicationRoute::Relay
+            };
             return self
                 .application_inbound
-                .inbound(net, msg_type, src_ip, net_packet)
+                .inbound(net, route, src_ip, net_packet)
                 .await;
         }
 

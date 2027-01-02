@@ -20,15 +20,24 @@ pub async fn my_nat_info(app_context: AppState, puncher: Puncher, policy: Runtim
             }
             continue;
         }
-        my_nat_info_impl(&app_context, &puncher, &policy).await;
+        let discovered = my_nat_info_impl(&app_context, &puncher, &policy).await;
+        let delay = if discovered {
+            Duration::from_secs(60 * 30)
+        } else {
+            Duration::from_secs(10)
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(60 * 30)) => {}
+            _ = tokio::time::sleep(delay) => {}
             changed = changes.changed() => if changed.is_err() { return },
             changed = punch_changes.changed() => if changed.is_err() { return },
         }
     }
 }
-async fn my_nat_info_impl(app_context: &AppState, puncher: &Puncher, policy: &RuntimePolicyStore) {
+async fn my_nat_info_impl(
+    app_context: &AppState,
+    puncher: &Puncher,
+    policy: &RuntimePolicyStore,
+) -> bool {
     let mut stun_server = policy.load().udp_stun.as_ref().clone();
     if stun_server.is_empty() {
         stun_server = default_udp_stun();
@@ -43,17 +52,30 @@ async fn my_nat_info_impl(app_context: &AppState, puncher: &Puncher, policy: &Ru
             nat_info.public_udp_ports = vec![0];
             nat_info.stun_mapped_ports.clear();
             let nat_type = nat_info.nat_type;
+            let discovered = !nat_info.public_ips.is_empty();
             log::info!(
                 "nat_type:{nat_type:?},public_ips:{:?},port_range={}",
                 nat_info.public_ips,
                 nat_info.public_port_range
             );
-            app_context.nat_info.replace_nat_info(nat_info);
-            if let Err(error) = puncher.apply_nat_model(nat_type) {
+            let model = if discovered { nat_type } else { NatType::Cone };
+            if let Err(error) = puncher.apply_nat_model(model) {
                 log::error!("apply_nat_model error: {error:?}");
             }
+            // Applying the model can add assistant sockets. Advertise their
+            // actual ports in the same snapshot rather than the pre-model set.
+            nat_info.local_udp_ports = puncher
+                .udp_sockets()
+                .iter()
+                .filter_map(|socket| socket.local_addr().ok().map(|addr| addr.port()))
+                .collect();
+            app_context.nat_info.update_discovered_nat(nat_info);
+            discovered
         }
-        Err(error) => log::warn!("nat_info_with_servers {error:?}"),
+        Err(error) => {
+            log::warn!("nat_info_with_servers {error:?}");
+            false
+        }
     }
 }
 
@@ -71,15 +93,6 @@ pub async fn query_udp_public_addr_loop(
             if punch_changes.changed().await.is_err() {
                 return;
             }
-            continue;
-        }
-        if app_context
-            .get_nat_info()
-            .is_some_and(|info| info.nat_type == NatType::Symmetric)
-        {
-            // NAT type can change while the task is alive. Keep polling so
-            // UDP public-port discovery resumes after returning to Cone NAT.
-            wait_or_policy_change(Duration::from_secs(60), &mut changes, &mut punch_changes).await;
             continue;
         }
         let configured = policy.load().udp_stun.clone();
@@ -429,8 +442,86 @@ fn default_tcp_stun() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::matching_tcp_public_addr;
+    use super::*;
+    use crate::context::config::Config;
+    use crate::runtime_config::RuntimePolicy;
+    use rustp2p_core::endpoint::{Config as TunnelConfig, TunnelIncoming};
+    use rustp2p_core::nat::NatInfo;
     use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn symmetric_nat_queries_mapping_on_actual_udp_socket() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let incoming = TunnelIncoming::bind(
+            TunnelConfig::udp(0)
+                .enable_ipv6(false)
+                .bind_ipv4(Ipv4Addr::LOCALHOST),
+        )
+        .await
+        .unwrap();
+        let puncher = incoming.puncher();
+        let state = AppState::default();
+        state.nat_info.update_discovered_nat(NatInfo {
+            nat_type: NatType::Symmetric,
+            public_ips: vec![Ipv4Addr::new(8, 8, 8, 8)],
+            public_udp_ports: vec![0],
+            ..Default::default()
+        });
+        let policy = RuntimePolicyStore::new(RuntimePolicy::from_config(&Config {
+            udp_stun: vec![server.local_addr().unwrap().to_string()],
+            ..Default::default()
+        }));
+        puncher.udp_sockets()[0].writable().await.unwrap();
+        let expected = puncher.local_addr().unwrap();
+        let query = query_udp_public_addr_loop(state, puncher, policy);
+        let receive = async {
+            let mut buf = [0; 256];
+            let (len, source) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(source, expected);
+            assert_eq!(len, 28);
+            assert_eq!(&buf[..2], &[0, 1]);
+            assert_eq!(&buf[4..8], &[0x21, 0x12, 0xa4, 0x42]);
+        };
+        tokio::select! {
+            _ = query => panic!("UDP discovery stopped"),
+            result = tokio::time::timeout(Duration::from_secs(2), receive) => result.expect("symmetric NAT never queried its actual UDP socket"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_udp_reader_survives_unreachable_probe() {
+        let mut incoming = TunnelIncoming::bind(
+            TunnelConfig::udp(0)
+                .enable_ipv6(false)
+                .bind_ipv4(Ipv4Addr::LOCALHOST),
+        )
+        .await
+        .unwrap();
+        let puncher = incoming.puncher();
+        for socket in puncher.udp_sockets() {
+            crate::utils::socket::ignore_udp_connection_reset(&socket).unwrap();
+        }
+        puncher.udp_sockets()[0].writable().await.unwrap();
+        let unused = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = unused.local_addr().unwrap();
+        drop(unused);
+        for _ in 0..4 {
+            puncher.send_to(b"probe", unreachable).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"still alive", puncher.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut tunnel = tokio::time::timeout(Duration::from_secs(2), incoming.next())
+            .await
+            .expect("ICMP error stopped the shared UDP receiver")
+            .unwrap();
+        assert_eq!(tunnel.remote_addr(), sender.local_addr().unwrap());
+        assert_eq!(tunnel.recv().await.unwrap().as_ref(), b"still alive");
+    }
 
     #[test]
     fn one_tcp_stun_result_is_usable() {

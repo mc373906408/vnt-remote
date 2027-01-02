@@ -9,7 +9,7 @@ use crate::protocol::control_message::ErrorResponseMsg;
 use crate::runtime_config::{RuntimePolicy, RuntimePolicyStore};
 use crate::tunnel_core::outbound::{BasicOutbound, HybridOutbound};
 use crate::tunnel_core::p2p::inbound::{P2pInboundConfig, P2pInboundHandler};
-use crate::tunnel_core::p2p::transport::punch::{NatPuncher, PunchTaskContext, gossip_punch_task};
+use crate::tunnel_core::p2p::transport::punch::{NatPuncher, punch_task};
 use crate::tunnel_core::p2p::transport::task::{
     P2pInitConfig, init_tunnel, node_announcement_task,
 };
@@ -190,15 +190,13 @@ impl NetworkManager {
         let server_task_group = task_group.child_scope();
         // Keep the listener resident so no_punch/peer/turn can be changed
         // without replacing the application network instance.
-        let (puncher, p2p_socket_manager, p2p_task) = init_tunnel(
+        let (sockets, p2p_socket_manager, p2p_task) = init_tunnel(
             task_group.clone(),
             app_state.clone(),
-            tunnel_to_server.clone(),
             packet_crypto.clone(),
             P2pInitConfig {
                 tunnel_addr: config.tunnel_addr.clone(),
                 tunnel_port: config.tunnel_port,
-                automatic_punch: true,
                 policy: runtime_policy.clone(),
                 default_interface: default_interface.clone(),
                 identity: node_identity.clone(),
@@ -210,7 +208,7 @@ impl NetworkManager {
         let puncher = NatPuncher::new(
             app_state.network.clone(),
             app_state.punch_backoff.clone(),
-            Some(puncher),
+            Some(sockets.clone()),
             packet_crypto.clone(),
             runtime_policy.clone(),
             node_identity.get(),
@@ -230,24 +228,13 @@ impl NetworkManager {
                 node_identity.clone(),
             ));
         }
-        {
-            let punch_state = app_state.clone();
-            let punch_ctx = PunchTaskContext {
-                network: app_state.network.clone(),
-                server_info: app_state.server_info_collection.clone(),
-                punch_backoff: app_state.punch_backoff.clone(),
-                punch_info_getter: std::sync::Arc::new(move |target| {
-                    punch_state.get_punch_info(target)
-                }),
-                policy: runtime_policy.clone(),
-                node_info_map: app_state.node_info_map.clone(),
-            };
-            task_group.spawn(gossip_punch_task(
-                basic_outbound.clone(),
-                app_state.route_table.clone(),
-                punch_ctx,
-            ));
-        }
+        task_group.spawn(punch_task(
+            app_state.clone(),
+            basic_outbound.clone(),
+            sockets,
+            default_interface.clone(),
+            runtime_policy.clone(),
+        ));
         let hybrid_outbound = HybridOutbound::new(
             app_state.network.clone(),
             app_state.traffic_stats.clone(),
@@ -258,6 +245,7 @@ impl NetworkManager {
             task_group.clone(),
             config.password.as_deref().unwrap_or(""),
             app_state.network.clone(),
+            app_state.punch_backoff.clone(),
         )
         .await?;
         let _ = app_state.application.set(endpoint);

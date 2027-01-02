@@ -1,12 +1,12 @@
 use crate::context::config::{TurnRule, is_turn_ip, turn_ip_for};
-use crate::context::{NetworkAddr, SharedNetworkAddr, TrafficStats};
+use crate::context::{ApplicationRoute, NetworkAddr, SharedNetworkAddr, TrafficStats};
 use crate::crypto::PacketCrypto;
 use crate::protocol::ip_packet_protocol::{MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
 use crate::runtime_config::RuntimePolicyStore;
 use crate::tunnel_core::p2p::outbound::P2pOutbound;
 use crate::tunnel_core::server::outbound::ServerOutbound;
-use anyhow::bail;
+use anyhow::anyhow;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rustp2p_core::route_table::RouteKey;
@@ -81,11 +81,10 @@ impl BasicOutbound {
         net: NetworkAddr,
         dest: Ipv4Addr,
         packet: NetPacket<TransmissionBytes>,
-    ) -> anyhow::Result<()> {
-        if !self.try_send_raw(net, dest, packet, None).await? {
-            bail!("no route to {dest}")
-        }
-        Ok(())
+    ) -> anyhow::Result<ApplicationRoute> {
+        self.try_send_raw(net, dest, packet, None)
+            .await?
+            .ok_or_else(|| anyhow!("no route to {dest}"))
     }
 
     /// Sends one packet using a normal P2P route, a server which currently
@@ -98,7 +97,7 @@ impl BasicOutbound {
         dest: Ipv4Addr,
         packet: NetPacket<TransmissionBytes>,
         exclude: Option<&RouteKey>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<ApplicationRoute>> {
         let policy = self.policy.load();
         let preferred = preferred_turn(net, &policy.turn, &dest);
         let selected_p2p = self.p2p_outbound.as_ref().and_then(|p2p| match preferred {
@@ -114,26 +113,34 @@ impl BasicOutbound {
             if preferred == Some(PreferredTurn::Server) {
                 if self.server_outbound.exists_route(&dest) {
                     self.server_outbound.send_raw(dest, packet).await?;
-                    return Ok(true);
+                    return Ok(Some(ApplicationRoute::Relay));
                 }
-                return Ok(false);
+                return Ok(None);
             }
             if let Some(route) = selected_p2p {
                 p2p.send_raw_to(packet, &route.route_key()).await?;
-                return Ok(true);
+                return Ok(Some(if preferred.is_none() && route.is_direct() {
+                    ApplicationRoute::P2p
+                } else {
+                    ApplicationRoute::Relay
+                }));
             }
         }
         if self.server_outbound.exists_route(&dest) {
             self.server_outbound.send_raw(dest, packet).await?;
-            return Ok(true);
+            return Ok(Some(ApplicationRoute::Relay));
         }
         if let Some(p2p) = self.p2p_outbound.as_ref()
-            && let Some((_peer, route)) = p2p.direct_candidate(dest, exclude)
+            && let Some((peer, route)) = p2p.direct_candidate(dest, exclude)
         {
             p2p.send_raw_to(packet, &route.route_key()).await?;
-            return Ok(true);
+            return Ok(Some(if peer == dest {
+                ApplicationRoute::P2p
+            } else {
+                ApplicationRoute::Relay
+            }));
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Floods an already encrypted graph-control packet over all direct
@@ -175,7 +182,7 @@ impl BasicOutbound {
         net: NetworkAddr,
         dest: Ipv4Addr,
         mut packet: NetPacket<TransmissionBytes>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<ApplicationRoute> {
         if packet.msg_type()? != MsgType::Application {
             packet = self
                 .policy
@@ -219,10 +226,11 @@ impl HybridOutbound {
             packet.set_src_id(net.ip.into());
         }
         let len = packet.buffer().len() as u64;
-        self.basic_outbound
+        let route = self
+            .basic_outbound
             .send_encrypted_packet(net, dest, packet)
             .await?;
-        self.traffic_stats.record_tx(dest, len);
+        self.traffic_stats.record_tx_via(dest, len, Some(route));
         Ok(())
     }
 }

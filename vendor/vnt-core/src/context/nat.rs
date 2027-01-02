@@ -22,9 +22,11 @@ pub(crate) fn nat_identity_changed(a: &NatInfo, b: &NatInfo) -> bool {
         || a.public_tcp_port != b.public_tcp_port
         || a.mapping_tcp_addr != b.mapping_tcp_addr
         || a.mapping_udp_addr != b.mapping_udp_addr;
+    let first_udp_mapping = !a.public_udp_ports.iter().any(|port| *port != 0)
+        && b.public_udp_ports.iter().any(|port| *port != 0);
     // 映射端口在非对称 NAT 下应保持稳定，变化说明映射被重建；
     // 对称 NAT 下端口变化是常态，不视为变化
-    identity_changed || (b.nat_type != NatType::Symmetric && mapping_changed)
+    identity_changed || first_udp_mapping || (b.nat_type != NatType::Symmetric && mapping_changed)
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +55,9 @@ impl MyNatInfo {
         } else {
             return;
         };
+        if port == 0 {
+            return;
+        }
         log::debug!("public_addr:{ip},{port}");
         let changed = {
             let mut guard = self.nat_info.write();
@@ -71,6 +76,12 @@ impl MyNatInfo {
                 *public_port = port;
             } else {
                 info.public_udp_ports.push(port);
+            }
+            if !old.public_udp_ports.iter().any(|port| *port != 0) {
+                log::info!(
+                    "P2P UDP public mapping learned: {addr}, NAT={:?}",
+                    info.nat_type
+                );
             }
             nat_identity_changed(&old, info)
         }; // 写锁在此释放
@@ -109,9 +120,34 @@ impl MyNatInfo {
             self.notify_change();
         }
     }
+    #[cfg(test)]
     pub fn replace_nat_info(&self, nat_info: NatInfo) {
+        self.replace(nat_info, false);
+    }
+    /// Classification uses temporary sockets; preserve mappings learned on
+    /// the unchanged main endpoints instead of replacing them with port zero.
+    pub fn update_discovered_nat(&self, nat_info: NatInfo) {
+        self.replace(nat_info, true);
+    }
+    fn replace(&self, mut nat_info: NatInfo, preserve_mapping: bool) {
         let changed = {
             let mut w = self.nat_info.write();
+            if preserve_mapping
+                && let Some(old) = w.as_ref()
+                && old.nat_type == nat_info.nat_type
+                && old.local_ipv4 == nat_info.local_ipv4
+                && old.local_ipv4s == nat_info.local_ipv4s
+                && old.ipv6 == nat_info.ipv6
+                && old.local_udp_ports.first() == nat_info.local_udp_ports.first()
+                && old.local_tcp_port == nat_info.local_tcp_port
+                && old
+                    .public_ips
+                    .iter()
+                    .any(|ip| nat_info.public_ips.contains(ip))
+            {
+                nat_info.public_udp_ports.clone_from(&old.public_udp_ports);
+                nat_info.public_tcp_port = old.public_tcp_port;
+            }
             // 首次设置（此前无 NAT 信息）不算变化
             let changed = w
                 .as_ref()
@@ -149,12 +185,49 @@ pub struct PunchState {
 #[derive(Clone, Default)]
 pub struct PunchBackoff {
     inner: Arc<RwLock<HashMap<Ipv4Addr, PunchState>>>,
+    sessions: tokio::sync::watch::Sender<PeerSessions>,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerSessions {
+    next_id: u64,
+    pub peers: HashMap<Ipv4Addr, (u64, usize)>,
+}
+
+/// One live application stream. A cached QUIC connection alone is idle.
+#[must_use]
+pub struct PeerSession {
+    peer: Ipv4Addr,
+    id: u64,
+    owner: PunchBackoff,
+}
+
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        self.owner.sessions.send_if_modified(|sessions| {
+            let Some((id, count)) = sessions.peers.get_mut(&self.peer) else {
+                return false;
+            };
+            if *id != self.id {
+                return false;
+            }
+            *count -= 1;
+            if *count != 0 {
+                return false;
+            }
+            sessions.peers.remove(&self.peer);
+            self.owner.reset(self.peer);
+            true
+        });
+    }
 }
 
 impl PunchBackoff {
-    const PUNCH_COOLDOWN: Duration = Duration::from_secs(5);
+    const PUNCH_COOLDOWN: Duration = Duration::from_secs(1);
     const NAT_CHANGE_CAP: Duration = Duration::from_secs(600); // NAT 变化后最多等待 10 分钟
-    const RETRY_BACKOFF: [Duration; 7] = [
+    const RETRY_BACKOFF: [Duration; 9] = [
+        Duration::from_secs(1),
+        Duration::from_secs(2),
         Duration::from_secs(5),
         Duration::from_secs(10),
         Duration::from_secs(30),
@@ -163,6 +236,39 @@ impl PunchBackoff {
         Duration::from_secs(900),
         Duration::from_secs(3_600),
     ];
+
+    pub(crate) fn session(&self, peer: Ipv4Addr) -> PeerSession {
+        let mut id = 0;
+        self.sessions.send_if_modified(|sessions| {
+            if let Some((current, count)) = sessions.peers.get_mut(&peer) {
+                id = *current;
+                *count += 1;
+                return false;
+            }
+            sessions.next_id = sessions.next_id.wrapping_add(1);
+            id = sessions.next_id;
+            sessions.peers.insert(peer, (id, 1));
+            self.reset(peer);
+            true
+        });
+        PeerSession {
+            peer,
+            id,
+            owner: self.clone(),
+        }
+    }
+
+    pub(crate) fn is_active(&self, peer: Ipv4Addr) -> bool {
+        self.session_id(peer).is_some()
+    }
+
+    pub(crate) fn session_id(&self, peer: Ipv4Addr) -> Option<u64> {
+        self.sessions.borrow().peers.get(&peer).map(|(id, _)| *id)
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<PeerSessions> {
+        self.sessions.subscribe()
+    }
 
     #[cfg(test)]
     fn record(&self, ip: Ipv4Addr) {
@@ -221,7 +327,8 @@ impl PunchBackoff {
         entry.backoff_until = now + Self::RETRY_BACKOFF[index];
     }
 
-    pub fn should_punch(&self, ip: Ipv4Addr) -> bool {
+    #[cfg(test)]
+    fn should_punch(&self, ip: Ipv4Addr) -> bool {
         let now = Instant::now();
         let map = self.inner.read();
         map.get(&ip)
@@ -270,6 +377,7 @@ impl PunchBackoff {
 
     /// 网络停止时清空全部退避状态
     pub fn clear(&self) {
+        self.sessions.send_modify(|sessions| sessions.peers.clear());
         self.inner.write().clear();
     }
 }
@@ -277,6 +385,39 @@ impl PunchBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_sessions_share_activity_and_notify_only_on_membership_changes() {
+        let backoff = PunchBackoff::default();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let mut changes = backoff.subscribe();
+        assert!(!backoff.is_active(peer));
+        let first = backoff.session(peer);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        let second = backoff.session(peer);
+        assert!(!changes.has_changed().unwrap());
+        drop(first);
+        assert!(backoff.is_active(peer));
+        assert!(!changes.has_changed().unwrap());
+        drop(second);
+        assert!(!backoff.is_active(peer));
+        assert!(changes.has_changed().unwrap());
+    }
+
+    #[test]
+    fn old_peer_session_cannot_release_a_restarted_networks_stream() {
+        let backoff = PunchBackoff::default();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let old = backoff.session(peer);
+        backoff.clear();
+        let current = backoff.session(peer);
+        assert_ne!(old.id, current.id);
+        drop(old);
+        assert!(backoff.is_active(peer));
+        drop(current);
+        assert!(!backoff.is_active(peer));
+    }
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -371,7 +512,7 @@ mod tests {
         assert!(backoff.try_begin(ip));
         let state = backoff.inner.read()[&ip];
         assert_eq!(state.count, 2);
-        assert!(state.backoff_until - now >= Duration::from_secs(9));
+        assert!(state.backoff_until - now >= Duration::from_secs(1));
     }
 
     #[test]
@@ -565,5 +706,72 @@ mod tests {
         assert_eq!(notified.load(Ordering::SeqCst), 1);
         nat.update_public_addr(addr);
         assert_eq!(notified.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn symmetric_first_mapping_notifies_but_later_port_jitter_does_not() {
+        let nat = MyNatInfo::default();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = notified.clone();
+        nat.set_on_change(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        nat.replace_nat_info(nat_info(
+            NatType::Symmetric,
+            vec![Ipv4Addr::new(8, 8, 8, 8)],
+            vec![0],
+            Ipv4Addr::new(192, 168, 1, 2),
+        ));
+        nat.update_public_addr("8.8.8.8:0".parse().unwrap());
+        assert_eq!(notified.load(Ordering::SeqCst), 0);
+        nat.update_public_addr("8.8.8.8:22000".parse().unwrap());
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        nat.update_public_addr("8.8.8.8:22001".parse().unwrap());
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert_eq!(nat.get().unwrap().public_udp_ports, vec![22001]);
+    }
+
+    #[test]
+    fn classification_preserves_actual_mapping_and_refreshes_assistant_ports() {
+        let nat = MyNatInfo::default();
+        let mut discovered = nat_info(
+            NatType::Symmetric,
+            vec![Ipv4Addr::new(8, 8, 8, 8)],
+            vec![0],
+            Ipv4Addr::new(192, 168, 1, 2),
+        );
+        discovered.local_udp_ports = vec![12000];
+        discovered.local_tcp_port = 12000;
+        nat.update_discovered_nat(discovered.clone());
+        nat.update_public_addr("8.8.8.8:22000".parse().unwrap());
+        nat.update_tcp_public_addr("8.8.8.8:32000".parse().unwrap());
+        discovered.local_udp_ports.push(12001);
+        nat.update_discovered_nat(discovered.clone());
+        let current = nat.get().unwrap();
+        assert_eq!(current.public_udp_ports, vec![22000]);
+        assert_eq!(current.public_tcp_port, 32000);
+        assert_eq!(current.local_udp_ports, vec![12000, 12001]);
+        discovered.local_udp_ports[0] = 12002;
+        nat.update_discovered_nat(discovered);
+        let changed = nat.get().unwrap();
+        assert_eq!(changed.public_udp_ports, vec![0]);
+        assert_eq!(changed.public_tcp_port, 0);
+    }
+
+    #[test]
+    fn classification_does_not_reuse_mapping_after_public_ip_change() {
+        let nat = MyNatInfo::default();
+        let mut discovered = nat_info(
+            NatType::Cone,
+            vec![Ipv4Addr::new(8, 8, 8, 8)],
+            vec![0],
+            Ipv4Addr::new(192, 168, 1, 2),
+        );
+        discovered.local_udp_ports = vec![12000];
+        nat.update_discovered_nat(discovered.clone());
+        nat.update_public_addr("8.8.8.8:22000".parse().unwrap());
+        discovered.public_ips = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        nat.update_discovered_nat(discovered);
+        assert_eq!(nat.get().unwrap().public_udp_ports, vec![0]);
     }
 }

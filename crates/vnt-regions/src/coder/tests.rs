@@ -1405,6 +1405,31 @@ fn c_refine(c: &mut RegionCoder, cur: &Image, now: u64) -> Step {
 }
 
 #[test]
+fn refinement_spans_the_screen_and_only_defers_for_another_ready_patch() {
+    let (w, h) = (1920, 1080);
+    let mut canvas = Canvas::new(w, h);
+    canvas.blur(0);
+    let now = REFINE_AFTER_US;
+    let first = canvas.settled(1024, w, h, now);
+    assert!(canvas.more);
+    assert_eq!(first.len(), 1024);
+    assert!(first.iter().any(|r| r.y < h / 4));
+    assert!(first.iter().any(|r| r.y >= 3 * h / 4));
+    assert!(first
+        .windows(2)
+        .all(|p| (p[0].y, p[0].x) < (p[1].y, p[1].x)));
+
+    // Exactly one packet is ready. A moving block is not part of this pass.
+    canvas.clear();
+    for i in 0..64 {
+        canvas.set(i, RATE_CONTROLLED, 0);
+    }
+    canvas.set(64, RATE_CONTROLLED, now);
+    assert_eq!(canvas.settled(64, w, h, now).len(), 64);
+    assert!(!canvas.more);
+}
+
+#[test]
 fn refinement_waits_its_share_of_the_rate() {
     // A big blurred area on a slow stream: a picture at a time, as far apart as the share of the
     // rate needs to carry them: three quarters once the screen stands still, and while something

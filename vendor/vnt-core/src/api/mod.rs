@@ -184,6 +184,10 @@ impl VntApi {
     pub fn traffic_info(&self, ip: &Ipv4Addr) -> Option<TrafficInfo> {
         self.app_state.traffic_stats.get_traffic_info(ip)
     }
+    /// Recent application packets, independent of other candidate routes in the table.
+    pub fn application_path(&self, ip: &Ipv4Addr) -> Option<crate::context::ApplicationPath> {
+        self.app_state.traffic_stats.application_path(ip)
+    }
     pub fn all_traffic_info(&self) -> Vec<TrafficInfo> {
         self.app_state.traffic_stats.get_all_traffic_info()
     }

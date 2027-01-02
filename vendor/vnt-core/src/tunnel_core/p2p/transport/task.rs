@@ -14,11 +14,6 @@ use crate::tunnel_core::p2p::inbound::P2pInboundHandler;
 use crate::tunnel_core::p2p::node_info::NodeInfoMap;
 use crate::tunnel_core::p2p::outbound::P2pOutbound;
 use crate::tunnel_core::p2p::route_table::{Route, RouteTable};
-use crate::tunnel_core::p2p::transport::nat_test::{
-    my_nat_info, query_tcp_public_addr_loop, query_udp_public_addr_loop,
-};
-use crate::tunnel_core::p2p::transport::punch::{PunchTaskContext, punch_task};
-use crate::tunnel_core::server::outbound::ServerOutbound;
 use crate::utils::task_control::TaskGroup;
 use rand::seq::SliceRandom;
 use rustp2p_core::endpoint::{Config as TunnelConfig, LengthPrefixedInitCodec, TunnelIncoming};
@@ -28,7 +23,6 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DYNAMIC_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -36,7 +30,6 @@ const DYNAMIC_PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) struct P2pInitConfig {
     pub tunnel_addr: Vec<SocketAddr>,
     pub tunnel_port: Option<u16>,
-    pub automatic_punch: bool,
     pub policy: RuntimePolicyStore,
     pub default_interface: Option<LocalInterface>,
     pub identity: SharedNodeIdentity,
@@ -45,7 +38,6 @@ pub(crate) struct P2pInitConfig {
 pub async fn init_tunnel(
     task_group: TaskGroup,
     app_state: AppState,
-    tunnel_to_server: ServerOutbound,
     packet_crypto: PacketCrypto,
     config: P2pInitConfig,
 ) -> anyhow::Result<(Puncher, P2pOutbound, P2pTask)> {
@@ -59,7 +51,7 @@ pub async fn init_tunnel(
         .udp_port(tunnel_port)
         .tcp_port(tunnel_port)
         .tcp_codec(Box::new(LengthPrefixedInitCodec))
-        .max_assistant_sockets(82)
+        .max_assistant_sockets(8)
         .max_udp_datagram_size(4096);
     for addr in &config.tunnel_addr {
         tunnel_config = match addr {
@@ -100,46 +92,18 @@ pub async fn init_tunnel(
     }
     app_state.set_p2p_listen_addrs(listen_addrs);
     let puncher = tunnel_incoming.puncher();
-    let local_tcp_port = local_tcp_addr.map(|addr| addr.port()).unwrap_or_default();
+    #[cfg(windows)]
+    for socket in puncher.udp_sockets() {
+        crate::utils::socket::ignore_udp_connection_reset(&socket)?;
+    }
     let route_table = app_state.route_table.clone();
     let socket_manager = P2pOutbound::new(puncher.clone(), route_table.clone(), packet_crypto);
-    if config.automatic_punch {
-        let nat_app_state = app_state.clone();
-        let nat_puncher = puncher.clone();
-        let nat_policy = config.policy.clone();
-        task_group.spawn(async move {
-            my_nat_info(nat_app_state, nat_puncher, nat_policy).await;
-        });
-        task_group.spawn(query_udp_public_addr_loop(
-            app_state.clone(),
-            puncher.clone(),
-            config.policy.clone(),
-        ));
-        task_group.spawn(query_tcp_public_addr_loop(
-            app_state.clone(),
-            local_tcp_port,
-            config.default_interface.clone(),
-            config.policy.clone(),
-        ));
-    }
 
     task_group.spawn(route_timeout_task(
         route_table.clone(),
         app_state.node_info_map.clone(),
         app_state.packet_loss_stats.clone(),
     ));
-    if config.automatic_punch {
-        let app_state_for_punch = app_state.clone();
-        let punch_ctx = PunchTaskContext {
-            network: app_state.network.clone(),
-            server_info: app_state.server_info_collection.clone(),
-            punch_backoff: app_state.punch_backoff.clone(),
-            punch_info_getter: Arc::new(move |target| app_state_for_punch.get_punch_info(target)),
-            policy: config.policy.clone(),
-            node_info_map: app_state.node_info_map.clone(),
-        };
-        task_group.spawn(punch_task(tunnel_to_server, route_table.clone(), punch_ctx));
-    }
     task_group.spawn(ping_all(
         app_state.network.clone(),
         app_state.packet_loss_stats.clone(),

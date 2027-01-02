@@ -114,9 +114,14 @@ async fn quic_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
     .await
     .unwrap();
     assert_eq!(info.fps, 30);
+    let full_rate = vnt_net::transport::reserved_video_kbps(4000);
     wait_stats(
         &stats,
-        |s| s["serverFps"].as_u64().is_some_and(|fps| fps > 0) && s["appliedFps"] == 30,
+        |s| {
+            s["serverFps"].as_u64().is_some_and(|fps| fps > 0)
+                && s["appliedFps"] == 30
+                && s["appliedBitrateKbps"] == full_rate
+        },
         Duration::from_secs(10),
     )
     .await;
@@ -128,17 +133,18 @@ async fn quic_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
         Duration::from_secs(12),
     )
     .await;
-    assert!(reduced["appliedBitrateKbps"].as_u64().unwrap() < 4000);
-    assert!(stats.0.lock().unwrap().iter().any(|s| s["appliedFps"] == 30
-        && s["appliedBitrateKbps"]
-            .as_u64()
-            .is_some_and(|kbps| kbps < 4000)));
     let during_loss = reduced["appliedBitrateKbps"].as_u64().unwrap();
+    assert!(during_loss < u64::from(full_rate));
+    assert!(
+        !stats.0.lock().unwrap().iter().any(|s| s["appliedFps"] == 30
+            && s["appliedBitrateKbps"]
+                .as_u64()
+                .is_some_and(|rate| rate < u64::from(full_rate)))
+    );
 
     assert!(link.dropped() > 0);
     link.set_loss(false);
-    // The controller restores frame rate first, then payload bitrate under
-    // the connection budget after a sustained period of healthy feedback.
+    // Healthy feedback lets more full-quality pictures fit in the budget.
     let recovered = wait_stats(
         &stats,
         |s| {
@@ -157,7 +163,7 @@ async fn quic_loss_reduces_bitrate_and_fps_and_recovers_without_reconnecting() {
     );
     wait_stats(
         &stats,
-        |s| s["appliedFps"] == 30 && s["appliedBitrateKbps"] == (4000 - 192) * 1000 / 1300,
+        |s| s["appliedFps"] == 30 && s["appliedBitrateKbps"] == full_rate,
         Duration::from_secs(180),
     )
     .await;

@@ -8,6 +8,36 @@ use std::time::Duration;
 /// TCP 连接建立（connect + 可写确认）超时
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// An unreachable probe target must not reset the shared P2P UDP receiver.
+/// Apply this after binding: the default-interface path in rustp2p uses Tokio
+/// directly and does not pass through its socket2 Windows initialization.
+#[cfg(windows)]
+pub(crate) fn ignore_udp_connection_reset(socket: &tokio::net::UdpSocket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET_ERROR, WSAIoctl};
+    let flag: u32 = 0;
+    let mut returned = 0;
+    // The live Tokio socket owns this handle for the duration of WSAIoctl.
+    // Neither the socket ownership nor its async registration changes.
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&flag as *const u32).cast(),
+            std::mem::size_of_val(&flag) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedInterface {
     pub(crate) name: String,

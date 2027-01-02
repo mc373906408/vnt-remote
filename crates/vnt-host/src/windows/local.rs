@@ -760,27 +760,9 @@ async fn serve(
         if let Some(mut remote) = stream {
             tokio::select! { _ = cancel.cancelled() => {}, _ = tokio::io::copy_bidirectional(&mut socket, &mut remote) => {} }
         } else if let Some(media) = media {
-            use futures_util::{SinkExt, StreamExt};
-            use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
-            let peer = match request.action {
-                Action::LinkMedia(node) => link.select(&node).await?.peer(&node.node).await?.ip,
-                _ => unreachable!(),
-            };
-            let (read, write) = socket.into_split();
-            let codec = || {
-                LengthDelimitedCodec::builder()
-                    .max_frame_length(65536)
-                    .new_codec()
-            };
-            let mut reader = FramedRead::new(read, codec());
-            let mut writer = FramedWrite::new(write, codec());
-            let mut buf = vec![0; 65536];
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    data = reader.next() => { let Some(data) = data else { break }; media.send_to(&data?, (peer, 29875).into()).await?; },
-                    packet = media.recv_from(&mut buf) => { let (len, _) = packet?; writer.send(bytes::Bytes::copy_from_slice(&buf[..len])).await?; }
-                }
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                result = media.forward_proxy(socket) => result?,
             }
         }
         return Ok(());

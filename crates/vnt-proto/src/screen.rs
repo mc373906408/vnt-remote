@@ -77,6 +77,7 @@ mod tests {
         let budget = Message::TransportEstimate(pb::TransportEstimate {
             video_kbps: 3000,
             video_peak_kbps: 4000,
+            video_full_rate_kbps: 6006,
         });
         for transport in [Transport::Tcp, Transport::Hybrid, Transport::Quic] {
             assert!(!session::allowed_on(

@@ -132,6 +132,8 @@ const REFINE_AFTER_US: u64 = 200_000;
 /// to carry it before the next.
 const REFINE_SHARE: u64 = 25;
 const REFINE_MAX_BLOCKS: usize = 4096;
+/// Keep 8×8 blocks together in 64 px patches so a partial pass has no scan line.
+const REFINE_PATCH: usize = 8;
 /// With full chroma an atlas of that size takes no more.
 const REFINE_MAX_BLOCKS_444: usize = 3072;
 /// Small refinements go no more often than this: while the screen changes, some block stops
@@ -425,6 +427,8 @@ impl Rate {
 /// What the viewer's canvas has, per 8 px block: how sharp, and since when.
 struct Canvas {
     cols: usize,
+    /// Origins on the block grid, distributed across the screen once per size.
+    patches: Vec<(usize, usize)>,
     /// The QP the block was sent at (0: inline, or a picture of plain video: as sharp as plain
     /// video gets it).
     qp: Vec<u8>,
@@ -446,8 +450,7 @@ struct Canvas {
     input: bool,
     /// What all but refinement sent lately: what goes on elsewhere while it is sent again.
     others: Rate,
-    /// The last refinement took as many blocks as a picture may: the next needn't wait
-    /// [`REFINE_EVERY_US`], however few bytes it took.
+    /// At least one other settled block is ready for the next packet.
     more: bool,
     /// Captures that moved something inexactly since the last repair.
     drift: u32,
@@ -1085,7 +1088,6 @@ impl RegionCoder {
         if blocks.is_empty() {
             return Step::Still;
         }
-        self.canvas.more = blocks.len() >= most;
         let plan = regions::refinement(&blocks, self.w, self.h, self.chroma_444);
         if plan.route == Route::Atlas {
             if let Some(bytes) = cur.and_then(|image| regions::inline(&plan, image, base)) {
@@ -1132,6 +1134,12 @@ impl RegionCoder {
     /// whole picture): refinement gives way to captures less long ([`pace::Refiner`]).
     pub fn refine_rough(&self) -> bool {
         self.canvas.large()
+    }
+
+    /// Only meaningful for a packet returned by refine_picture. Moving blocks
+    /// still inside their settling delay must not hold back the last packet.
+    pub fn refinement_continues(&self) -> bool {
+        self.canvas.more
     }
 
     /// Where the last picture of the atlas size `size` put what (none if the next starts over).
@@ -1622,8 +1630,21 @@ impl Quick {
 impl Canvas {
     fn new(w: u16, h: u16) -> Self {
         let (cols, rows) = ((w as usize).div_ceil(8), (h as usize).div_ceil(8));
+        let mut patches = Vec::new();
+        for y in (0..rows).step_by(REFINE_PATCH) {
+            for x in (0..cols).step_by(REFINE_PATCH) {
+                patches.push((x, y));
+            }
+        }
+        // A fixed golden-ratio permutation spreads adjacent patches apart.
+        // Keep the order stable across retries and partial passes.
+        patches.sort_unstable_by_key(|&(x, y)| {
+            let index = (y / REFINE_PATCH) * cols.div_ceil(REFINE_PATCH) + x / REFINE_PATCH;
+            (index as u32).wrapping_mul(0x9e37_79b9)
+        });
         Canvas {
             cols,
+            patches,
             qp: vec![0; cols * rows],
             changed: vec![0; cols * rows],
             blurred: 0,
@@ -1643,6 +1664,7 @@ impl Canvas {
     fn clear(&mut self) {
         self.qp.fill(0);
         self.blurred = 0;
+        self.more = false;
         self.soon = false;
         self.due = u64::MAX;
         self.drift = 0;
@@ -1785,19 +1807,30 @@ impl Canvas {
         let after = (wait / 1000) as u32;
         let mut out = Vec::new();
         let mut soonest = u32::MAX; // ms
-        for i in 0..self.qp.len() {
-            if self.qp[i] <= REFINE_QP {
-                continue;
-            }
-            let age = now.wrapping_sub(self.changed[i]);
-            if age < after {
-                soonest = soonest.min(after - age);
-            } else if out.len() == most {
-                soonest = 0;
-            } else {
-                out.push(i);
+        self.more = false;
+        let rows = (h as usize).div_ceil(8);
+        'patches: for &(x, y) in &self.patches {
+            for row in y..(y + REFINE_PATCH).min(rows) {
+                let start = row * self.cols;
+                for i in start + x..start + (x + REFINE_PATCH).min(self.cols) {
+                    if self.qp[i] <= REFINE_QP {
+                        continue;
+                    }
+                    let age = now.wrapping_sub(self.changed[i]);
+                    if age < after {
+                        soonest = soonest.min(after - age);
+                    } else if out.len() == most {
+                        self.more = true;
+                        soonest = 0;
+                        break 'patches;
+                    } else {
+                        out.push(i);
+                    }
+                }
             }
         }
+        // Atlas packing coalesces runs in raster order within each packet.
+        out.sort_unstable();
         // The ones taken are due again if their picture doesn't make it.
         self.due = match soonest {
             u32::MAX if out.is_empty() => u64::MAX,

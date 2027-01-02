@@ -2542,12 +2542,9 @@ fn pipeline_loop(
         ?codec,
         "视频管线使用编码器"
     );
-    // 发送拥塞自适应：队列持续打满 / 接收端长时间拿不到 IDR 时降码率
     let mut congestion = SendCongestion::new(bitrate_kbps, fps);
     let mut cur_quality = None;
-    let mut cur_bitrate = bitrate_kbps;
-    let mut cur_fps = fps;
-    let mut next_encode_at: Option<Instant> = None;
+    let mut last_encode_slot: Option<Instant> = None;
     let mut first_capture_pts = None;
     let mut capture_eof = false;
     let mut encode_failures = 0;
@@ -2633,7 +2630,8 @@ fn pipeline_loop(
             );
             config_revision += 1;
             dependencies.reset(config_revision);
-            let mut params = vnt_codec::EncodeParams::new($width, $height, $fps, cur_bitrate);
+            let mut params =
+                vnt_codec::EncodeParams::new($width, $height, $fps, congestion.applied().kbps);
             params.full_chroma = full_chroma;
             params.hdr = hdr;
             region_encoder =
@@ -2837,9 +2835,11 @@ fn pipeline_loop(
         if adapt_local_wait {
             congestion.on_send_wait(Instant::now(), waited);
         }
-        let refine_delay = region_encoder
-            .as_mut()
-            .and_then(|r| r.refine_delay(vnt_proto::transport::now_us()));
+        let refine_delay = region_encoder.as_mut().and_then(|regions| {
+            let rate = congestion.applied();
+            regions.set_rate(rate.fps, rate.kbps);
+            regions.refine_delay(vnt_proto::transport::now_us())
+        });
         let wait =
             refine_delay.or_else(|| (!output_permits.is_empty()).then_some(Duration::from_secs(5)));
         #[cfg(target_os = "linux")]
@@ -2985,8 +2985,7 @@ fn pipeline_loop(
             hdr_wait_since = None;
         }
         let now = Instant::now();
-        let transport_budget_age = feedback.budget_age(now);
-        if let Some(mut budget) = feedback.budget() {
+        if let Some((mut budget, updated_at)) = feedback.budget() {
             let accepts_peak = cfg!(windows)
                 && codec == vnt_proto::Codec::Hevc
                 && !full_chroma
@@ -2995,26 +2994,18 @@ fn pipeline_loop(
             if !accepts_peak {
                 budget.video_peak_kbps = 0;
             }
-            congestion.constrain_budget(budget, now);
+            congestion.constrain_budget(budget, updated_at);
         }
+        let transport_budget_age = congestion.budget_age(now);
         if let Some((report, received_at)) = feedback.take() {
             congestion.on_feedback(report, received_at);
         }
-        congestion.tick(now);
         congestion.set_background(background.load(Ordering::Acquire));
-        let (base_width, base_height) = region
-            .as_ref()
-            .map(|r| (r.width, r.height))
-            .unwrap_or((source_frame.width, source_frame.height));
-        let (base_width, base_height) = scale_target
-            .map(|t| crate::resolution::dimensions(base_width, base_height, t))
-            .unwrap_or((base_width, base_height));
-        congestion.set_source_dimensions(base_width, base_height);
-        let scale = congestion.scale_permille();
-        scaler.target = Some((
-            ((base_width * scale / 1000) & !1).max(2),
-            ((base_height * scale / 1000) & !1).max(2),
-        ));
+        congestion.tick(now);
+        congestion.apply_pacing();
+        // Preserve the selected geometry under pressure. Both capture paths still
+        // use resolution::dimensions to align odd sizes for the codec.
+        scaler.target = scale_target.or(Some((source_frame.width, source_frame.height)));
         let Some(frame) =
             crate::region::FramePlan::new(&source_frame, region.as_ref(), scaler.target)
         else {
@@ -3154,6 +3145,8 @@ fn pipeline_loop(
         #[cfg(windows)]
         let mut held_quality_refresh = false;
         #[cfg(windows)]
+        let mut keep_held_picture = false;
+        #[cfg(windows)]
         {
             let native = source_frame
                 .native
@@ -3168,7 +3161,10 @@ fn pipeline_loop(
                 {
                     if held.idle(now) {
                         congestion.on_unchanged_frame(now);
-                        held_quality_refresh = congestion.held_quality_refresh_due(now);
+                        // The committed region canvas can already contain sharper
+                        // text than any new full CBR picture at this rate.
+                        held_quality_refresh =
+                            region_encoder.is_none() && congestion.held_quality_refresh_due(now);
                     }
                     if !held_quality_refresh
                         && held.idle(now)
@@ -3182,7 +3178,10 @@ fn pipeline_loop(
                             || !congestion.can_refine_still(now)
                             || !held.take_refinement(now))
                     {
-                        continue;
+                        if !congestion.reconfigure_due(now) {
+                            continue;
+                        }
+                        keep_held_picture = true;
                     }
                 }
             }
@@ -3190,7 +3189,7 @@ fn pipeline_loop(
         if dims_changed {
             let target = congestion.target();
             let mut params =
-                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
+                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.encoder_kbps);
             #[cfg(windows)]
             {
                 // Desktop receivers can explicitly request recovery, so avoid
@@ -3245,8 +3244,6 @@ fn pipeline_loop(
                     break;
                 }
             }
-            cur_fps = target.fps;
-            cur_bitrate = target.kbps;
             // Quality presets are applied separately; unsupported fallback
             // backends report that fact through ReconfigureResult.
             match encoder.reconfigure(&params, congestion.quality()) {
@@ -3276,7 +3273,7 @@ fn pipeline_loop(
             } else {
                 "initial_stream_configuration"
             };
-            announce_config!(frame.width, frame.height, cur_fps, reset_reason);
+            announce_config!(frame.width, frame.height, target.fps, reset_reason);
             encoder.take_stream_restart();
             output_permits.clear();
             frame_timings.clear();
@@ -3307,24 +3304,18 @@ fn pipeline_loop(
         if congestion.reconfigure_due(now) || (quality_changed && congestion.retry_ready(now)) {
             let target = congestion.target();
             let applied = congestion.applied();
+            let (cur_fps, cur_bitrate) = (applied.fps, applied.kbps);
             congestion.attempted(now);
-            let result = if quality_changed
-                || (target.kbps, target.peak_kbps) != (applied.kbps, applied.peak_kbps)
+            let mut params =
+                vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.encoder_kbps);
+            #[cfg(windows)]
             {
-                let mut params =
-                    vnt_codec::EncodeParams::new(frame.width, frame.height, fps, target.kbps);
-                #[cfg(windows)]
-                {
-                    params.gop = fps.saturating_mul(30);
-                }
-                params.full_chroma = full_chroma;
-                params.hdr = hdr;
-                params.peak_bitrate_kbps = target.peak_kbps;
-                encoder.reconfigure(&params, requested_quality)
-            } else {
-                // A pacing-only change keeps the encoder's timebase and references.
-                Ok(vnt_codec::ReconfigureResult::Unchanged)
-            };
+                params.gop = fps.saturating_mul(30);
+            }
+            params.full_chroma = full_chroma;
+            params.hdr = hdr;
+            params.peak_bitrate_kbps = target.peak_kbps;
+            let result = encoder.reconfigure(&params, requested_quality);
             match result {
                 Ok(result) => {
                     tracing::debug!(?result, "编码器重配结果");
@@ -3353,7 +3344,7 @@ fn pipeline_loop(
                     // A smaller budget does not improve a settled image. Keep
                     // the reference if the encoder accepted an in-place cut.
                     // Rebuilds and recovery requests still force their own IDR.
-                    if held_quality_refresh && target.kbps >= applied.kbps {
+                    if held_quality_refresh && target.encoder_kbps >= applied.encoder_kbps {
                         keyframe_gate.request_urgent();
                     }
                     cur_quality = (encoder.runtime_capabilities().quality_tiers
@@ -3364,16 +3355,13 @@ fn pipeline_loop(
                             }
                         ))
                     .then_some(requested_quality);
-                    // Encoder timebase/GOP stay fixed. Dropping raw submissions
-                    // does not reset the reference chain or recreate the codec.
                     tracing::info!(
-                        "自适应调整：{cur_fps}fps/{cur_bitrate}kbps → {}fps/{}kbps，原因：{}",
+                        "自适应调整：{cur_fps}fps/{cur_bitrate}kbps → {}fps/{}kbps，编码时基 {fps}fps/{}kbps，原因：{}",
                         target.fps,
                         target.kbps,
+                        target.encoder_kbps,
                         congestion.reason
                     );
-                    cur_fps = target.fps;
-                    cur_bitrate = target.kbps;
                     congestion.applied_successfully(target);
                 }
                 Err(e) => {
@@ -3387,26 +3375,34 @@ fn pipeline_loop(
             }
         }
 
-        // Throttle forced IDRs, not the video stream. A refresh request can be
-        // duplicated or arrive after recovery; it does not invalidate frames
-        // for receivers whose reference chain is still intact.
-        if keyframe_gate.due(now) {
+        let force_keyframe = keyframe_gate.due(now);
+        #[cfg(windows)]
+        if keep_held_picture && !force_keyframe {
+            continue;
+        }
+        let cur_fps = congestion.applied().fps;
+        let cur_bitrate = congestion.applied().kbps;
+        // Recompute the next slot from the previous one so a larger QUIC window
+        // takes effect immediately. Do not accumulate catch-up frames during idle.
+        if cur_fps < fps && !force_keyframe {
+            let interval = Duration::from_secs_f64(1.0 / cur_fps as f64);
+            let next = last_encode_slot.map_or(now, |last| last + interval);
+            if now + Duration::from_millis(1) < next {
+                continue;
+            }
+            last_encode_slot = Some(if now.saturating_duration_since(next) >= interval {
+                now
+            } else {
+                next
+            });
+        } else {
+            last_encode_slot = Some(now);
+        }
+        if force_keyframe {
             let _ = encoder.force_keyframe();
         }
 
         let mut packets = Vec::new();
-        // Capture already paces this subscription at the negotiated rate.
-        // A second clock drops fresh frames after brief encoder stalls.
-        if cur_fps < fps {
-            let interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
-            if next_encode_at.is_some_and(|next| now + Duration::from_millis(1) < next) {
-                continue;
-            }
-            next_encode_at =
-                Some(next_encode_at.map_or(now + interval, |next| (next + interval).max(now)));
-        } else {
-            next_encode_at = None;
-        }
         if service_desktop
             .as_ref()
             .is_some_and(|d| !d.accepts(desktop_generation))
@@ -3470,7 +3466,7 @@ fn pipeline_loop(
         ));
         output_permits.insert(pts_ms, (permit, Instant::now()));
         let encode_result = (|| -> Result<bool, vnt_codec::EncodeError> {
-            let force = keyframe_gate.due(now) || embedded != region_cursor;
+            let force = force_keyframe || embedded != region_cursor;
             #[cfg(target_os = "linux")]
             if gpu_input {
                 return encoder.encode_linux(
@@ -3520,6 +3516,10 @@ fn pipeline_loop(
                 if let Some(regions) = &mut region_encoder {
                     match regions.native(&mut *encoder, &native, crop) {
                         Ok(true) => match regions.plan(pts_ms, encode_start_us, force)? {
+                            vnt_codec::RegionAction::Unchanged => {
+                                congestion.on_unchanged_frame(now);
+                                return Ok(false);
+                            }
                             vnt_codec::RegionAction::Skip => return Ok(false),
                             vnt_codec::RegionAction::Ready(p) => {
                                 packets.push(p);
@@ -3567,6 +3567,10 @@ fn pipeline_loop(
             if let Some(regions) = &mut region_encoder {
                 regions.bgra(pixels)?;
                 match regions.plan(pts_ms, encode_start_us, force)? {
+                    vnt_codec::RegionAction::Unchanged => {
+                        congestion.on_unchanged_frame(now);
+                        return Ok(false);
+                    }
                     vnt_codec::RegionAction::Skip => return Ok(false),
                     vnt_codec::RegionAction::Ready(p) => {
                         packets.push(p);
@@ -3652,7 +3656,7 @@ fn pipeline_loop(
                         .filter(|d| Some(d.previous_id) == last_submitted_texture)
                         .map(|d| d.bounds);
                     let minor = packet.is_some_and(|p| {
-                        video::minor_change(bounds, frame.crop, p.data.len(), cur_bitrate, fps)
+                        video::minor_change(bounds, frame.crop, p.data.len(), cur_bitrate, cur_fps)
                     });
                     if let Some(held) = still_source
                         .as_mut()

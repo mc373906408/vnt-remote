@@ -1007,6 +1007,7 @@ async fn connect_transport(
     }
     {
         let end = end.clone();
+        let media = input_socket.0.clone();
         tasks.push(tokio::spawn(async move {
             let mut last = traffic.snapshot();
             let mut sampled_at = tokio::time::Instant::now();
@@ -1028,6 +1029,7 @@ async fn connect_transport(
                             serde_json::json!({
                                 "sessionId": end.session_id,
                                 "connectionId": clipboard_key.to_string(),
+                                "route": media.application_path(),
                                 "uploadBytesPerSecond": (current.0 - last.0) as f64 / seconds,
                                 "downloadBytesPerSecond": (current.1 - last.1) as f64 / seconds,
                             }).to_string(),

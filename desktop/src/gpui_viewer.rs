@@ -602,6 +602,7 @@ impl Viewer {
         self.render.borrow_mut().video = None;
         self.render.borrow_mut().viewport = Viewport::default();
         self.telemetry.lock().unwrap().clear();
+        self.info = None;
         self.latest = None;
         self.connecting = true;
         self.error = None;
@@ -750,7 +751,9 @@ impl Viewer {
         }
         drop(render);
         if seconds >= 0.5 {
+            let route = self.diagnostics["traffic"]["route"].clone();
             self.sample_diagnostics();
+            changed |= self.diagnostics["traffic"]["route"] != route;
         }
         changed
     }
@@ -1370,6 +1373,10 @@ impl Render for Viewer {
             .unwrap_or_default();
         let traffic = stats.get("client://traffic").cloned().unwrap_or_default();
         drop(stats);
+        let transport = self
+            .info
+            .as_ref()
+            .map(|info| details::transport_label(info.transport, &traffic));
         let throughput = ["downloadBytesPerSecond", "uploadBytesPerSecond"]
             .map(|key| traffic[key].as_f64().unwrap_or(0.) / 1024.);
         let top = div()
@@ -1424,10 +1431,21 @@ impl Render for Viewer {
             )
             .child(
                 caption(
-                    div().flex_1().h_full().flex().items_center().gap_2(),
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap_2(),
                     fullscreen,
                 )
                 .text_color(rgb(0xbac5d6))
+                .when_some(transport, |bar, label| {
+                    bar.child(div().flex_shrink_0().text_color(rgb(0xe1e9f4)).child(label))
+                })
                 .child(format)
                 .when(self.info.is_some(), |metrics| {
                     metrics.child(format!(

@@ -558,14 +558,21 @@ impl Connection {
     }
 }
 
+/// Video share after the fixed audio, header and repair reservations on QUIC.
+pub fn reserved_video_kbps(wire_kbps: u32) -> u32 {
+    (wire_kbps.saturating_sub(192).saturating_mul(10) / 13).max(100)
+}
+
 fn payload_budget(s: &State, single_screen: bool) -> pb::TransportEstimate {
-    let video_wire_kbps = s.estimate.min(s.ceiling).saturating_sub(192);
+    let wire_kbps = s.estimate.min(s.ceiling);
     if !single_screen || s.external_cc || s.video_wire_cost.has_unaccounted_video {
         return pb::TransportEstimate {
-            video_kbps: (video_wire_kbps * 1000 / 1300).max(100),
+            video_kbps: reserved_video_kbps(wire_kbps),
             video_peak_kbps: 0,
+            video_full_rate_kbps: reserved_video_kbps(s.ceiling),
         };
     }
+    let video_wire_kbps = wire_kbps.saturating_sub(192);
     let measured = s.video_wire_cost.overhead_permille;
     let packet_cost = measured.unwrap_or(1150);
     // Until a stable sample, keep the aggregate reservation. After that,
@@ -574,6 +581,7 @@ fn payload_budget(s: &State, single_screen: bool) -> pb::TransportEstimate {
     pb::TransportEstimate {
         video_kbps: (video_wire_kbps * 1000 / average_cost).max(100),
         video_peak_kbps: (video_wire_kbps * 1000 / packet_cost).max(100),
+        video_full_rate_kbps: (s.ceiling.saturating_sub(192) * 1000 / average_cost).max(100),
     }
 }
 
@@ -711,6 +719,7 @@ mod tests {
             pb::TransportEstimate {
                 video_kbps: 6006,
                 video_peak_kbps: 0,
+                video_full_rate_kbps: 6006,
             }
         );
         state.video_wire_cost.has_unaccounted_video = true;

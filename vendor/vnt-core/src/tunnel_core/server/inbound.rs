@@ -1,7 +1,9 @@
 use crate::application_io::inbound::ApplicationInbound;
 use crate::context::config::{allow_punch, punch_model_for};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
-use crate::context::{NetworkAddr, NetworkRoute, PeerInfoMap, ServerInfoCollection};
+use crate::context::{
+    ApplicationRoute, NetworkAddr, NetworkRoute, PeerInfoMap, ServerInfoCollection,
+};
 use crate::crypto::PacketCrypto;
 use crate::protocol::client_message::PunchInfo;
 use crate::protocol::control_message::{
@@ -275,7 +277,7 @@ impl ServerTurnInboundHandler {
         if msg_type == MsgType::Application {
             return self
                 .application_inbound
-                .inbound(&network_addr, msg_type, src, net_packet)
+                .inbound(&network_addr, ApplicationRoute::Relay, src, net_packet)
                 .await;
         }
 

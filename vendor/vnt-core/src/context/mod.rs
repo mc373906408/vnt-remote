@@ -1,8 +1,10 @@
 use crate::context::config::{Config, punch_model_for};
 use crate::context::nat::{MyNatInfo, PunchBackoff};
 use crate::protocol::client_message::PunchInfo;
+#[cfg(test)]
+use crate::protocol::control_message::ClientType;
 use crate::protocol::control_message::{
-    ClientSimpleInfo, ClientSimpleInfoList, ClientType, SubscriptionConfigEnvelope,
+    ClientSimpleInfo, ClientSimpleInfoList, SubscriptionConfigEnvelope,
 };
 use crate::tunnel_core::p2p::node_info::NodeInfoMap;
 use crate::tunnel_core::p2p::route_table::RouteTable;
@@ -17,6 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 #[derive(Default)]
 struct PingStats {
     sent: u64,
@@ -27,6 +30,22 @@ struct PingStats {
 struct TrafficCounter {
     tx_bytes: u64,
     rx_bytes: u64,
+    tx_route: Option<(ApplicationRoute, Instant)>,
+    rx_route: Option<(ApplicationRoute, Instant)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApplicationRoute {
+    P2p,
+    Relay,
+}
+
+/// The two directions can switch independently while a tunnel is being punched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ApplicationPath {
+    pub upload: Option<ApplicationRoute>,
+    pub download: Option<ApplicationRoute>,
 }
 
 #[derive(Clone, Default)]
@@ -57,13 +76,37 @@ impl TrafficStats {
     }
 
     pub fn record_tx(&self, ip: Ipv4Addr, bytes: u64) {
-        let counter = self.get_or_create(ip);
-        counter.lock().tx_bytes += bytes;
+        self.record_tx_via(ip, bytes, None);
     }
 
     pub fn record_rx(&self, ip: Ipv4Addr, bytes: u64) {
+        self.record_rx_via(ip, bytes, None);
+    }
+
+    pub(crate) fn record_tx_via(&self, ip: Ipv4Addr, bytes: u64, route: Option<ApplicationRoute>) {
         let counter = self.get_or_create(ip);
-        counter.lock().rx_bytes += bytes;
+        let mut counter = counter.lock();
+        counter.tx_bytes += bytes;
+        counter.tx_route = route.map(|route| (route, Instant::now()));
+    }
+
+    pub(crate) fn record_rx_via(&self, ip: Ipv4Addr, bytes: u64, route: Option<ApplicationRoute>) {
+        let counter = self.get_or_create(ip);
+        let mut counter = counter.lock();
+        counter.rx_bytes += bytes;
+        counter.rx_route = route.map(|route| (route, Instant::now()));
+    }
+
+    pub(crate) fn application_path(&self, ip: &Ipv4Addr) -> Option<ApplicationPath> {
+        let counter = self.inner.read().get(ip)?.clone();
+        let counter = counter.lock();
+        let now = Instant::now();
+        let fresh =
+            |(route, at)| (now.duration_since(at) <= Duration::from_secs(3)).then_some(route);
+        Some(ApplicationPath {
+            upload: counter.tx_route.and_then(fresh),
+            download: counter.rx_route.and_then(fresh),
+        })
     }
 
     pub fn get_traffic_info(&self, ip: &Ipv4Addr) -> Option<TrafficInfo> {
@@ -468,16 +511,6 @@ impl ServerInfoCollection {
         servers.sort_unstable_by_key(|(id, rtt)| (*rtt, *id));
         servers.into_iter().map(|(id, _)| id).collect()
     }
-    pub fn client_online_ips(&self) -> Vec<Ipv4Addr> {
-        self.client_simple_list
-            .read()
-            .iter()
-            .filter(|v| {
-                v.online && matches!(v.client_type, ClientType::Vnt | ClientType::RemoteDesktop)
-            })
-            .map(|c| c.ip)
-            .collect()
-    }
     pub fn client_ips(&self) -> Vec<ClientSimpleInfo> {
         self.client_simple_list.read().clone()
     }
@@ -819,8 +852,6 @@ mod client_status_tests {
 
         assert_eq!(servers.client_type(&ikev2), Some(ClientType::Ikev2));
         assert_eq!(servers.client_type(&wireguard), Some(ClientType::Wireguard));
-        assert!(!servers.client_online_ips().contains(&ikev2));
-        assert!(!servers.client_online_ips().contains(&wireguard));
     }
 
     #[test]
