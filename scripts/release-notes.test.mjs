@@ -138,6 +138,23 @@ describe('release download table', () => {
   });
 });
 
+describe('iOS release packages', () => {
+  it('labels device packages as requiring signing and keeps simulators separate', () => {
+    const names = [
+      'vnt-remote-0.1.0-ios-arm64-unsigned.ipa',
+      'vnt-remote-0.1.0-ios-simulator-arm64.zip',
+    ];
+    const body = appendDownloadTable(
+      { ...desktop, assets: [...desktop.assets, ...names.map((name) => ({ name }))] },
+      null,
+      source,
+    );
+    expect(body).toContain('| iOS / iPadOS 17+ | arm64 | 未签名 IPA（需自行签名） |');
+    expect(body).toContain('| iOS 模拟器 | Apple Silicon (arm64) | 模拟器应用 ZIP |');
+    for (const name of names) expect(body).toContain(desktopBase + name);
+  });
+});
+
 describe('Android release lookup', () => {
   beforeEach(() => {
     vi.mocked(execFileSync).mockReset();

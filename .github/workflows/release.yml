@@ -181,8 +181,17 @@ jobs:
           gh release upload "$RELEASE_TAG" target/release/bundle/deb/*-linux-x64.deb \
             target/release/bundle/sdk/*-linux-x64-sdk.tar.gz --repo "$RELEASE_REPOSITORY" --clobber
 
+  ios:
+    needs: prepare
+    uses: ./.github/workflows/ios.yml
+    with:
+      source_ref: ${{ inputs.tag || github.ref }}
+      release_tag: ${{ inputs.tag || github.ref_name }}
+      publish: true
+    secrets: inherit
+
   release-notes:
-    needs: [windows, macos, linux]
+    needs: [windows, macos, linux, ios]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}

@@ -1,6 +1,6 @@
 # Release
 
-公开发布仓库和默认目标为 `vnt-dev/vnt-remote`。PR 运行 Checks。推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包、macOS arm64 DMG、Ubuntu 24.04 x64 DEB 和三端 C SDK。
+公开发布仓库和默认目标为 `vnt-dev/vnt-remote`。PR 运行 Checks，iOS 相关变更还运行 iOS packages。推送 `v*` 标签或手动运行 Release 会构建 Windows x64 Inno Setup 安装包、macOS arm64 DMG、Ubuntu 24.04 x64 DEB、三端 C SDK，以及 iOS 未签名设备 IPA 和 Apple Silicon 模拟器 ZIP。iOS 安装与签名要求见 [iOS 客户端](../mobile/ios/README.md)。
 
 ## 发布配置
 
@@ -17,7 +17,7 @@
 1. 将 `package.json` 和 `Cargo.toml` 的 workspace 版本设置为同一个值，并同步 npm 与 Cargo 锁文件中的本项目版本。
 2. 提交后创建并推送相同版本标签。手动运行 Release 时填写源码仓库中已有的版本标签。直接在源码仓库发布时，创建草稿前会用 `--verify-tag` 检查远端标签。
 3. 工作流验证版本后创建 Draft Release。SemVer 预发布版本会设置 prerelease 和 `latest=false`。Windows 作业上传 `*-windows-x64-setup.exe` 及其签名，macOS 作业上传 `*-macos-arm64.dmg` 和签名的 `*.app.tar.gz` 更新载荷。
-4. 三个平台上传成功后，工作流从 Windows 安装程序和 macOS `.app.tar.gz` 的签名生成 `latest.json`，再在 Release notes 末尾写入安装包与 SDK 的系统版本、架构、类型和下载链接。安卓同标签 Release 已发布并包含目标 APK 时也会加入链接。重跑会替换已有下载表格，并保留表格之外的说明。
+4. 桌面和 iOS 附件上传成功后，工作流从 Windows 安装程序和 macOS `.app.tar.gz` 的签名生成 `latest.json`，再在 Release notes 末尾写入安装包、SDK 和 iOS 附件的系统版本、架构、类型和下载链接。iOS 设备 IPA 明确标记为需要自行签名。安卓同标签 Release 已发布并包含目标 APK 时也会加入链接。重跑会替换已有下载表格，并保留表格之外的说明。
 5. 检查产物和说明后，在 GitHub 发布草稿。稳定版成为最新发布版本，预发布版本不会取代稳定版本。
 
 ## 本地构建
