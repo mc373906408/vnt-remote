@@ -730,6 +730,7 @@ impl BrowserBudget {
         Msg::TransportEstimate(pb::TransportEstimate {
             video_kbps: self.kbps,
             video_peak_kbps: self.kbps,
+            video_full_rate_kbps: self.limit,
         })
     }
 }

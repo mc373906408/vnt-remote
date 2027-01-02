@@ -41,6 +41,9 @@ message VideoDependencies {
   // The primary canvas/reference frame for a region update. Zero means no
   // base is required (independent full picture).
   uint64 base_frame_id = 9;
+  // Apply this region to the reference canvas immediately. Another batch of
+  // settled pixels follows, so defer presenting the intermediate canvas.
+  bool refinement_continues = 10;
 }
 
 // Monotonic microseconds in the capture host's clock domain. These are stage
@@ -90,6 +93,8 @@ message TransportEstimate {
   uint32 video_kbps = 1;
   // Zero preserves the behavior of estimates from older local workers.
   uint32 video_peak_kbps = 2;
+  // Normal per-screen payload share at the negotiated frame rate, before congestion.
+  uint32 video_full_rate_kbps = 3;
 }
 
 // 服务端可用的编码能力（运行时探测：MF 硬件编码器 / 软件编码器）

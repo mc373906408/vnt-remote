@@ -156,6 +156,7 @@ impl FrameTracker {
         if references.len() > vnt_proto::recovery::MAX_REFERENCES {
             return VideoDependencies {
                 region: false,
+                refinement_continues: false,
                 base_frame_id: 0,
                 cursor_embedded: false,
                 timing: None,
@@ -168,6 +169,7 @@ impl FrameTracker {
         }
         VideoDependencies {
             region: false,
+            refinement_continues: false,
             base_frame_id: references.first().copied().unwrap_or(0),
             cursor_embedded: false,
             timing: None,

@@ -110,6 +110,7 @@ pub struct FrameTrace {
     pub epoch: u64,
     pub frame_id: u64,
     pub region_base: Option<u64>,
+    pub refinement_continues: bool,
     pub cursor_embedded: bool,
     pub host: Option<pb::FrameTiming>,
     pub first_received_us: u64,

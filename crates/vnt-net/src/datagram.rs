@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use vnt_core::context::{ApplicationPath, ApplicationRoute};
 
 pub enum Datagram {
     Udp(tokio::net::UdpSocket),
@@ -28,6 +29,7 @@ pub enum Datagram {
         writer: Box<Mutex<FramedWrite<tokio::net::tcp::OwnedWriteHalf, LengthDelimitedCodec>>>,
         local: SocketAddr,
         peer: SocketAddr,
+        path: std::sync::RwLock<Option<ApplicationPath>>,
     },
 }
 pub struct OverlayDatagrams {
@@ -44,6 +46,38 @@ const OVERLAY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const OVERLAY_KEEPALIVE_MAGIC: [u8; 4] = *b"VNTK";
 const OVERLAY_KEEPALIVE_PING: u8 = 1;
 const OVERLAY_KEEPALIVE_PONG: u8 = 2;
+
+// Only the installed local service writes this record. It is shorter than a
+// transport header and never enters application datagrams or byte accounting.
+fn proxy_path(path: ApplicationPath) -> Bytes {
+    let tag = |route| match route {
+        Some(ApplicationRoute::P2p) => 1,
+        Some(ApplicationRoute::Relay) => 2,
+        None => 0,
+    };
+    Bytes::copy_from_slice(&[b'V', b'N', b'T', b'R', tag(path.upload), tag(path.download)])
+}
+
+fn decode_proxy_path(data: &[u8]) -> Option<ApplicationPath> {
+    let [b'V', b'N', b'T', b'R', upload, download] = data else {
+        return None;
+    };
+    let route = |tag| match tag {
+        1 => Some(ApplicationRoute::P2p),
+        2 => Some(ApplicationRoute::Relay),
+        _ => None,
+    };
+    Some(ApplicationPath {
+        upload: route(*upload),
+        download: route(*download),
+    })
+}
+
+fn proxy_codec() -> LengthDelimitedCodec {
+    LengthDelimitedCodec::builder()
+        .max_frame_length(65536)
+        .new_codec()
+}
 
 fn overlay_keepalive(kind: u8) -> Bytes {
     let mut packet = Vec::with_capacity(17);
@@ -210,6 +244,20 @@ impl OverlayDatagrams {
 }
 
 impl Datagram {
+    /// Use this session's VNT instance and peer, including after a live route switch.
+    pub fn application_path(&self) -> Option<ApplicationPath> {
+        match self {
+            Self::Peer { hub, peer, .. } => {
+                let IpAddr::V4(id) = peer.ip().to_canonical() else {
+                    return None;
+                };
+                hub.routes.as_ref()?.application_path(&id)
+            }
+            Self::Proxy { path, .. } => *path.read().unwrap(),
+            _ => None,
+        }
+    }
+
     /// Sample the physical path at handshake. An overlay address is an encoded
     /// connection ID, even when it happens to look like a private IPv4 address.
     pub fn is_lan(&self, peer: SocketAddr) -> bool {
@@ -251,16 +299,50 @@ impl Datagram {
     }
     pub fn proxy(stream: tokio::net::TcpStream, local: SocketAddr, peer: SocketAddr) -> Self {
         let (read, write) = stream.into_split();
-        let codec = || {
-            LengthDelimitedCodec::builder()
-                .max_frame_length(65536)
-                .new_codec()
-        };
         Self::Proxy {
-            reader: Mutex::new(FramedRead::new(read, codec())),
-            writer: Box::new(Mutex::new(FramedWrite::new(write, codec()))),
+            reader: Mutex::new(FramedRead::new(read, proxy_codec())),
+            writer: Box::new(Mutex::new(FramedWrite::new(write, proxy_codec()))),
             local,
             peer,
+            path: Default::default(),
+        }
+    }
+
+    /// Forward the authenticated service connection to the same peer used for
+    /// route sampling. Do not resolve the device a second time after opening it.
+    pub async fn forward_proxy(&self, stream: tokio::net::TcpStream) -> io::Result<()> {
+        let Self::Peer { peer, .. } = self else {
+            return Err(io::Error::other("VNT peer required"));
+        };
+        let (read, write) = stream.into_split();
+        let mut reader = FramedRead::new(read, proxy_codec());
+        let mut writer = FramedWrite::new(write, proxy_codec());
+        let mut updates = tokio::time::interval(Duration::from_millis(500));
+        updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last = self.application_path().unwrap_or_default();
+        writer.send(proxy_path(last)).await?;
+        let mut buf = vec![0; 65536];
+        loop {
+            tokio::select! {
+                data = reader.next() => {
+                    let Some(data) = data else { return Ok(()) };
+                    self.send_to(&data?, *peer).await?;
+                }
+                packet = self.recv_from(&mut buf) => {
+                    let (len, _) = packet?;
+                    // Never let a peer inject a service-only route update.
+                    if decode_proxy_path(&buf[..len]).is_none() {
+                        writer.send(Bytes::copy_from_slice(&buf[..len])).await?;
+                    }
+                }
+                _ = updates.tick() => {
+                    let path = self.application_path().unwrap_or_default();
+                    if last != path {
+                        writer.send(proxy_path(path)).await?;
+                        last = path;
+                    }
+                }
+            }
         }
     }
     pub fn overlay_peer(hub: Arc<OverlayDatagrams>, peer: SocketAddr) -> Self {
@@ -365,13 +447,21 @@ impl Datagram {
                 buffer[..packet.len()].copy_from_slice(&packet);
                 Ok((packet.len(), *peer))
             }
-            Self::Proxy { reader, peer, .. } => {
-                let packet = reader
-                    .lock()
-                    .await
-                    .next()
-                    .await
-                    .ok_or_else(|| io::Error::other("local media closed"))??;
+            Self::Proxy {
+                reader, peer, path, ..
+            } => {
+                let mut reader = reader.lock().await;
+                let packet = loop {
+                    let packet = reader
+                        .next()
+                        .await
+                        .ok_or_else(|| io::Error::other("local media closed"))??;
+                    if let Some(update) = decode_proxy_path(&packet) {
+                        *path.write().unwrap() = Some(update);
+                        continue;
+                    }
+                    break packet;
+                };
                 if packet.len() > buffer.len() {
                     return Err(io::Error::other("media buffer too small"));
                 }

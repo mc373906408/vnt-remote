@@ -1,6 +1,6 @@
 use crate::context::config::{PunchRule, allow_punch, punch_model_for};
 use crate::context::nat::PunchBackoff;
-use crate::context::{ServerInfoCollection, SharedNetworkAddr};
+use crate::context::{AppState, SharedNetworkAddr};
 use crate::crypto::PacketCrypto;
 use crate::protocol::client_message::{
     NETWORK_CODE_HASH_LEN, NodeIdentityTemplate, PunchInfo, network_code_hash,
@@ -9,13 +9,14 @@ use crate::protocol::ip_packet_protocol::{HEAD_LENGTH, MsgType, NetPacket};
 use crate::protocol::transmission::TransmissionBytes;
 use crate::runtime_config::RuntimePolicyStore;
 use crate::tunnel_core::outbound::BasicOutbound;
-use crate::tunnel_core::p2p::node_info::NodeInfoMap;
-use crate::tunnel_core::p2p::route_table::RouteTable;
-use crate::tunnel_core::server::outbound::ServerOutbound;
+use crate::tunnel_core::p2p::transport::nat_test::{
+    my_nat_info, query_tcp_public_addr_loop, query_udp_public_addr_loop,
+};
 use anyhow::bail;
-use log::error;
-use rand::seq::SliceRandom;
+use rustp2p_core::nat::NatType;
 use rustp2p_core::punch::{PunchModel, PunchPolicy, PunchPolicySet, Puncher};
+use rustp2p_core::socket::LocalInterface;
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,93 +33,176 @@ const PUNCH_POLICIES: [PunchPolicy; 4] = [
 #[derive(Clone)]
 struct PunchLimiter {
     semaphore: Arc<Semaphore>,
+    peers: Arc<parking_lot::Mutex<HashSet<Ipv4Addr>>>,
+}
+
+struct PunchPermit {
+    _permit: OwnedSemaphorePermit,
+    peer: Ipv4Addr,
+    peers: Arc<parking_lot::Mutex<HashSet<Ipv4Addr>>>,
+}
+
+impl Drop for PunchPermit {
+    fn drop(&mut self) {
+        self.peers.lock().remove(&self.peer);
+    }
 }
 
 impl Default for PunchLimiter {
     fn default() -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PUNCHES)),
+            peers: Default::default(),
         }
     }
 }
 
 impl PunchLimiter {
-    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
-        self.semaphore.clone().try_acquire_owned().ok()
+    fn try_acquire(&self, peer: Ipv4Addr) -> Option<PunchPermit> {
+        let permit = self.semaphore.clone().try_acquire_owned().ok()?;
+        if !self.peers.lock().insert(peer) {
+            return None;
+        }
+        Some(PunchPermit {
+            _permit: permit,
+            peer,
+            peers: self.peers.clone(),
+        })
     }
 }
 
-pub struct PunchTaskContext {
-    pub network: SharedNetworkAddr,
-    pub server_info: ServerInfoCollection,
-    pub punch_backoff: PunchBackoff,
-    pub punch_info_getter: PunchInfoGetter,
-    pub policy: RuntimePolicyStore,
-    pub node_info_map: NodeInfoMap,
-}
-
 pub type PunchInfoGetter = std::sync::Arc<dyn Fn(Ipv4Addr) -> Option<PunchInfo> + Send + Sync>;
+
+struct AssistantCleanup(Puncher);
+
+impl Drop for AssistantCleanup {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.apply_nat_model(NatType::Cone) {
+            log::debug!("release idle punch sockets: {error}");
+        }
+    }
+}
 
 fn is_other_peer(src_ip: Ipv4Addr, dest_ip: Ipv4Addr) -> bool {
     dest_ip != src_ip
 }
 
 pub async fn punch_task(
-    tunnel_to_server: ServerOutbound,
-    route_table: RouteTable,
-    ctx: PunchTaskContext,
+    state: AppState,
+    outbound: BasicOutbound,
+    sockets: Puncher,
+    interface: Option<LocalInterface>,
+    policy: RuntimePolicyStore,
 ) -> anyhow::Result<()> {
+    let _cleanup = AssistantCleanup(sockets.clone());
+    let mut sessions = state.punch_backoff.subscribe();
+    let mut policy_changes = policy.subscribe_punch();
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let Some(src_ip) = ctx.network.ip() else {
-            continue;
-        };
-        if !ctx.server_info.is_any_server_connected(None) {
-            continue;
-        }
-        let mut list = ctx.server_info.client_online_ips();
-        list.retain(|dest_ip| {
-            is_other_peer(src_ip, *dest_ip)
-                && allow_punch(&ctx.policy.load().turn, dest_ip)
-                && ctx.punch_backoff.should_punch(*dest_ip)
-        });
-        let mut list = list
-            .into_iter()
-            .filter_map(|dest_ip| {
-                let mut punch_info = (ctx.punch_info_getter)(dest_ip)?;
-                let missing = route_table.missing_punch_policies(&dest_ip, &punch_info.punch_model);
-                if !has_any_punch_policy(&missing) {
-                    return None;
+        let active = active_peers(&mut sessions, &policy);
+        if !active.is_empty() && state.network.ip().is_some() {
+            // These are owned futures: dropping this scope closes STUN TCP
+            // connections and cancels probes before assistant sockets release.
+            {
+                let local_tcp_port = state
+                    .p2p_listen_addrs()
+                    .into_iter()
+                    .find(|addr| addr.protocol == "TCP" && addr.addr.is_ipv4())
+                    .map_or(0, |addr| addr.addr.port());
+                let probes = async {
+                    tokio::join!(
+                        my_nat_info(state.clone(), sockets.clone(), policy.clone()),
+                        query_udp_public_addr_loop(state.clone(), sockets.clone(), policy.clone()),
+                        query_tcp_public_addr_loop(
+                            state.clone(),
+                            local_tcp_port,
+                            interface.clone(),
+                            policy.clone(),
+                        ),
+                    );
+                };
+                tokio::pin!(probes);
+                loop {
+                    let active = active_peers(&mut sessions, &policy);
+                    if active.is_empty() || state.network.ip().is_none() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = &mut probes => break,
+                        _ = async {
+                            if let Err(error) = negotiate_active(&state, &outbound, &policy, active).await {
+                                log::debug!("active peer negotiation failed: {error}");
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        } => {},
+                        changed = sessions.changed() => if changed.is_err() { return Ok(()); },
+                        changed = policy_changes.changed() => if changed.is_err() { return Ok(()); },
+                    }
                 }
-                punch_info.punch_model = missing;
-                Some((dest_ip, punch_info))
-            })
-            .collect::<Vec<_>>();
-        list.shuffle(&mut rand::rng());
-        list.truncate(5);
-        for (dest_ip, punch_info) in list {
-            // should_punch() 只用于候选过滤；最终必须原子占用，
-            // 防止并发调度或重复报文同时启动同一目标。
-            if !ctx.punch_backoff.try_begin(dest_ip) {
-                continue;
             }
-            log::info!("punching {dest_ip}");
-
-            let data = punch_info.encode();
-            let mut net_packet = NetPacket::new(TransmissionBytes::zeroed_size(
-                HEAD_LENGTH + data.len(),
-                tunnel_to_server.encrypt_reserve(),
-            ))?;
-            net_packet.set_msg_type(MsgType::PunchStart1);
-            net_packet.set_ttl(2);
-            net_packet.set_src_id(src_ip.into());
-            net_packet.set_dest_id(dest_ip.into());
-            net_packet.set_payload(data.as_ref())?;
-            if let Err(e) = tunnel_to_server.send(dest_ip, net_packet).await {
-                error!("punch send error {:?}", e);
+            sockets.apply_nat_model(NatType::Cone)?;
+        } else {
+            tokio::select! {
+                changed = sessions.changed() => if changed.is_err() { return Ok(()); },
+                changed = policy_changes.changed() => if changed.is_err() { return Ok(()); },
+                _ = tokio::time::sleep(Duration::from_secs(1)), if !active.is_empty() => {},
             }
         }
     }
+}
+
+fn active_peers(
+    sessions: &mut tokio::sync::watch::Receiver<crate::context::nat::PeerSessions>,
+    policy: &RuntimePolicyStore,
+) -> Vec<Ipv4Addr> {
+    let policy = policy.load();
+    sessions
+        .borrow_and_update()
+        .peers
+        .keys()
+        .copied()
+        .filter(|peer| !policy.no_punch && allow_punch(&policy.turn, peer))
+        .collect()
+}
+
+async fn negotiate_active(
+    state: &AppState,
+    outbound: &BasicOutbound,
+    policy: &RuntimePolicyStore,
+    peers: Vec<Ipv4Addr>,
+) -> anyhow::Result<()> {
+    let Some(net) = state.network.get() else {
+        return Ok(());
+    };
+    for peer in peers {
+        if !is_other_peer(net.ip, peer) || !state.punch_backoff.is_active(peer) {
+            continue;
+        }
+        let Some(mut info) = state.get_punch_info(peer) else {
+            continue;
+        };
+        info.punch_model = punch_model_for(&policy.load().punch_model, &peer);
+        let missing = state
+            .route_table
+            .missing_punch_policies(&peer, &info.punch_model);
+        if !has_any_punch_policy(&missing) || !state.punch_backoff.try_begin(peer) {
+            continue;
+        }
+        info.punch_model = missing;
+        let payload = info.encode();
+        let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
+            HEAD_LENGTH + payload.len(),
+            outbound.encrypt_reserve(),
+        ))?;
+        packet.set_msg_type(MsgType::PunchStart1);
+        packet.set_ttl(15);
+        packet.set_src_id(net.ip.into());
+        packet.set_dest_id(peer.into());
+        packet.set_payload(&payload)?;
+        if let Err(error) = outbound.send_encrypted_packet(net, peer, packet).await {
+            log::debug!("punch negotiation failed for {peer}: {error}");
+        }
+    }
+    Ok(())
 }
 #[derive(Clone)]
 pub struct NatPuncher {
@@ -158,7 +242,7 @@ impl NatPuncher {
         let Some(puncher) = self.puncher.clone() else {
             return Ok(None);
         };
-        if self.policy.load().no_punch {
+        if self.policy.load().no_punch || !self.punch_backoff.is_active(dest_ip) {
             return Ok(None);
         }
         let Some((punch_model, effective_policies)) =
@@ -167,12 +251,12 @@ impl NatPuncher {
             log::debug!("skip punch to {dest_ip}: punch model intersection is empty");
             return Ok(None);
         };
-        let Some(permit) = self.limiter.try_acquire() else {
+        let Some(permit) = self.limiter.try_acquire(dest_ip) else {
             log::debug!("skip punch to {dest_ip}: concurrent punch limit reached");
             return Ok(None);
         };
         if !self.punch_backoff.try_begin_punch(dest_ip) {
-            log::debug!("skip punch to {dest_ip}: punched within the last 5 seconds");
+            log::debug!("skip punch to {dest_ip}: punched within the last second");
             return Ok(None);
         }
         self.spawn_punch(
@@ -197,19 +281,19 @@ impl NatPuncher {
         let Some(puncher) = self.puncher.clone() else {
             return Ok(());
         };
-        if self.policy.load().no_punch {
+        if self.policy.load().no_punch || !self.punch_backoff.is_active(dest_ip) {
             return Ok(());
         }
         let Some((punch_model, _)) = self.effective_punch_model(dest_ip, &punch_info) else {
             log::debug!("skip punch to {dest_ip}: punch model intersection is empty");
             return Ok(());
         };
-        let Some(permit) = self.limiter.try_acquire() else {
+        let Some(permit) = self.limiter.try_acquire(dest_ip) else {
             log::debug!("skip punch to {dest_ip}: concurrent punch limit reached");
             return Ok(());
         };
         if !self.punch_backoff.try_begin_punch(dest_ip) {
-            log::debug!("skip punch to {dest_ip}: punched within the last 5 seconds");
+            log::debug!("skip punch to {dest_ip}: punched within the last second");
             return Ok(());
         }
         self.spawn_punch(puncher, dest_ip, punch_info, punch_model, time, permit)
@@ -229,30 +313,45 @@ impl NatPuncher {
         punch_info: PunchInfo,
         punch_model: PunchModel,
         time: Option<Duration>,
-        permit: OwnedSemaphorePermit,
+        permit: PunchPermit,
     ) -> anyhow::Result<()> {
         let Some(src_ip) = self.network.ip() else {
             bail!("not ip");
         };
         let packet_crypto = self.packet_crypto.clone();
         let network_code_hash = self.network_code_hash;
+        let backoff = self.punch_backoff.clone();
+        let Some(session_id) = backoff.session_id(dest_ip) else {
+            return Ok(());
+        };
+        let mut sessions = backoff.subscribe();
+        let policy = self.policy.clone();
+        let punch_rules = policy.load().punch_model.clone();
+        let mut policy_changes = policy.subscribe_punch();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(time) = time {
-                tokio::time::sleep(time).await;
-            }
-            if let Err(e) = punch_now(
-                puncher,
-                src_ip,
-                dest_ip,
-                punch_info,
-                punch_model,
-                packet_crypto,
-                network_code_hash,
-            )
-            .await
-            {
-                log::warn!("punch send error {:?}", e);
+            tokio::select! {
+                result = async {
+                    if let Some(time) = time { tokio::time::sleep(time).await; }
+                    punch_now(puncher, src_ip, dest_ip, punch_info, punch_model,
+                        packet_crypto, network_code_hash).await
+                } => {
+                    if let Err(error) = result { log::warn!("punch send error {error:?}"); }
+                },
+                _ = async {
+                    loop {
+                        if backoff.session_id(dest_ip) != Some(session_id)
+                            || policy.load().no_punch
+                            || policy.load().punch_model != punch_rules
+                            || !allow_punch(&policy.load().turn, &dest_ip) {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = sessions.changed() => if changed.is_err() { break; },
+                            changed = policy_changes.changed() => if changed.is_err() { break; },
+                        }
+                    }
+                } => {},
             }
         });
         Ok(())
@@ -295,60 +394,6 @@ fn build_punch_request(
     Ok(packet)
 }
 
-/// Starts NAT negotiation with identities learned from Gossip. The control
-/// packet follows the normal multi-hop route, so a server is not required.
-pub async fn gossip_punch_task(
-    outbound: BasicOutbound,
-    route_table: RouteTable,
-    ctx: PunchTaskContext,
-) -> anyhow::Result<()> {
-    loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let Some(src_ip) = ctx.network.ip() else {
-            continue;
-        };
-        let Some(net) = ctx.network.get() else {
-            continue;
-        };
-        let mut candidates = ctx.node_info_map.list();
-        candidates.shuffle(&mut rand::rng());
-        candidates.truncate(5);
-        for node in candidates {
-            let dest_ip = node.ip;
-            if !is_other_peer(src_ip, dest_ip)
-                || !allow_punch(&ctx.policy.load().turn, &dest_ip)
-                || !ctx.punch_backoff.should_punch(dest_ip)
-            {
-                continue;
-            }
-            let Some(mut self_info) = (ctx.punch_info_getter)(dest_ip) else {
-                continue;
-            };
-            let missing = route_table.missing_punch_policies(&dest_ip, &self_info.punch_model);
-            if !has_any_punch_policy(&missing) {
-                continue;
-            }
-            if !ctx.punch_backoff.try_begin(dest_ip) {
-                continue;
-            }
-            self_info.punch_model = missing;
-            let payload = self_info.encode();
-            let mut packet = NetPacket::new(TransmissionBytes::zeroed_size(
-                HEAD_LENGTH + payload.len(),
-                outbound.encrypt_reserve(),
-            ))?;
-            packet.set_msg_type(MsgType::PunchStart1);
-            packet.set_ttl(15);
-            packet.set_src_id(src_ip.into());
-            packet.set_dest_id(dest_ip.into());
-            packet.set_payload(&payload)?;
-            if let Err(error) = outbound.send_encrypted_packet(net, dest_ip, packet).await {
-                log::debug!("gossip punch negotiation failed for {dest_ip}: {error}");
-            }
-        }
-    }
-}
-
 fn effective_punch_model(
     rules: &[PunchRule],
     dest_ip: Ipv4Addr,
@@ -381,6 +426,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_candidates_require_a_live_stream_and_enabled_policy() {
+        use crate::context::config::Config;
+        use crate::runtime_config::RuntimePolicy;
+        let backoff = PunchBackoff::default();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let mut sessions = backoff.subscribe();
+        let mut config = Config::default();
+        let policy = RuntimePolicyStore::new(RuntimePolicy::from_config(&config));
+        assert!(active_peers(&mut sessions, &policy).is_empty());
+        let stream = backoff.session(peer);
+        assert_eq!(active_peers(&mut sessions, &policy), vec![peer]);
+        config.no_punch = true;
+        policy.store(RuntimePolicy::from_config(&config));
+        assert!(active_peers(&mut sessions, &policy).is_empty());
+        config.no_punch = false;
+        policy.store(RuntimePolicy::from_config(&config));
+        assert_eq!(active_peers(&mut sessions, &policy), vec![peer]);
+        drop(stream);
+        assert!(active_peers(&mut sessions, &policy).is_empty());
+    }
+
+    #[test]
     fn both_ip_directions_are_candidates_but_self_is_not() {
         let src = Ipv4Addr::new(10, 26, 0, 2);
 
@@ -411,20 +478,34 @@ mod tests {
         let clone = limiter.clone();
         let mut permits = Vec::new();
 
-        for _ in 0..MAX_CONCURRENT_PUNCHES {
-            permits.push(limiter.try_acquire().expect("前四个任务应获得许可"));
+        for index in 0..MAX_CONCURRENT_PUNCHES {
+            permits.push(
+                limiter
+                    .try_acquire(Ipv4Addr::new(10, 26, 0, index as u8 + 1))
+                    .expect("前四个目标应获得许可"),
+            );
         }
         assert!(
-            clone.try_acquire().is_none(),
+            clone.try_acquire(Ipv4Addr::new(10, 26, 0, 5)).is_none(),
             "克隆必须共享同一个全局并发上限"
         );
 
         permits.pop();
 
         assert!(
-            clone.try_acquire().is_some(),
+            clone.try_acquire(Ipv4Addr::new(10, 26, 0, 5)).is_some(),
             "任务结束释放许可后应能立即开始下一轮"
         );
+    }
+
+    #[test]
+    fn punch_rounds_for_one_peer_never_overlap_and_cancel_releases_it() {
+        let limiter = PunchLimiter::default();
+        let peer = Ipv4Addr::new(10, 26, 0, 2);
+        let permit = limiter.try_acquire(peer).unwrap();
+        assert!(limiter.clone().try_acquire(peer).is_none());
+        drop(permit);
+        assert!(limiter.try_acquire(peer).is_some());
     }
 
     #[test]

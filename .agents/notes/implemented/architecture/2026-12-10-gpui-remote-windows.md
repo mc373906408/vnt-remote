@@ -8,6 +8,8 @@ Windows 远控窗口曾把视频交换链与 WebView2 控件放入同一个窗�
 
 ## Decision
 
+顶栏将[实时传输路径](../feature/2026-12-22-agent-encoder-telemetry.md)放在可裁剪的视频统计前，详情和性能导出共用同一份流量样本。路径变化会触发重绘，静止桌面也能看到中继切换为 P2P。
+
 共用 D3D11 设备时，区域合成和预览采用[离屏状态隔离](../bug-fix/2026-12-28-viewer-state-and-reconnect.md)。
 
 `desktop/src/gpui_viewer.rs` 持有各桌面平台共用的会话窗口、输入路由与控件。Windows 将媒体和控件绘制到 GPUI 的单个不透明 HWND flip-model 后缓冲，按[桌面视频策略](2026-12-23-uulan-region-video.md)在新画面可用时提交。macOS 在现有 AppKit 主线程启动嵌入式 GPUI，在同一 Metal drawable 内先绘制视频，再加载该颜色附件绘制控件。Metal 解码复制与各观看窗口共用命令队列，解码表面随命令缓冲保留至 GPU 完成。

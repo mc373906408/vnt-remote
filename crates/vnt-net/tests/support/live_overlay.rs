@@ -42,6 +42,7 @@ enum Hop {
 
 pub struct Topology {
     node: RuntimeChangeManager,
+    _discovery: Option<vnt_core::application::PeerSession>,
     relay: Option<RuntimeChangeManager>,
     pub peer: Peer,
     pub incoming: mpsc::Receiver<(SessionChannel, SocketAddr)>,
@@ -178,8 +179,11 @@ impl Topology {
             cancel,
             dialing: Default::default(),
         };
+        // The discovery diagnostic waits for a route before opening any stream.
+        let _discovery = discovery.then(|| peer.endpoint.peer_session(peer.ip));
         let topology = Self {
             node,
+            _discovery,
             relay,
             peer,
             incoming,

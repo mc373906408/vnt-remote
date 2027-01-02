@@ -5,6 +5,7 @@ use crate::application_io::{
     socket::ExtendedQuicSocket,
 };
 use crate::context::SharedNetworkAddr;
+use crate::context::nat::PunchBackoff;
 use crate::tunnel_core::outbound::HybridOutbound;
 use crate::utils::task_control::TaskGroup;
 use anyhow::Context;
@@ -17,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+pub use crate::context::nat::PeerSession;
 pub use quinn::{Connection as ApplicationConnection, RecvStream, SendStream};
 
 #[derive(Clone)]
@@ -24,6 +26,7 @@ pub struct ApplicationEndpoint {
     endpoint: Endpoint,
     inbound: QuicDataInbound,
     network: SharedNetworkAddr,
+    peers: PunchBackoff,
 }
 
 impl ApplicationEndpoint {
@@ -32,6 +35,7 @@ impl ApplicationEndpoint {
         tasks: TaskGroup,
         password: &str,
         network: SharedNetworkAddr,
+        peers: PunchBackoff,
     ) -> anyhow::Result<Self> {
         // Use a domain specific to remote application channels.
         let (cert, key) =
@@ -95,7 +99,18 @@ impl ApplicationEndpoint {
             endpoint,
             inbound,
             network,
+            peers,
         })
+    }
+
+    /// Keep direct-path discovery scoped to live streams, including redials on
+    /// an existing application connection. The relay stays usable throughout.
+    pub fn peer_session(&self, peer: Ipv4Addr) -> PeerSession {
+        self.peers.session(peer)
+    }
+
+    pub fn peer_is_active(&self, peer: Ipv4Addr) -> bool {
+        self.peers.is_active(peer)
     }
 
     pub async fn connect(&self, peer: Ipv4Addr) -> anyhow::Result<ApplicationConnection> {

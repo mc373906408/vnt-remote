@@ -6,10 +6,41 @@ use crate::{
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::sync::CancellationToken;
-use vnt_core::application::ApplicationEndpoint;
+use vnt_core::application::{ApplicationEndpoint, PeerSession};
+
+// Keep the peer active for the lifetime of the stream, including when the
+// Windows service hands it to a local proxy. The shared endpoint outlives it.
+struct SessionReader {
+    inner: quinn::RecvStream,
+    _session: PeerSession,
+}
+
+impl AsyncRead for SessionReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.inner), cx, buf)
+    }
+}
+
+fn session_stream(
+    (send, inner): (quinn::SendStream, quinn::RecvStream),
+    session: PeerSession,
+) -> BoxStream {
+    let reader = SessionReader {
+        inner,
+        _session: session,
+    };
+    Box::new(tokio::io::join(reader, send))
+}
 
 #[derive(Clone)]
 pub struct Peer {
@@ -25,6 +56,7 @@ impl Peer {
         if self.cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "VNT stopped"));
         }
+        let session = self.endpoint.peer_session(self.ip);
         let existing = self
             .datagrams
             .outbound
@@ -51,8 +83,8 @@ impl Peer {
                 .insert(self.ip.into(), connection.clone());
             connection
         };
-        let (send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
-        Ok(Box::new(tokio::io::join(recv, send)))
+        let stream = connection.open_bi().await.map_err(io::Error::other)?;
+        Ok(session_stream(stream, session))
     }
 }
 pub async fn connect(peer: Peer) -> io::Result<SessionChannel> {
@@ -70,18 +102,24 @@ pub fn listen(
         loop {
             let connection = tokio::select! { _ = cancel.cancelled() => break, result = endpoint.accept() => match result { Ok(Some(connection)) => connection, Ok(None) => break, Err(_) => continue } };
             datagrams.register(connection.clone(), cancel.clone()).await;
+            let endpoint = endpoint.clone();
             let listener = listener.clone();
             let cancel = cancel.clone();
             let accepted = accepted.clone();
             tokio::spawn(async move {
-                let peer = SocketAddr::new(connection.remote_address().ip(), 29875);
+                let std::net::IpAddr::V4(id) = connection.remote_address().ip().to_canonical()
+                else {
+                    return;
+                };
+                let peer = SocketAddr::from((id, 29875));
                 loop {
                     let stream = tokio::select! { _ = cancel.cancelled() => break, result = connection.accept_bi() => match result { Ok(stream) => stream, Err(_) => break } };
                     let listener = listener.clone();
                     let accepted = accepted.clone();
                     let cancel = cancel.clone();
+                    let stream = session_stream(stream, endpoint.peer_session(id));
                     tokio::spawn(async move {
-                        tokio::select! { _ = cancel.cancelled() => {}, result = listener.accept_stream(Box::new(tokio::io::join(stream.1, stream.0)), peer) => {
+                        tokio::select! { _ = cancel.cancelled() => {}, result = listener.accept_stream(stream, peer) => {
                             if let Ok(Some(channel)) = result { let _ = accepted.send((channel, peer)).await; }
                         } }
                     });

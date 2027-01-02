@@ -79,10 +79,6 @@ impl ServerOutbound {
             .is_any_server_connected(Some(&inner.server_id_list))
     }
 
-    pub fn encrypt_reserve(&self) -> usize {
-        self.inner.load().packet_crypto.encrypt_reserve()
-    }
-
     /// Sends a gateway control packet to one connected server. Callers use
     /// this for connection-scoped protocols such as verified subscription ACKs.
     pub async fn send_gateway_to_server(
@@ -136,45 +132,6 @@ impl ServerOutbound {
             )
             .await
             .context("connect server task failed")
-    }
-
-    pub async fn send(
-        &self,
-        dest_ip: Ipv4Addr,
-        buf: NetPacket<TransmissionBytes>,
-    ) -> anyhow::Result<()> {
-        self.send_expired(dest_ip, buf, Duration::from_secs(5))
-            .await
-    }
-    pub async fn send_expired(
-        &self,
-        dest_ip: Ipv4Addr,
-        buf: NetPacket<TransmissionBytes>,
-        expired: Duration,
-    ) -> anyhow::Result<()> {
-        let inner = self.inner.load();
-        let server_ids = inner
-            .server_info_collection
-            .servers_for_ip_by_latency(&inner.server_id_list, &dest_ip);
-        if server_ids.is_empty() {
-            bail!("not found ip route: {dest_ip}")
-        }
-        Self::send_expired_impl(&inner, &server_ids, buf, expired)
-    }
-    fn send_expired_impl(
-        inner: &ServerOutboundInner,
-        server_ids: &[u32],
-        mut buf: NetPacket<TransmissionBytes>,
-        expired: Duration,
-    ) -> anyhow::Result<()> {
-        if !buf.is_gateway() {
-            inner.packet_crypto.encrypt_in_place(&mut buf)?;
-        }
-        let bytes = buf.into_buffer().into_bytes().freeze();
-        if try_send_server_candidates(&inner.sender, server_ids, bytes, expired) {
-            return Ok(());
-        }
-        bail!("connect server task failed")
     }
 
     pub async fn send_raw(&self, dest_ip: Ipv4Addr, buf: NetPacket<Bytes>) -> anyhow::Result<()> {

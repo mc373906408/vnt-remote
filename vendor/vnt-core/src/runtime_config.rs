@@ -61,7 +61,9 @@ impl RuntimePolicyStore {
         let peer_changed = current.peer_address != policy.peer_address;
         let stun_changed =
             current.udp_stun != policy.udp_stun || current.tcp_stun != policy.tcp_stun;
-        let punch_changed = current.no_punch != policy.no_punch;
+        let punch_changed = current.no_punch != policy.no_punch
+            || current.turn != policy.turn
+            || current.punch_model != policy.punch_model;
         drop(current);
         self.policy.store(Arc::new(policy));
         if peer_changed {

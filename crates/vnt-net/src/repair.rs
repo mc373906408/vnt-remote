@@ -324,6 +324,7 @@ mod tests {
         };
         let d = pb::VideoDependencies {
             region: false,
+            refinement_continues: false,
             base_frame_id: 0,
             cursor_embedded: false,
             timing: None,

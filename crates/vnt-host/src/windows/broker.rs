@@ -2373,13 +2373,14 @@ mod startup_tests {
                 control.accept(&ControlMessage::TransportEstimate(pb::TransportEstimate {
                     video_kbps,
                     video_peak_kbps: video_kbps + 1000,
+                    video_full_rate_kbps: 6006,
                 }))
             );
         }
         assert!(control.accept(&ControlMessage::RequestKeyframe));
         assert!(!control.accept(&ControlMessage::SendSas));
         assert!(
-            matches!(control.restored_budget(), Some(ControlMessage::TransportEstimate(estimate)) if estimate.video_kbps == 3000 && estimate.video_peak_kbps == 4000)
+            matches!(control.restored_budget(), Some(ControlMessage::TransportEstimate(estimate)) if estimate.video_kbps == 3000 && estimate.video_peak_kbps == 4000 && estimate.video_full_rate_kbps == 6006)
         );
     }
 
@@ -2448,6 +2449,7 @@ mod startup_tests {
         let message = ControlMessage::TransportEstimate(pb::TransportEstimate {
             video_kbps: 3000,
             video_peak_kbps: 4000,
+            video_full_rate_kbps: 6006,
         });
         let mut control = MediaControl::default();
         if control.accept(&message) {
@@ -2462,8 +2464,9 @@ mod startup_tests {
                         restarted = true;
                     }
                     ControlMessage::StatsReport(stats) if stats.applied_bitrate_kbps == 3000 => {
-                        assert_eq!(stats.applied_fps, 30);
-                        assert_eq!(stats.target_fps, 30);
+                        let expected_fps = 3000 * 30 / 6006;
+                        assert_eq!(stats.applied_fps, expected_fps);
+                        assert_eq!(stats.target_fps, expected_fps);
                         assert_eq!(stats.target_bitrate_kbps, 3000);
                         assert!(restarted);
                         break;

@@ -6,7 +6,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use vnt_core::{
-    context::config::Config, log_manager::InstanceLog, network_info::RuntimeChangeManager,
+    context::{config::Config, ApplicationRoute},
+    log_manager::InstanceLog,
+    network_info::{RuntimeChange, RuntimeChangeManager},
 };
 use vnt_net::{
     datagram::{Datagram, OverlayDatagrams},
@@ -76,6 +78,9 @@ async fn server_relay_carries_encrypted_streams_and_rejects_a_different_key() {
         b"relay-media"
     );
     assert!(!a.is_direct(&b_ip) && !b.is_direct(&a_ip));
+    let path = a.application_path(&b_ip).unwrap();
+    assert_eq!(path.download, Some(ApplicationRoute::Relay));
+    assert_eq!(path.upload, Some(ApplicationRoute::Relay));
     let wrong = managers[2].api().unwrap().application_endpoint().unwrap();
     if let Ok(result) = tokio::time::timeout(Duration::from_secs(3), wrong.connect(b_ip)).await {
         assert!(
@@ -100,6 +105,76 @@ fn ports() -> [u16; 2] {
         sockets[0].0.local_addr().unwrap().port(),
         sockets[1].0.local_addr().unwrap().port(),
     ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_path_tracks_peer_forwarding_even_with_a_direct_candidate() {
+    let ports = ports();
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let config = Config {
+            network_code: "live-path".into(),
+            device_id: format!("path-{i}"),
+            connection_id: Some(format!("00{}", i + 1).parse().unwrap()),
+            no_punch: true,
+            tunnel_addr: ports
+                .get(i)
+                .map(|p| (Ipv4Addr::LOCALHOST, *p).into())
+                .into_iter()
+                .collect(),
+            peer_address: ports[..i]
+                .iter()
+                .map(|p| format!("tcp://127.0.0.1:{p}").parse().unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        let node = RuntimeChangeManager::new(config, None, Arc::new(InstanceLog::new("live-path")))
+            .await
+            .unwrap();
+        node.wait_network_ready().await.unwrap();
+        nodes.push(node);
+    }
+    let a = nodes[0].api().unwrap();
+    let b = nodes[1].api().unwrap();
+    let relay = nodes[2].api().unwrap();
+    let a_ip = a.network().unwrap().ip;
+    let b_ip = b.network().unwrap().ip;
+    let relay_ip = relay.network().unwrap().ip;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !(a.is_direct(&b_ip) && a.is_direct(&relay_ip) && relay.is_direct(&b_ip)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let source = a.application_endpoint().unwrap();
+        let sink = b.application_endpoint().unwrap();
+        let (tx, rx) = tokio::join!(source.connect(b_ip), sink.accept());
+        let tx = tx.unwrap();
+        let rx = rx.unwrap().unwrap();
+        for expected in [
+            ApplicationRoute::P2p,
+            ApplicationRoute::Relay,
+            ApplicationRoute::P2p,
+        ] {
+            let mut config = *a.get_config().unwrap();
+            config.turn.clear();
+            if expected == ApplicationRoute::Relay {
+                config.turn.push("002,003".parse().unwrap());
+            }
+            nodes[0]
+                .apply_change(&RuntimeChange { config })
+                .await
+                .unwrap();
+            tx.send_datagram(bytes::Bytes::from_static(b"live-route"))
+                .unwrap();
+            assert_eq!(rx.read_datagram().await.unwrap().as_ref(), b"live-route");
+            assert_eq!(a.application_path(&b_ip).unwrap().upload, Some(expected));
+            assert_eq!(b.application_path(&a_ip).unwrap().download, Some(expected));
+        }
+    })
+    .await
+    .unwrap();
+    for node in &mut nodes {
+        node.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -171,6 +246,9 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
     .await
     .unwrap();
     assert!(prepared.media.is_lan(prepared.peer));
+    let path = prepared.media.application_path().unwrap();
+    assert_eq!(path.download, Some(ApplicationRoute::P2p));
+    assert_eq!(path.upload, Some(ApplicationRoute::P2p));
     let mut client = prepared.channel;
     client
         .send(&Msg::Hello(pb::Hello {
@@ -235,6 +313,34 @@ async fn encrypted_overlay_has_independent_control_files_media_and_closes_with_c
         assert_eq!(peer.ip().to_string(), "0.0.3.234");
         assert_eq!(&buffer[..len], data);
     }
+    // Installed Windows uses a local service as the owner of the same VNT peer.
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (service, _) = listener.accept().await.unwrap();
+    let upstream = Datagram::overlay_peer(client_media.clone(), prepared.peer);
+    let proxy = Datagram::proxy(socket, prepared.media.local_addr().unwrap(), prepared.peer);
+    let task = tokio::spawn(async move { upstream.forward_proxy(service).await });
+    let target = prepared.media.local_addr().unwrap();
+    media.send_to(b"VNTR\x02\x02", target).await.unwrap();
+    media.send_to(&[42; 512], target).await.unwrap();
+    let mut buffer = [0; 512];
+    let received = tokio::time::timeout(Duration::from_secs(3), proxy.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, (512, prepared.peer));
+    assert_eq!(buffer, [42; 512]);
+    assert_eq!(proxy.application_path(), Some(path));
+    drop(proxy);
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut file = false;
     let mut control = false;
     tokio::time::timeout(Duration::from_secs(5), async {

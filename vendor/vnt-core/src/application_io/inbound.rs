@@ -1,5 +1,5 @@
-use crate::context::{NetworkAddr, TrafficStats};
-use crate::protocol::ip_packet_protocol::{MsgType, NetPacket};
+use crate::context::{ApplicationRoute, NetworkAddr, TrafficStats};
+use crate::protocol::ip_packet_protocol::NetPacket;
 use crate::protocol::transmission::TransmissionBytes;
 use std::{
     net::Ipv4Addr,
@@ -21,19 +21,19 @@ impl ApplicationInbound {
     pub async fn inbound(
         &self,
         network: &NetworkAddr,
-        kind: MsgType,
+        route: ApplicationRoute,
         source: Ipv4Addr,
         packet: NetPacket<TransmissionBytes>,
     ) -> anyhow::Result<()> {
         let Some(endpoint) = self.endpoint.get() else {
             return Ok(());
         };
-        if kind == MsgType::Application
-            && packet.dest_id() == u32::from(network.ip)
+        if packet.dest_id() == u32::from(network.ip)
             && crate::connection_id::ConnectionId::from_encoded(u32::from(source)).is_ok()
             && source != network.ip
         {
-            self.traffic.record_rx(source, packet.buffer().len() as u64);
+            self.traffic
+                .record_rx_via(source, packet.buffer().len() as u64, Some(route));
             endpoint.inbound(packet.payload(), source).await?;
         }
         Ok(())
