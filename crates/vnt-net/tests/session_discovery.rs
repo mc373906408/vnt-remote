@@ -13,8 +13,25 @@ use vnt_core::{
 use vnt_net::{
     datagram::OverlayDatagrams,
     overlay::{self, Peer},
+    session::SessionChannel,
 };
 use vnt_proto::{control::ControlMessage as Msg, pb};
+
+async fn next_application_message(channel: &mut SessionChannel) -> Msg {
+    // Lane availability and keyframe requests may arrive between control messages.
+    // Keep one deadline for the expected message, even during a stream of notices.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match channel.recv().await.unwrap().expect("session closed") {
+                Msg::TransportState(state) => println!("DISCOVERY_LANE {state:?}"),
+                Msg::RequestKeyframe => println!("DISCOVERY_KEYFRAME"),
+                message => return message,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for an application message")
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two machines and disposable VNT_TEST_SERVER / VNT_DISCOVERY_NETWORK"]
@@ -63,6 +80,10 @@ async fn automatic_discovery_follows_live_streams_and_returns_to_idle() {
         !endpoint.peer_is_active(peer),
         "idle listener started peer discovery"
     );
+    // Let the listener finish its idle check before the first inbound stream.
+    if !host {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     let began = tokio::time::Instant::now();
     let mut channel = if host {
         tokio::time::timeout(Duration::from_secs(30), rx.recv())
@@ -92,7 +113,10 @@ async fn automatic_discovery_follows_live_streams_and_returns_to_idle() {
         channel
     };
     if host {
-        assert!(matches!(channel.recv().await.unwrap(), Some(Msg::Hello(_))));
+        assert!(matches!(
+            next_application_message(&mut channel).await,
+            Msg::Hello(_)
+        ));
         channel
             .send(&Msg::Welcome(pb::Welcome {
                 system: vnt_proto::system::local() as i32,
@@ -104,18 +128,15 @@ async fn automatic_discovery_follows_live_streams_and_returns_to_idle() {
             .unwrap();
     } else {
         assert!(matches!(
-            channel.recv().await.unwrap(),
-            Some(Msg::Welcome(_))
+            next_application_message(&mut channel).await,
+            Msg::Welcome(_)
         ));
     }
     let mut direct_ms = None;
     for sequence in 0..120 {
         if host {
-            let msg = tokio::time::timeout(Duration::from_secs(5), channel.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(msg, Some(Msg::Ping(_))));
+            let msg = next_application_message(&mut channel).await;
+            assert!(matches!(msg, Msg::Ping(p) if p.timestamp_ms == sequence));
             channel
                 .send(&Msg::Pong(pb::Pong {
                     timestamp_ms: sequence,
@@ -130,11 +151,8 @@ async fn automatic_discovery_follows_live_streams_and_returns_to_idle() {
                 .await
                 .unwrap();
             assert!(matches!(
-                tokio::time::timeout(Duration::from_secs(5), channel.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                Some(Msg::Pong(_))
+                next_application_message(&mut channel).await,
+                Msg::Pong(p) if p.timestamp_ms == sequence
             ));
         }
         if let Some(path) = api.application_path(&peer) {

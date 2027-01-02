@@ -33,13 +33,21 @@ Windows 在绑定实际 P2P UDP 套接字后统一设置 `SIO_UDP_CONNRESET=fals
 ## Testing
 
 Mac `10.17.1.46` 的 `vnt-core` 与 `vnt-net` 库回归共 275 项通过、1 项忽略，Windows `10.17.0.74` 共 278 项通过、1 项忽略；覆盖流引用计数、旧代次释放、规则禁用、全局并发许可与单对端互斥。两端 `overlay` 集成测试各 3 项通过、2 项忽略，严格 Clippy 均通过。补清行为由[区域画布记录](../architecture/2026-12-23-uulan-region-video.md)持有。
-针对公网映射与 Windows UDP 接收修复，`p2p-mapping12` 回归在 Windows 通过全部 194 项 `vnt-core` 库测试，在 Mac 通过全部 191 项；两端 `vnt-core` 与 `vnt-net` 的严格 Clippy 均通过，`session_discovery` 诊断测试编译通过。Windows 的 `windows_udp_reader_survives_unreachable_probe` 覆盖向关闭端口探测后继续接收正常 UDP 数据；未修复版本可复现接收失败。对称 NAT 回归覆盖查询主套接字映射、分类刷新保留映射、先应用辅助套接字再发布端口，以及仅首个映射通知重试。上述结果不等于真实双机 P2P 已成功，诊断测试只编译，不记为已执行。原始日志与源码哈希位于 `target/initial-session-01a2d405/preview3-delivery/`。
+针对公网映射与 Windows UDP 接收修复，`p2p-mapping12` 回归在 Windows 通过全部 194 项 `vnt-core` 库测试，在 Mac 通过全部 191 项；两端 `vnt-core` 与 `vnt-net` 的严格 Clippy 均通过，`session_discovery` 诊断测试编译通过。Windows 的 `windows_udp_reader_survives_unreachable_probe` 覆盖向关闭端口探测后继续接收正常 UDP 数据；未修复版本可复现接收失败。对称 NAT 回归覆盖查询主套接字映射、分类刷新保留映射、先应用辅助套接字再发布端口，以及仅首个映射通知重试。本轮预览回归只编译双机诊断。原始日志与源码哈希位于 `target/initial-session-01a2d405/preview3-delivery/`。
 
 Mac 新版程序启用一个 VNT 配置、没有远控会话时保留 2 个 UDP 套接字。12.7678 秒采样中累计 CPU 时间从 0.23 秒增加到 0.27 秒，折合约单核 0.3%。本次未复现 181% 峰值；该空闲样本不证明连接退出后的资源回收，也不证明用户报告的整机网络卡顿已修复。
 
 包含本轮修复的桌面安装包使用 `0.4.1-preview.3`。Windows x64 Setup 和 Apple Silicon DMG 均已取回 `D:/vntremote/安装包/0.4.1-preview.3/`，文件大小与 SHA-256 对照构建机一致。Windows 包为 18,106,511 字节，SHA-256 为 `201d94fc503fb5993365c75443a05f496053cc533145e588349e00bdcdb85364`；Mac 包为 16,474,686 字节，SHA-256 为 `b33435828d288fe049a7eb810f97203a890499edbb3281659a95d560f12c800a`。Windows 安装暂存的 16 个主程序、服务与运行库文件哈希和同次构建输出一致；DMG 校验与应用签名完整性检查通过，挂载后的 14 个应用文件和打包目录一致。Windows 安装包未作 Authenticode 签名，Mac 为 ad-hoc 签名、未公证。前一轮 `0.4.1-preview.2` 不含此次公网映射与 Windows UDP 接收修复，其交付凭据保留于 `target/initial-session-01a2d405/preview2-delivery/`。
 
-两端构建输入各检查 1,315 个文件；运行时代码与当前工作区一致，差异限于预览版本元数据和交付笔记。原始映射回归、构建和打包日志、源清单、产物核验与交付摘要位于 `target/initial-session-01a2d405/preview3-delivery/`。Windows 打包复用本次编译使用的 `VNT_VIDEO_SDK`，不重新构建另一份编解码 SDK。本次只交付安装包，正在使用的远程会话没有被替换或重启。双机自动路径、连接退出后的资源采样和用户现场显示体验仍待验收，不能从单元测试或成功打包推断通过。
+两端构建输入各检查 1,315 个文件；运行时代码与当前工作区一致，差异限于预览版本元数据和交付笔记。原始映射回归、构建和打包日志、源清单、产物核验与交付摘要位于 `target/initial-session-01a2d405/preview3-delivery/`。Windows 打包复用本次编译使用的 `VNT_VIDEO_SDK`，不重新构建另一份编解码 SDK。
+
+### 0.4.1 双机验证
+
+在核心标签 `v0.4.1`（`7053c11`）上运行双机诊断。两端先在同一时间窗口检查空闲，控制端稍后发起连接。会话会主动通知文件通道就绪，诊断按同一条五秒超时处理通道状态和关键帧请求，并校验每轮 Ping 与 Pong 的序号。此前先后遇到两端启动时间错开、连接早于空闲断言、把通道通知当成心跳的诊断失败。修正范围仅为手动诊断，运行时与标签一致。
+
+Linux `10.17.24.100` 与 Windows `10.17.0.74` 通过一次性网络完成 120 轮心跳。按各自计时，首次观察到双向 P2P 分别为 10,051 ms 和 11,030 ms。两端 NAT 分类均为对称型，各自主套接字均测得非零公网 UDP 映射。最终实际路由走内网 IPv4 UDP，Linux 对端缓存仍有一条端口为零的快照。跨公网的端口交换和打洞成功率仍待实测。
+
+两端进程在传输期间最多使用 10 个 UDP 套接字，关闭应用流后活跃登记消失，Linux 的 7 次与 Windows 的 5 次空闲采样均为 2 个，随后正常停止。该样本仅覆盖诊断进程。现场远控体验、完整桌面应用的 CPU 与公网路径需要另外核对。四组原始结果和采样见 `target/release041/evidence/{linux,win}-session-{a,b,c,d}.json`，最后一组通过。
 
 ## Consequences
 
